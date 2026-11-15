@@ -8,8 +8,41 @@ import {
   triggerBrowserDownload,
   validateRevision,
 } from "./api";
-import { createPlayheadSource, WorkbenchPianoRoll } from "./pianoRoll";
-import { WorkbenchPlayer, type AudioSignalStats, type AuditionTimbre } from "./playback";
+import {
+  addMeasureCommand,
+  applyScoreMutationCommand,
+  commitRevisionEdit,
+  copySelectionToClipboard,
+  createEditorSession,
+  deleteNotesOnScore,
+  insertNoteOnScore,
+  moveNotesOnScore,
+  pasteClipboardOnScore,
+  redoEditor,
+  setSingleTempoBpmCommand,
+  undoEditor,
+  type EditorSession,
+  type NoteClipboardItem,
+} from "./editorCommands";
+import { createPlayheadSource, WorkbenchPianoRoll, type CommitRollMeta } from "./pianoRoll";
+import {
+  clampVolume,
+  computeLoopWindowSec,
+  WorkbenchPlayer,
+  type AudioSignalStats,
+  type AuditionTimbre,
+} from "./playback";
+import {
+  buildProjectSnapshot,
+  cleanFilenameOnly,
+  loadRecentProject,
+  parseProjectFile,
+  saveProject,
+  serializeProjectFile,
+  type PreviewSettingsV1,
+  type ProjectSourceV1,
+  type ProjectV1,
+} from "./projectStore";
 import {
   addFraction,
   applyExportFailure,
@@ -26,12 +59,15 @@ import {
   isOwnedArrange,
   isOwnedImport,
   isOwnedRevisionAction,
+  isSingleTempoScore,
   midiToName,
+  normalizeFraction,
   parseFraction,
   quarterToSeconds,
   stepAllowedPitch,
   subFraction,
   type ArrangeOwnershipToken,
+  type FractionVal,
   type IssueWire,
   type ProfileWire,
   type RevisionActionToken,
@@ -53,6 +89,51 @@ function formatTimeSec(sec: number): string {
   return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
 }
 
+function makeProjectId(): string {
+  return `proj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createInitialBlankScore(): ScoreWire {
+  return {
+    schema_version: 1,
+    source_sha256: null,
+    parts: ["P1"],
+    part_names: { P1: "Music Box" },
+    total_q: "4",
+    measure_count: 1,
+    event_count: 0,
+    measures: [
+      {
+        measure_index: 0,
+        measure: "1",
+        start_q: "0",
+        end_q: "4",
+        length_q: "4",
+        nominal_q: "4",
+        beats: 4,
+        beat_type: 4,
+        implicit: false,
+      },
+    ],
+    tempos: [{ onset_q: "0", quarter_bpm: "120", source: "score" }],
+    events: [],
+    warnings: [],
+    unsupported_issues: [],
+    metadata: { title: "未命名八音盒作品", manual: true },
+  };
+}
+
+type PendingUnsavedAction =
+  | { type: "new" }
+  | {
+      type: "import_result";
+      fileName: string;
+      kind: "midi" | "musicxml";
+      imported: ScoreWire;
+      openMode: "auto_piano" | "box_draft";
+    }
+  | { type: "open_project"; project: ProjectV1 };
+
 export const App: React.FC = () => {
   const [profile, setProfile] = useState<ProfileWire>({
     id: "musicbox-30-v1",
@@ -62,10 +143,20 @@ export const App: React.FC = () => {
     min_repeat_q: "1",
   });
 
+  const [projectId, setProjectId] = useState<string>(() => makeProjectId());
+  const [projectTitle, setProjectTitle] = useState<string>("未命名八音盒作品");
+  const [projectMode, setProjectMode] = useState<ProjectV1["mode"]>("manual");
+  const [initialVariants, setInitialVariants] = useState<Record<string, ScoreWire>>({});
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const [pendingAction, setPendingAction] = useState<PendingUnsavedAction | null>(null);
+  const [autosaveError, setAutosaveError] = useState<string | null>(null);
+
   const [sourceFilename, setSourceFilename] = useState<string | null>(null);
   const [sourceKind, setSourceKind] = useState<"midi" | "musicxml" | null>(null);
   const [sourceScore, setSourceScore] = useState<ScoreWire | null>(null);
-  const [targetRevision, setTargetRevision] = useState<WorkbenchRevisionState | null>(null);
+
+  const [editorSession, setEditorSession] = useState<EditorSession>(() => createEditorSession(null));
+  const targetRevision = editorSession.present;
   const [activeView, setActiveView] = useState<"target" | "source">("target");
 
   const [melodyPart, setMelodyPart] = useState<string>("");
@@ -76,18 +167,33 @@ export const App: React.FC = () => {
     melodyPart: string;
   } | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [editorNotice, setEditorNotice] = useState<string | null>(null);
   const [activeContextEpoch, setActiveContextEpoch] = useState<number>(0);
   const [latestImportSeq, setLatestImportSeq] = useState<number>(0);
   const [importingSeq, setImportingSeq] = useState<number | null>(null);
   const [arrangeBusy, setArrangeBusy] = useState<ArrangeOwnershipToken | null>(null);
   const [revActionBusy, setRevActionBusy] = useState<RevisionActionToken | null>(null);
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedId = selectedIds[0] ?? null;
+  const [clipboard, setClipboard] = useState<NoteClipboardItem[]>([]);
   const [onsetDraft, setOnsetDraft] = useState<string>("");
-  const [zoomPxPerQ, setZoomPxPerQ] = useState<number>(32);
-  const [scrollTrigger, setScrollTrigger] = useState<{ q: number; seq: number } | null>(null);
+  const [bpmDraft, setBpmDraft] = useState<string>("120");
+  const [zoomPxPerQ, setZoomPxPerQ] = useState<number>(36);
+  const [snapDen, setSnapDen] = useState<number>(4);
+  const [rollTool, setRollTool] = useState<"draw" | "select">("draw");
+  const [activePaletteMidi, setActivePaletteMidi] = useState<number>(72);
+  const [scrollTrigger, setScrollTrigger] = useState<{
+    q: number;
+    midi?: number | null;
+    seq: number;
+  } | null>(null);
 
   const [timbre, setTimbre] = useState<AuditionTimbre>("music_box");
+  const [volume, setVolume] = useState<number>(0.75);
+  const [loopEnabled, setLoopEnabled] = useState<boolean>(false);
+  const [loopStartQ, setLoopStartQ] = useState<number>(0);
+  const [loopEndQ, setLoopEndQ] = useState<number>(4);
   const [playing, setPlaying] = useState<boolean>(false);
   const [playheadQ, setPlayheadQ] = useState<number>(0);
   const [playheadSec, setPlayheadSec] = useState<number>(0);
@@ -99,13 +205,22 @@ export const App: React.FC = () => {
     nonZeroFrames: 0,
     scheduledNotes: 0,
     contextState: "suspended",
+    volume: 0.75,
+    loopEnabled: false,
+    loopStartQ: 0,
+    loopEndQ: 4,
   });
 
   const playheadSource = useMemo(() => createPlayheadSource(), []);
   const playerRef = useRef<WorkbenchPlayer | null>(null);
-  const targetRevisionRef = useRef<WorkbenchRevisionState | null>(null);
+  const editorSessionRef = useRef<EditorSession>(editorSession);
+  editorSessionRef.current = editorSession;
+  const targetRevisionRef = useRef<WorkbenchRevisionState | null>(targetRevision);
   targetRevisionRef.current = targetRevision;
   const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
+  const userInteractedRef = useRef<boolean>(false);
+  const autosaveSeqRef = useRef<number>(0);
+  const pendingRestoreHydrationRef = useRef<boolean>(false);
 
   const isImporting = importingSeq !== null;
   const isCurrentArrangeBusy =
@@ -126,11 +241,226 @@ export const App: React.FC = () => {
         ? "checking"
         : "idle";
 
+  const allowedSet = useMemo(() => new Set(profile.pitches), [profile.pitches]);
+
+  const currentPreviewSettings: PreviewSettingsV1 = useMemo(
+    () => ({
+      timbre,
+      volume,
+      loopEnabled,
+      loopStartQ,
+      loopEndQ,
+    }),
+    [timbre, volume, loopEnabled, loopStartQ, loopEndQ]
+  );
+
+  const buildCurrentProjectSnapshot = useCallback((): ProjectV1 | null => {
+    const activeRev = targetRevisionRef.current;
+    const scoreToSave = activeRev?.score ?? sourceScore;
+    if (!scoreToSave) return null;
+    const srcSnap: ProjectSourceV1 | null =
+      projectMode !== "manual" && sourceScore && sourceFilename && sourceKind
+        ? {
+            filename: sourceFilename,
+            kind: sourceKind,
+            score: sourceScore,
+          }
+        : null;
+    return buildProjectSnapshot({
+      projectId,
+      title: projectTitle,
+      mode: projectMode,
+      source: srcSnap,
+      variants: projectMode === "manual" ? {} : initialVariants,
+      activeScore: scoreToSave,
+      melodyPart,
+      arrangeSelection,
+      previewSettings: {
+        timbre,
+        volume,
+        loopEnabled,
+        loopStartQ,
+        loopEndQ,
+      },
+    });
+  }, [
+    projectId,
+    projectTitle,
+    projectMode,
+    sourceScore,
+    sourceFilename,
+    sourceKind,
+    initialVariants,
+    melodyPart,
+    arrangeSelection,
+    timbre,
+    volume,
+    loopEnabled,
+    loopStartQ,
+    loopEndQ,
+  ]);
+
+  const persistSnapshotToIdb = useCallback(async (snapshot: ProjectV1) => {
+    const seq = ++autosaveSeqRef.current;
+    try {
+      await saveProject(snapshot);
+      if (seq === autosaveSeqRef.current) {
+        setAutosaveError(null);
+      }
+    } catch (err) {
+      if (seq === autosaveSeqRef.current) {
+        setAutosaveError(
+          `本地自动保存失败 (${err instanceof Error ? err.message : String(err)})。请立即下载 .musicbox.json 备份以免丢失修改。`
+        );
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (pendingRestoreHydrationRef.current) {
+      pendingRestoreHydrationRef.current = false;
+      return;
+    }
+    if (!userInteractedRef.current) return;
+    const snap = buildCurrentProjectSnapshot();
+    if (!snap) return;
+    void persistSnapshotToIdb(snap);
+  }, [
+    targetRevision,
+    sourceScore,
+    currentPreviewSettings,
+    projectTitle,
+    buildCurrentProjectSnapshot,
+    persistSnapshotToIdb,
+  ]);
+
+  const validateRevisionOwned = useCallback(
+    async (revState: WorkbenchRevisionState, expectedEpoch: number) => {
+      const revToken: RevisionActionToken = {
+        contextEpoch: expectedEpoch,
+        revisionId: revState.revisionId,
+      };
+      setRevActionBusy(revToken);
+      setEditorSession((curr) =>
+        curr.present && isCurrentRevision(curr.present, revToken.revisionId)
+          ? {
+              ...curr,
+              present: {
+                ...curr.present,
+                validation: { ...curr.present.validation, status: "checking" },
+              },
+            }
+          : curr
+      );
+      try {
+        const val = await validateRevision(revState.revisionId, revState.score);
+        if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
+          return;
+        }
+        setEditorSession((curr) => {
+          if (!curr.present || !isCurrentRevision(curr.present, val.revision_id)) {
+            return curr;
+          }
+          const updated = applyValidationResponse(curr.present, val);
+          targetRevisionRef.current = updated;
+          return { ...curr, present: updated };
+        });
+      } catch (valErr) {
+        if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
+          return;
+        }
+        if (valErr instanceof ApiError) {
+          setGlobalError(`校验请求失败 [${valErr.code}]: ${valErr.message}`);
+        }
+      } finally {
+        setRevActionBusy((curr) =>
+          curr &&
+          curr.contextEpoch === revToken.contextEpoch &&
+          curr.revisionId === revToken.revisionId
+            ? null
+            : curr
+        );
+      }
+    },
+    []
+  );
+
+  const activateProject = useCallback(
+    (project: ProjectV1, markClean = true) => {
+      const newEpoch = ownershipRef.current.contextEpoch + 1;
+      const nextImportSeq = ownershipRef.current.importSeq + 1;
+      const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+
+      playerRef.current?.stop();
+      setGlobalError(null);
+      setEditorNotice(null);
+      setArrangeBusy(null);
+      setRevActionBusy(null);
+      setArrangeStatusMsg(null);
+      setActiveContextEpoch(newEpoch);
+      setLatestImportSeq(nextImportSeq);
+
+      setProjectId(project.project_id);
+      setProjectTitle(project.title);
+      setProjectMode(project.mode);
+      setInitialVariants(project.variants ?? {});
+
+      if (project.source) {
+        setSourceFilename(project.source.filename);
+        setSourceKind(project.source.kind);
+        setSourceScore(project.source.score);
+      } else {
+        setSourceFilename(null);
+        setSourceKind(null);
+        setSourceScore(null);
+      }
+
+      setMelodyPart(project.active_revision.melody_part ?? "");
+      setArrangeSelection(project.active_revision.arrange_selection ?? null);
+
+      const ps = project.preview_settings;
+      setTimbre(ps.timbre);
+      setVolume(ps.volume);
+      setLoopEnabled(ps.loopEnabled);
+      setLoopStartQ(ps.loopStartQ);
+      setLoopEndQ(ps.loopEndQ);
+      if (playerRef.current) {
+        void playerRef.current.setTimbre(ps.timbre);
+        playerRef.current.setVolume(ps.volume);
+        playerRef.current.setLoop(ps.loopEnabled, ps.loopStartQ, ps.loopEndQ);
+      }
+
+      // Always mint fresh runtime revision ID and mark stale -> re-run rules on server
+      const freshRev = createRevisionState(project.active_revision.score, "stale");
+      const freshSession = createEditorSession(freshRev);
+      ownershipRef.current = {
+        contextEpoch: newEpoch,
+        importSeq: nextImportSeq,
+        arrangeSeq: nextArrangeSeq,
+        revisionId: freshRev.revisionId,
+      };
+      editorSessionRef.current = freshSession;
+      targetRevisionRef.current = freshRev;
+      setEditorSession(freshSession);
+      setActiveView("target");
+      setSelectedIds(freshRev.score.events[0] ? [freshRev.score.events[0].id] : []);
+      setPlayheadQ(0);
+      setPlayheadSec(0);
+      playheadSource.set(0);
+      setHasUnsavedChanges(!markClean);
+      setBpmDraft(freshRev.score.tempos[0]?.quarter_bpm ?? "120");
+      playerRef.current?.updateScoreMetadata(freshRev.score);
+
+      void validateRevisionOwned(freshRev, newEpoch);
+    },
+    [playheadSource, validateRevisionOwned]
+  );
+
   useEffect(() => {
     void fetchProfile()
       .then((p) => setProfile(p))
       .catch(() => {
-        // Fallback already initialized for offline resilience
+        // Fallback already initialized
       });
   }, []);
 
@@ -144,12 +474,38 @@ export const App: React.FC = () => {
       onPlayingChange: (nextPlaying) => setPlaying(nextPlaying),
       onSignalStats: (stats) => setSignalStats(stats),
     });
+    player.setVolume(volume);
+    player.setLoop(loopEnabled, loopStartQ, loopEndQ);
     playerRef.current = player;
     return () => {
       player.dispose();
       playerRef.current = null;
     };
   }, [playheadSource]);
+
+  // Async IndexedDB recent-project restore on boot with race guard
+  useEffect(() => {
+    const mountOwnership = { ...ownershipRef.current };
+    let cancelled = false;
+    void loadRecentProject().then((recent) => {
+      if (cancelled || !recent) return;
+      if (
+        userInteractedRef.current ||
+        ownershipRef.current.contextEpoch !== mountOwnership.contextEpoch ||
+        ownershipRef.current.importSeq !== mountOwnership.importSeq ||
+        ownershipRef.current.revisionId !== mountOwnership.revisionId
+      ) {
+        return;
+      }
+      pendingRestoreHydrationRef.current = true;
+      userInteractedRef.current = true;
+      activateProject(recent, true);
+      setEditorNotice(`已从浏览器缓存自动恢复最近工程「${recent.title}」`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activateProject]);
 
   const displayedScore: ScoreWire | null = useMemo(() => {
     if (activeView === "source" || !targetRevision) return sourceScore;
@@ -163,20 +519,214 @@ export const App: React.FC = () => {
     return displayedScore.events.find((e) => e.id === selectedId) ?? null;
   }, [displayedScore, selectedId]);
 
+  const outOfRangeEvents = useMemo(() => {
+    if (!targetRevision) return [];
+    return targetRevision.score.events.filter((ev) => !allowedSet.has(ev.midi));
+  }, [targetRevision, allowedSet]);
+
   useEffect(() => {
     setOnsetDraft(selectedEvent?.onset_q ?? "");
   }, [selectedEvent?.id, selectedEvent?.onset_q]);
 
+  useEffect(() => {
+    if (targetRevision?.score.tempos[0]) {
+      setBpmDraft(targetRevision.score.tempos[0].quarter_bpm);
+    }
+  }, [targetRevision?.revisionId, targetRevision?.score.tempos]);
+
   const totalQNum = useMemo(
-    () => (displayedScore ? fractionToNumber(parseFraction(displayedScore.total_q)) : 0),
+    () => (displayedScore ? fractionToNumber(parseFraction(displayedScore.total_q)) : 4),
     [displayedScore]
   );
 
-  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const loopDurationSec = useMemo(() => {
+    if (!displayedScore || loopEndQ <= loopStartQ) return 0;
+    return computeLoopWindowSec(loopStartQ, loopEndQ, displayedScore.tempos).durationSec;
+  }, [displayedScore, loopStartQ, loopEndQ]);
+
+  const syncSessionCommit = useCallback(
+    (nextSession: EditorSession, nextSelectedIds?: string[]) => {
+      const present = nextSession.present;
+      if (!present) return;
+      userInteractedRef.current = true;
+      ownershipRef.current = {
+        ...ownershipRef.current,
+        revisionId: present.revisionId,
+      };
+      editorSessionRef.current = nextSession;
+      targetRevisionRef.current = present;
+      setEditorSession(nextSession);
+      playerRef.current?.updateScoreMetadata(present.score);
+      setHasUnsavedChanges(true);
+      setEditorNotice(null);
+      if (nextSelectedIds !== undefined) {
+        setSelectedIds(nextSelectedIds);
+      }
+    },
+    []
+  );
+
+  const executeBlankNewScore = useCallback(() => {
+    const blank = createInitialBlankScore();
+    const newEpoch = ownershipRef.current.contextEpoch + 1;
+    const nextImportSeq = ownershipRef.current.importSeq + 1;
+    const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+    const revState = createRevisionState(blank, "stale");
+    const session = createEditorSession(revState);
+
+    userInteractedRef.current = true;
+    playerRef.current?.stop();
+    setGlobalError(null);
+    setEditorNotice("已创建空白 4/4（120 BPM）八音盒工程。");
+    setArrangeBusy(null);
+    setRevActionBusy(null);
+    setArrangeStatusMsg(null);
+    setArrangeSelection(null);
+    setActiveContextEpoch(newEpoch);
+    setLatestImportSeq(nextImportSeq);
+
+    setProjectId(makeProjectId());
+    setProjectTitle("未命名八音盒作品");
+    setProjectMode("manual");
+    setInitialVariants({});
+    setSourceFilename(null);
+    setSourceKind(null);
+    setSourceScore(null);
+    setMelodyPart("");
+
+    ownershipRef.current = {
+      contextEpoch: newEpoch,
+      importSeq: nextImportSeq,
+      arrangeSeq: nextArrangeSeq,
+      revisionId: revState.revisionId,
+    };
+    editorSessionRef.current = session;
+    targetRevisionRef.current = revState;
+    setEditorSession(session);
+    setActiveView("target");
+    setSelectedIds([]);
+    setPlayheadQ(0);
+    setPlayheadSec(0);
+    playheadSource.set(0);
+    setLoopStartQ(0);
+    setLoopEndQ(4);
+    playerRef.current?.setLoop(loopEnabled, 0, 4);
+    setBpmDraft("120");
+    setHasUnsavedChanges(false);
+    playerRef.current?.updateScoreMetadata(blank);
+  }, [loopEnabled, playheadSource]);
+
+  const commitImportedScore = useCallback(
+    async (params: {
+      fileName: string;
+      kind: "midi" | "musicxml";
+      imported: ScoreWire;
+      openMode: "auto_piano" | "box_draft";
+    }) => {
+      const { fileName, kind, imported, openMode } = params;
+      const newEpoch = ownershipRef.current.contextEpoch + 1;
+      const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+      const myImportSeq = ownershipRef.current.importSeq;
+
+      userInteractedRef.current = true;
+      playerRef.current?.stop();
+      setGlobalError(null);
+      setEditorNotice(null);
+      setArrangeBusy(null);
+      setRevActionBusy(null);
+      setArrangeSelection(null);
+      setProjectId(makeProjectId());
+      setProjectTitle(cleanFilenameOnly(fileName, "未命名八音盒作品").replace(/\.[^.]+$/, "") || "未命名八音盒作品");
+      setInitialVariants({});
+      setSourceFilename(fileName);
+      setSourceKind(kind);
+      setSourceScore(imported);
+      setMelodyPart("");
+      setPlayheadQ(0);
+      setPlayheadSec(0);
+      playheadSource.set(0);
+      setActiveContextEpoch(newEpoch);
+      setHasUnsavedChanges(false);
+
+      const defaultLoopEnd = Math.min(4, Math.max(1, fractionToNumber(parseFraction(imported.total_q))));
+      setLoopStartQ(0);
+      setLoopEndQ(defaultLoopEnd);
+      playerRef.current?.setLoop(loopEnabled, 0, defaultLoopEnd);
+
+      const openDirectAsDraft = openMode === "box_draft" || kind === "musicxml";
+      if (openDirectAsDraft) {
+        const revState = createRevisionState(imported, "stale");
+        const session = createEditorSession(revState);
+        ownershipRef.current = {
+          contextEpoch: newEpoch,
+          importSeq: myImportSeq,
+          arrangeSeq: nextArrangeSeq,
+          revisionId: revState.revisionId,
+        };
+        editorSessionRef.current = session;
+        targetRevisionRef.current = revState;
+        setProjectMode("draft_import");
+        setEditorSession(session);
+        setActiveView("target");
+        setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
+        setArrangeStatusMsg(
+          openMode === "box_draft"
+            ? "已作为可编辑盒谱草稿打开（保留原音及越界音；导出前仍须通过机芯校验）。"
+            : null
+        );
+        playerRef.current?.updateScoreMetadata(imported);
+        await validateRevisionOwned(revState, newEpoch);
+      } else {
+        const emptySess = createEditorSession(null);
+        ownershipRef.current = {
+          contextEpoch: newEpoch,
+          importSeq: myImportSeq,
+          arrangeSeq: nextArrangeSeq,
+          revisionId: null,
+        };
+        editorSessionRef.current = emptySess;
+        targetRevisionRef.current = null;
+        setProjectMode("arranged");
+        setEditorSession(emptySess);
+        setActiveView("source");
+        setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
+        setArrangeStatusMsg(
+          "已导入原始 MIDI（只读参考，不受 30 音机芯规则拦截）。请点击「生成简洁版」完成改编。"
+        );
+      }
+    },
+    [loopEnabled, playheadSource, validateRevisionOwned]
+  );
+
+  const handleSaveProjectDownload = useCallback(() => {
+    const snap = buildCurrentProjectSnapshot();
+    if (!snap) return;
+    const jsonStr = serializeProjectFile(snap);
+    const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
+    const safeName = (snap.title || "musicbox_project").replace(/[<>:"/\\|?*]+/g, "_");
+    triggerBrowserDownload(blob, `${safeName}.musicbox.json`);
+    setHasUnsavedChanges(false);
+    setEditorNotice(`已保存工程文件 ${safeName}.musicbox.json`);
+    void persistSnapshotToIdb(snap);
+  }, [buildCurrentProjectSnapshot, persistSnapshotToIdb]);
+
+  const handleRequestNewScore = () => {
+    if (hasUnsavedChanges && (targetRevisionRef.current || sourceScore)) {
+      setPendingAction({ type: "new" });
+      return;
+    }
+    executeBlankNewScore();
+  };
+
+  const handleUploadWithMode = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    openMode: "auto_piano" | "box_draft"
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
 
+    userInteractedRef.current = true;
     const myImportSeq = ownershipRef.current.importSeq + 1;
     ownershipRef.current = {
       ...ownershipRef.current,
@@ -195,73 +745,24 @@ export const App: React.FC = () => {
         return;
       }
 
-      const imported = res.score;
-      const newEpoch = ownershipRef.current.contextEpoch + 1;
-      const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
-      playerRef.current?.stop();
-      setArrangeBusy(null);
-      setRevActionBusy(null);
-      setArrangeSelection(null);
-      setSourceFilename(file.name);
-      setSourceKind(kind);
-      setSourceScore(imported);
-      setMelodyPart("");
-      setPlayheadQ(0);
-      setPlayheadSec(0);
-      playheadSource.set(0);
-      setActiveContextEpoch(newEpoch);
-
-      if (kind === "musicxml") {
-        const revState = createRevisionState(imported, "stale");
-        ownershipRef.current = {
-          contextEpoch: newEpoch,
-          importSeq: myImportSeq,
-          arrangeSeq: nextArrangeSeq,
-          revisionId: revState.revisionId,
-        };
-        targetRevisionRef.current = revState;
-        setTargetRevision(revState);
-        setActiveView("target");
-        setSelectedId(imported.events[0]?.id ?? null);
-        setArrangeStatusMsg(null);
-
-        const revToken: RevisionActionToken = {
-          contextEpoch: newEpoch,
-          revisionId: revState.revisionId,
-        };
-        try {
-          const val = await validateRevision(revState.revisionId, revState.score);
-          if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
-            return;
-          }
-          setTargetRevision((prev) =>
-            prev && isCurrentRevision(prev, val.revision_id)
-              ? applyValidationResponse(prev, val)
-              : prev
-          );
-        } catch (valErr) {
-          if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
-            return;
-          }
-          if (valErr instanceof ApiError) {
-            setGlobalError(`校验请求失败 [${valErr.code}]: ${valErr.message}`);
-          }
-        }
-      } else {
-        ownershipRef.current = {
-          contextEpoch: newEpoch,
-          importSeq: myImportSeq,
-          arrangeSeq: nextArrangeSeq,
-          revisionId: null,
-        };
-        targetRevisionRef.current = null;
-        setTargetRevision(null);
-        setActiveView("source");
-        setSelectedId(imported.events[0]?.id ?? null);
-        setArrangeStatusMsg(
-          "已导入原始 MIDI（只读参考，不受 30 音机芯规则拦截）。请点击「生成简洁版」完成改编。"
-        );
+      if (hasUnsavedChanges && (targetRevisionRef.current || sourceScore)) {
+        setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
+        setPendingAction({
+          type: "import_result",
+          fileName: file.name,
+          kind,
+          imported: res.score,
+          openMode,
+        });
+        return;
       }
+
+      await commitImportedScore({
+        fileName: file.name,
+        kind,
+        imported: res.score,
+        openMode,
+      });
     } catch (err) {
       if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
         return;
@@ -277,8 +778,51 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenProjectFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    userInteractedRef.current = true;
+    setGlobalError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseProjectFile(text);
+      if (hasUnsavedChanges && (targetRevisionRef.current || sourceScore)) {
+        setPendingAction({ type: "open_project", project: parsed });
+        return;
+      }
+      activateProject(parsed, true);
+      setEditorNotice(`已加载工程「${parsed.title}」（已重新签发修订号并待校验）`);
+    } catch (err) {
+      setGlobalError(`打开工程失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const resolvePendingAction = async (choice: "save" | "discard" | "cancel") => {
+    const action = pendingAction;
+    if (!action) return;
+    if (choice === "cancel") {
+      setPendingAction(null);
+      return;
+    }
+    if (choice === "save") {
+      handleSaveProjectDownload();
+    }
+    setPendingAction(null);
+    if (action.type === "new") {
+      executeBlankNewScore();
+    } else if (action.type === "import_result") {
+      await commitImportedScore(action);
+    } else if (action.type === "open_project") {
+      activateProject(action.project, true);
+      setEditorNotice(`已加载工程「${action.project.title}」`);
+    }
+  };
+
   const handleArrangeSparse = async () => {
     if (!sourceScore) return;
+    userInteractedRef.current = true;
     const requestedSource = sourceScore;
     const myArrangeSeq = ownershipRef.current.arrangeSeq + 1;
     ownershipRef.current = {
@@ -321,53 +865,31 @@ export const App: React.FC = () => {
       const tr = Number(selectedCand?.transpose_semitones ?? 0);
       const scale = String(selectedCand?.time_scale ?? "1");
       const chosenPart = String(res.candidates?.melody_part ?? melodyPart ?? "");
+      setProjectMode("arranged");
+      setInitialVariants({ sparse: sparseScore });
       setArrangeSelection({ transpose: tr, timeScale: scale, melodyPart: chosenPart });
+
       const revState = createRevisionState(sparseScore, "stale");
+      const session = createEditorSession(revState);
       ownershipRef.current = {
         ...ownershipRef.current,
         revisionId: revState.revisionId,
       };
+      editorSessionRef.current = session;
       targetRevisionRef.current = revState;
-      setTargetRevision(revState);
+      setEditorSession(session);
       setActiveView("target");
-      setSelectedId(sparseScore.events[0]?.id ?? null);
+      setSelectedIds(sparseScore.events[0] ? [sparseScore.events[0].id] : []);
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
+      setHasUnsavedChanges(true);
       setArrangeStatusMsg(
         `已生成简洁版：主旋律=${chosenPart || "auto"}, transpose=${tr}, time_scale=${scale}, 击音=${sparseScore.event_count}`
       );
       setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
 
-      const revToken: RevisionActionToken = {
-        contextEpoch: token.contextEpoch,
-        revisionId: revState.revisionId,
-      };
-      setRevActionBusy(revToken);
-      try {
-        const val = await validateRevision(revState.revisionId, revState.score);
-        if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
-          return;
-        }
-        setTargetRevision((prev) =>
-          prev && isCurrentRevision(prev, val.revision_id)
-            ? applyValidationResponse(prev, val)
-            : prev
-        );
-      } catch (valErr) {
-        if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
-          return;
-        }
-        if (valErr instanceof ApiError) {
-          setGlobalError(`校验请求失败 [${valErr.code}]: ${valErr.message}`);
-        }
-      } finally {
-        setRevActionBusy((curr) =>
-          curr && curr.contextEpoch === revToken.contextEpoch && curr.revisionId === revToken.revisionId
-            ? null
-            : curr
-        );
-      }
+      await validateRevisionOwned(revState, token.contextEpoch);
     } catch (err) {
       if (!isOwnedArrange(ownershipRef.current, token)) {
         return;
@@ -384,76 +906,178 @@ export const App: React.FC = () => {
 
   const handleEditNote = useCallback(
     (eventId: string, patch: { midi?: number; onset_q?: string; duration_q?: string }) => {
-      const current = targetRevisionRef.current;
+      const session = editorSessionRef.current;
+      const current = session.present;
       if (!current) return;
       const next = applyScoreEdit(current, eventId, patch);
       if (next === current) return;
-      ownershipRef.current = {
-        ...ownershipRef.current,
-        revisionId: next.revisionId,
-      };
-      targetRevisionRef.current = next;
-      playerRef.current?.updateScoreMetadata(next.score);
-      setTargetRevision(next);
+      syncSessionCommit(commitRevisionEdit(session, next));
     },
-    []
+    [syncSessionCommit]
   );
 
   const handleCommitRollNotes = useCallback(
-    (nextNotes: Parameters<typeof applyRollCommittedNotes>[1]) => {
-      const current = targetRevisionRef.current;
+    (nextNotes: Parameters<typeof applyRollCommittedNotes>[1], meta?: CommitRollMeta) => {
+      const session = editorSessionRef.current;
+      const current = session.present;
       if (!current) return;
-      const next = applyRollCommittedNotes(current, nextNotes, profile.pitches, 4);
+
+      if (meta?.editKind === "remove") {
+        const remainingIds = new Set(nextNotes.map((n) => String(n.id)));
+        const deletedIds = current.score.events
+          .filter((ev) => !remainingIds.has(ev.id))
+          .map((ev) => ev.id);
+        if (deletedIds.length === 0) return;
+        const mutRes = applyScoreMutationCommand(session, (sc) => deleteNotesOnScore(sc, deletedIds));
+        if (mutRes.changed) {
+          syncSessionCommit(mutRes.session, []);
+        }
+        return;
+      }
+
+      const next = applyRollCommittedNotes(
+        current,
+        nextNotes,
+        profile.pitches,
+        snapDen,
+        meta?.baselineNotes,
+        meta?.editKind
+      );
       if (next === current) return;
-      ownershipRef.current = {
-        ...ownershipRef.current,
-        revisionId: next.revisionId,
-      };
-      targetRevisionRef.current = next;
-      playerRef.current?.updateScoreMetadata(next.score);
-      setTargetRevision(next);
+      syncSessionCommit(commitRevisionEdit(session, next));
     },
-    [profile.pitches]
+    [profile.pitches, snapDen, syncSessionCommit]
+  );
+
+  const handleInsertNoteAtCell = useCallback(
+    (midi: number, onsetQStr: string) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView) return;
+      let createdId: string | null = null;
+      const res = applyScoreMutationCommand(session, (sc) => {
+        const ins = insertNoteOnScore(sc, {
+          midi,
+          onsetQ: parseFraction(onsetQStr),
+          durationQ: normalizeFraction(1n, BigInt(snapDen)),
+          allowedPitches: profile.pitches,
+        });
+        if (!ins) return null;
+        createdId = ins.event.id;
+        return ins.score;
+      });
+      if (res.changed && createdId) {
+        syncSessionCommit(res.session, [createdId]);
+      }
+    },
+    [isReadOnlyView, profile.pitches, snapDen, syncSessionCommit]
+  );
+
+  const handleDeleteSelection = useCallback(() => {
+    const session = editorSessionRef.current;
+    if (!session.present || isReadOnlyView || selectedIds.length === 0) return;
+    const res = applyScoreMutationCommand(session, (sc) => deleteNotesOnScore(sc, selectedIds));
+    if (res.changed) {
+      syncSessionCommit(res.session, []);
+    }
+  }, [isReadOnlyView, selectedIds, syncSessionCommit]);
+
+  const handleCopySelection = useCallback(() => {
+    const current = targetRevisionRef.current;
+    if (!current || selectedIds.length === 0) return;
+    const items = copySelectionToClipboard(current.score, selectedIds);
+    if (items.length > 0) {
+      setClipboard(items);
+      setEditorNotice(`已复制 ${items.length} 个音符；可将播放头定位于目标拍按 Ctrl+V 粘贴。`);
+    }
+  }, [selectedIds]);
+
+  const handlePasteAtPlayhead = useCallback(() => {
+    const session = editorSessionRef.current;
+    if (!session.present || isReadOnlyView || clipboard.length === 0) return;
+    let pastedIds: string[] = [];
+    const snappedCell = Math.max(0, Math.round(playheadQ * snapDen));
+    const anchorQ = normalizeFraction(BigInt(snappedCell), BigInt(snapDen));
+    const res = applyScoreMutationCommand(session, (sc) => {
+      const pasted = pasteClipboardOnScore(sc, clipboard, anchorQ);
+      if (!pasted) return null;
+      pastedIds = pasted.createdIds;
+      return pasted.score;
+    });
+    if (res.changed) {
+      syncSessionCommit(res.session, pastedIds);
+    }
+  }, [clipboard, isReadOnlyView, playheadQ, snapDen, syncSessionCommit]);
+
+  const handleUndo = useCallback(() => {
+    const res = undoEditor(editorSessionRef.current);
+    if (!res.changed || !res.session.present) return;
+    const remainingIds = new Set(res.session.present.score.events.map((e) => e.id));
+    syncSessionCommit(
+      res.session,
+      selectedIds.filter((id) => remainingIds.has(id))
+    );
+  }, [selectedIds, syncSessionCommit]);
+
+  const handleRedo = useCallback(() => {
+    const res = redoEditor(editorSessionRef.current);
+    if (!res.changed || !res.session.present) return;
+    const remainingIds = new Set(res.session.present.score.events.map((e) => e.id));
+    syncSessionCommit(
+      res.session,
+      selectedIds.filter((id) => remainingIds.has(id))
+    );
+  }, [selectedIds, syncSessionCommit]);
+
+  const handleNudgeSelection = useCallback(
+    (deltaUnits: number, den: number, deltaMidi: number) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView || selectedIds.length === 0) return;
+      const deltaQ: FractionVal = normalizeFraction(BigInt(deltaUnits), BigInt(den));
+      const res = applyScoreMutationCommand(session, (sc) =>
+        moveNotesOnScore(sc, selectedIds, deltaQ, deltaMidi)
+      );
+      if (res.changed) {
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, selectedIds, syncSessionCommit]
+  );
+
+  const handleAddMeasure = useCallback(() => {
+    const session = editorSessionRef.current;
+    if (!session.present || isReadOnlyView) return;
+    const res = addMeasureCommand(session);
+    if (res.changed) {
+      syncSessionCommit(res.session);
+    }
+  }, [isReadOnlyView, syncSessionCommit]);
+
+  const handleApplyBpm = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView) return;
+      const res = setSingleTempoBpmCommand(session, bpmDraft);
+      if (res.changed) {
+        syncSessionCommit(res.session);
+        setGlobalError(null);
+      } else {
+        try {
+          const v = parseFraction(bpmDraft);
+          if (v.n <= 0n) setGlobalError("BPM 必须为正数。");
+        } catch {
+          setGlobalError(`无效 BPM 数值: '${bpmDraft}'`);
+        }
+      }
+    },
+    [bpmDraft, isReadOnlyView, syncSessionCommit]
   );
 
   const handleValidateCurrent = async () => {
     const rev = targetRevisionRef.current;
     if (!rev) return;
-    const token: RevisionActionToken = {
-      contextEpoch: ownershipRef.current.contextEpoch,
-      revisionId: rev.revisionId,
-    };
     setGlobalError(null);
-    setRevActionBusy(token);
-    setTargetRevision((prev) =>
-      prev && isCurrentRevision(prev, token.revisionId)
-        ? { ...prev, validation: { ...prev.validation, status: "checking" } }
-        : prev
-    );
-    try {
-      const res = await validateRevision(token.revisionId, rev.score);
-      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
-        return;
-      }
-      setTargetRevision((prev) =>
-        prev && isCurrentRevision(prev, res.revision_id)
-          ? applyValidationResponse(prev, res)
-          : prev
-      );
-    } catch (err) {
-      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
-        return;
-      }
-      if (err instanceof ApiError) {
-        setGlobalError(`校验请求失败 [${err.code}]: ${err.message}`);
-      }
-    } finally {
-      setRevActionBusy((curr) =>
-        curr && curr.contextEpoch === token.contextEpoch && curr.revisionId === token.revisionId
-          ? null
-          : curr
-      );
-    }
+    await validateRevisionOwned(rev, ownershipRef.current.contextEpoch);
   };
 
   const handleExportFormat = async (fmt: "midi" | "musicxml") => {
@@ -465,7 +1089,9 @@ export const App: React.FC = () => {
     };
     setGlobalError(null);
     setRevActionBusy(token);
-    setTargetRevision((prev) => applyExportPending(prev ?? rev, fmt, token.revisionId));
+    setEditorSession((curr) =>
+      curr.present ? { ...curr, present: applyExportPending(curr.present, fmt, token.revisionId) } : curr
+    );
     try {
       const result = await exportRevision(token.revisionId, rev.score, fmt);
       if (!isOwnedRevisionAction(ownershipRef.current, token)) {
@@ -476,11 +1102,12 @@ export const App: React.FC = () => {
         return;
       }
       triggerBrowserDownload(result.blob, result.filename);
-      setTargetRevision((prev) =>
-        prev && isCurrentRevision(prev, result.revisionId)
-          ? applyExportSuccess(prev, fmt, result.revisionId, result.filename)
-          : prev
-      );
+      setEditorSession((curr) => {
+        if (!curr.present || !isCurrentRevision(curr.present, result.revisionId)) return curr;
+        const next = applyExportSuccess(curr.present, fmt, result.revisionId, result.filename);
+        targetRevisionRef.current = next;
+        return { ...curr, present: next };
+      });
     } catch (err) {
       if (!isOwnedRevisionAction(ownershipRef.current, token)) {
         return;
@@ -489,25 +1116,27 @@ export const App: React.FC = () => {
       if (!isCurrentRevision(latest, token.revisionId)) return;
       if (err instanceof ApiError) {
         if (err.revisionId && !isCurrentRevision(latest, err.revisionId)) return;
-        setTargetRevision((prev) =>
-          prev
-            ? applyExportFailure(prev, fmt, token.revisionId, {
-                code: err.code,
-                message: err.message,
-                issues: err.issues,
-              })
-            : prev
-        );
+        setEditorSession((curr) => {
+          if (!curr.present) return curr;
+          const next = applyExportFailure(curr.present, fmt, token.revisionId, {
+            code: err.code,
+            message: err.message,
+            issues: err.issues,
+          });
+          targetRevisionRef.current = next;
+          return { ...curr, present: next };
+        });
       } else {
-        setTargetRevision((prev) =>
-          prev
-            ? applyExportFailure(prev, fmt, token.revisionId, {
-                code: "export_error",
-                message: String(err),
-                issues: [],
-              })
-            : prev
-        );
+        setEditorSession((curr) => {
+          if (!curr.present) return curr;
+          const next = applyExportFailure(curr.present, fmt, token.revisionId, {
+            code: "export_error",
+            message: String(err),
+            issues: [],
+          });
+          targetRevisionRef.current = next;
+          return { ...curr, present: next };
+        });
       }
     } finally {
       setRevActionBusy((curr) =>
@@ -541,16 +1170,45 @@ export const App: React.FC = () => {
   };
 
   const handleTimbreChange = async (nextTimbre: AuditionTimbre) => {
+    userInteractedRef.current = true;
     setTimbre(nextTimbre);
     await playerRef.current?.setTimbre(nextTimbre);
   };
 
+  const handleVolumeChange = (nextVol: number) => {
+    userInteractedRef.current = true;
+    const clamped = clampVolume(nextVol);
+    setVolume(clamped);
+    playerRef.current?.setVolume(clamped);
+  };
+
+  const handleLoopChange = (nextEnabled: boolean, nextStartQ: number, nextEndQ: number) => {
+    userInteractedRef.current = true;
+    const safeStart = Math.max(0, Number.isFinite(nextStartQ) ? nextStartQ : 0);
+    const safeEnd = Math.max(safeStart, Number.isFinite(nextEndQ) ? nextEndQ : safeStart);
+    setLoopEnabled(nextEnabled);
+    setLoopStartQ(safeStart);
+    setLoopEndQ(safeEnd);
+    playerRef.current?.setLoop(nextEnabled, safeStart, safeEnd);
+  };
+
   const jumpToIssue = (issue: IssueWire) => {
     const firstId = issue.event_ids?.[0] ?? null;
-    if (firstId) setSelectedId(firstId);
+    if (firstId) setSelectedIds([firstId]);
     const onset = issue.onset_q ? fractionToNumber(parseFraction(issue.onset_q)) : 0;
+    const ev = displayedScore?.events.find((e) => e.id === firstId);
+    const midi = issue.midi ?? ev?.midi ?? null;
     handleSeek(onset);
-    setScrollTrigger((prev) => ({ q: onset, seq: (prev?.seq ?? 0) + 1 }));
+    setScrollTrigger((prev) => ({ q: onset, midi, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const jumpToEvent = (evId: string) => {
+    const ev = displayedScore?.events.find((e) => e.id === evId);
+    if (!ev) return;
+    const onset = fractionToNumber(parseFraction(ev.onset_q));
+    setSelectedIds([ev.id]);
+    handleSeek(onset);
+    setScrollTrigger((prev) => ({ q: onset, midi: ev.midi, seq: (prev?.seq ?? 0) + 1 }));
   };
 
   const currentIssues: IssueWire[] =
@@ -562,21 +1220,68 @@ export const App: React.FC = () => {
         <div className="topbar-left">
           <div className="brand-title">
             <span className="brand-mark">30</span>
-            <span>八音盒工作台 · W1</span>
+            <span>八音盒工作台 · W2</span>
           </div>
-          <label className="btn btn-primary upload-label">
-            打开 MIDI / MusicXML
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="new-score-btn"
+            onClick={handleRequestNewScore}
+          >
+            新建
+          </button>
+
+          <label className="btn upload-label" title="打开已有 MIDI 或 MusicXML 直接进入可编辑草稿">
+            打开盒谱
+            <input
+              type="file"
+              accept=".mid,.midi,.musicxml,.xml"
+              data-testid="open-box-draft-input"
+              onChange={(e) => void handleUploadWithMode(e, "box_draft")}
+              className="sr-only"
+            />
+          </label>
+
+          <label
+            className="btn upload-label"
+            title="打开钢琴 MIDI 生成简洁版改编，或打开 MusicXML"
+          >
+            导入钢琴 MIDI → 简洁版
             <input
               type="file"
               accept=".mid,.midi,.musicxml,.xml"
               data-testid="score-file-input"
-              onChange={handleUploadFile}
+              onChange={(e) => void handleUploadWithMode(e, "auto_piano")}
               className="sr-only"
             />
           </label>
-          {sourceFilename && (
-            <span className="file-pill" title={sourceFilename}>
-              {sourceFilename} ({sourceKind?.toUpperCase()})
+
+          <label className="btn upload-label" title="打开 .musicbox.json 工程文件">
+            打开工程
+            <input
+              type="file"
+              accept=".json,.musicbox.json"
+              data-testid="open-project-input"
+              onChange={(e) => void handleOpenProjectFile(e)}
+              className="sr-only"
+            />
+          </label>
+
+          <button
+            type="button"
+            className="btn"
+            data-testid="save-project-btn"
+            disabled={!displayedScore}
+            onClick={handleSaveProjectDownload}
+          >
+            保存工程 (.musicbox.json)
+          </button>
+
+          {(targetRevision || sourceFilename) && (
+            <span className="file-pill" data-testid="project-title-pill" title={projectTitle}>
+              {projectTitle}
+              {hasUnsavedChanges ? " *" : ""}
             </span>
           )}
         </div>
@@ -624,8 +1329,61 @@ export const App: React.FC = () => {
             >
               <option value="music_box">八音盒 (本地合成)</option>
               <option value="piano">柔和钢琴 (本地合成)</option>
+              <option value="glockenspiel">钟琴 (本地合成)</option>
             </select>
           </label>
+          <label className="timbre-wrap" title="试听总音量 (0–100%)">
+            <span>音量</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={volume}
+              data-testid="volume-slider"
+              className="volume-slider"
+              aria-label="试听音量"
+              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+            />
+            <span className="volume-pct" data-testid="volume-readout">
+              {Math.round(volume * 100)}%
+            </span>
+          </label>
+          <div className="loop-controls" data-testid="loop-controls">
+            <button
+              type="button"
+              className={`btn btn-small ${loopEnabled ? "btn-primary" : ""}`}
+              data-testid="loop-toggle-btn"
+              data-enabled={loopEnabled ? "true" : "false"}
+              onClick={() => handleLoopChange(!loopEnabled, loopStartQ, loopEndQ)}
+            >
+              循环
+            </button>
+            <input
+              type="number"
+              min={0}
+              step={0.25}
+              value={loopStartQ}
+              data-testid="loop-start-input"
+              className="loop-input"
+              aria-label="循环起点拍"
+              onChange={(e) => handleLoopChange(loopEnabled, Number(e.target.value), loopEndQ)}
+            />
+            <span>–</span>
+            <input
+              type="number"
+              min={0.25}
+              step={0.25}
+              value={loopEndQ}
+              data-testid="loop-end-input"
+              className="loop-input"
+              aria-label="循环终点拍"
+              onChange={(e) => handleLoopChange(loopEnabled, loopStartQ, Number(e.target.value))}
+            />
+            <span className="loop-sec-readout" data-testid="loop-duration-readout">
+              ({loopDurationSec.toFixed(2)}s)
+            </span>
+          </div>
           <div
             className="audio-meter"
             data-testid="audio-meter"
@@ -713,15 +1471,52 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {autosaveError && (
+        <div
+          className="global-banner global-banner--warn"
+          role="alert"
+          data-testid="autosave-error-banner"
+        >
+          <span>{autosaveError}</span>
+          <button
+            type="button"
+            className="btn btn-small btn-primary"
+            data-testid="autosave-backup-btn"
+            onClick={handleSaveProjectDownload}
+          >
+            立即备份 .musicbox.json
+          </button>
+        </div>
+      )}
+
+      {editorNotice && (
+        <div className="global-banner global-banner--info" data-testid="editor-notice">
+          {editorNotice}
+        </div>
+      )}
+
       <div className="workspace-grid">
         <aside className="sidebar-left">
           <section className="panel-card" data-testid="source-status">
-            <h2>1. 源谱与改编</h2>
-            {!sourceScore ? (
+            <h2>1. 工程与源谱状态</h2>
+            {!sourceScore && !targetRevision && (
               <p className="muted-copy">
-                请打开 `.mid` / `.midi`（走 Mido → ScoreIR → 简洁版）或已有 `.musicxml` 八音盒谱。
+                点击「新建」从空白开始创作，点击「打开盒谱」直接编辑现有盒谱草稿，或点击「导入钢琴 MIDI → 简洁版」运行改编。
               </p>
-            ) : (
+            )}
+            {targetRevision && !sourceScore && (
+              <div className="meta-list">
+                <div>
+                  <strong>创作模式:</strong> 空白手工编谱（无外部源谱）
+                </div>
+                <div>
+                  <strong>音符:</strong> {targetRevision.score.event_count} ·{" "}
+                  <strong>总拍:</strong> {targetRevision.score.total_q}q ·{" "}
+                  <strong>小节:</strong> {targetRevision.score.measure_count}
+                </div>
+              </div>
+            )}
+            {sourceScore && (
               <div className="meta-list">
                 <div>
                   <strong>音轨/声部:</strong> {sourceScore.parts.length}（
@@ -775,12 +1570,51 @@ export const App: React.FC = () => {
                 {arrangeStatusMsg && <div className="info-box">{arrangeStatusMsg}</div>}
               </div>
             )}
+
+            {targetRevision && !isReadOnlyView && (
+              <div className="tempo-panel">
+                <div className="tempo-panel-row">
+                  <span>小节数: {targetRevision.score.measure_count} ({targetRevision.score.total_q}q)</span>
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    data-testid="add-measure-btn"
+                    onClick={handleAddMeasure}
+                  >
+                    +1 小节
+                  </button>
+                </div>
+                {isSingleTempoScore(targetRevision.score) ? (
+                  <form className="inline-form" onSubmit={handleApplyBpm}>
+                    <input
+                      type="text"
+                      value={bpmDraft}
+                      data-testid="score-bpm-input"
+                      aria-label="曲谱 BPM"
+                      onChange={(e) => setBpmDraft(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-small" data-testid="apply-bpm-btn">
+                      改 BPM
+                    </button>
+                  </form>
+                ) : (
+                  <div className="muted-copy" data-testid="tempo-map-readonly">
+                    <strong>多速映射保留 (只读):</strong>{" "}
+                    {targetRevision.score.tempos
+                      .map((t) => `@${t.onset_q}q=${t.quarter_bpm}`)
+                      .join(" · ")}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           <section className="panel-card" data-testid="selected-note-panel">
-            <h2>2. 选中音符编辑</h2>
+            <h2>
+              2. 选中音符编辑 {selectedIds.length > 1 ? `(已选 ${selectedIds.length} 音)` : ""}
+            </h2>
             {!selectedEvent ? (
-              <p className="muted-copy">在钢琴卷帘中点击任意音符查看或移动。</p>
+              <p className="muted-copy">在钢琴卷帘中点击、写音或框选任意音符。</p>
             ) : (
               <div className="meta-list">
                 <div>
@@ -963,27 +1797,164 @@ export const App: React.FC = () => {
               )}
             </div>
 
+            {!isReadOnlyView && (
+              <div className="editor-actions-bar">
+                <button
+                  type="button"
+                  className={`btn btn-small ${rollTool === "draw" ? "btn-primary" : ""}`}
+                  data-testid="tool-draw-btn"
+                  onClick={() => setRollTool("draw")}
+                >
+                  写音
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-small ${rollTool === "select" ? "btn-primary" : ""}`}
+                  data-testid="tool-select-btn"
+                  onClick={() => setRollTool("select")}
+                >
+                  框选/移动
+                </button>
+                <label className="snap-label">
+                  <span>吸附</span>
+                  <select
+                    value={snapDen}
+                    data-testid="snap-select"
+                    onChange={(e) => setSnapDen(Number(e.target.value))}
+                  >
+                    <option value={2}>1/2q</option>
+                    <option value={4}>1/4q</option>
+                    <option value={8}>1/8q</option>
+                    <option value={16}>1/16q</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="undo-btn"
+                  disabled={editorSession.past.length === 0}
+                  onClick={handleUndo}
+                >
+                  撤销
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="redo-btn"
+                  disabled={editorSession.future.length === 0}
+                  onClick={handleRedo}
+                >
+                  重做
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="copy-btn"
+                  disabled={selectedIds.length === 0}
+                  onClick={handleCopySelection}
+                >
+                  复制
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="paste-btn"
+                  disabled={clipboard.length === 0}
+                  onClick={handlePasteAtPlayhead}
+                >
+                  粘贴 ({clipboard.length})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="delete-selected-btn"
+                  disabled={selectedIds.length === 0}
+                  onClick={handleDeleteSelection}
+                >
+                  删除
+                </button>
+              </div>
+            )}
+
             <div className="zoom-wrap">
-              <span>卷帘缩放:</span>
+              <span>缩放:</span>
               <input
                 type="range"
                 min={14}
                 max={64}
                 step={2}
                 value={zoomPxPerQ}
+                data-testid="zoom-slider"
                 onChange={(e) => setZoomPxPerQ(Number(e.target.value))}
               />
               <span>{zoomPxPerQ}px/q</span>
             </div>
           </div>
 
+          <div className="allowed-pitches-strip" data-testid="allowed-pitches-palette">
+            <span className="palette-label">30可用音 (点击试听并定位):</span>
+            <div className="palette-chips">
+              {profile.pitches.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  data-testid={`palette-pitch-${p}`}
+                  className={`pitch-chip ${activePaletteMidi === p ? "active" : ""}`}
+                  onClick={() => {
+                    setActivePaletteMidi(p);
+                    void playerRef.current?.previewNote(p);
+                    setScrollTrigger((prev) => ({
+                      q: playheadQ,
+                      midi: p,
+                      seq: (prev?.seq ?? 0) + 1,
+                    }));
+                  }}
+                >
+                  {midiToName(p)}
+                </button>
+              ))}
+            </div>
+            {!isReadOnlyView && (
+              <button
+                type="button"
+                className="btn btn-small"
+                data-testid="insert-palette-pitch-btn"
+                onClick={() => {
+                  const cellIdx = Math.max(0, Math.round(playheadQ * snapDen));
+                  const onsetStr = formatFraction(normalizeFraction(BigInt(cellIdx), BigInt(snapDen)));
+                  void playerRef.current?.previewNote(activePaletteMidi);
+                  handleInsertNoteAtCell(activePaletteMidi, onsetStr);
+                }}
+              >
+                +写入 {midiToName(activePaletteMidi)} @ 播放头
+              </button>
+            )}
+          </div>
+
+          {!isReadOnlyView && outOfRangeEvents.length > 0 && (
+            <div className="out-of-range-bar" data-testid="out-of-range-notes">
+              <span>草稿含越界音 ({outOfRangeEvents.length}，保留可编辑但导出拦截):</span>
+              {outOfRangeEvents.map((ev) => (
+                <button
+                  key={ev.id}
+                  type="button"
+                  data-testid={`out-of-range-chip-${ev.id}`}
+                  className="btn btn-small issue-chip-btn"
+                  onClick={() => jumpToEvent(ev.id)}
+                >
+                  {midiToName(ev.midi)} (MIDI {ev.midi}) @ {ev.onset_q}q
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="roll-note-banner">
-            采用 <code>@audio-ui/react</code> 连续卷帘（F3–A6）并禁用非 30 音机芯行；试听音色切换不改写导出谱及 MIDI Program 10 标记。
+            采用 <code>@audio-ui/react</code> 卷帘：禁用非 30 音行不可写入，拖动或框选（快捷键仅在卷帘聚焦时生效）不改写未操作音符精度；试听音色与音量/循环均不改变导出谱与 MIDI Program 10。
           </div>
 
           {!displayedScore ? (
             <div className="empty-stage">
-              <p>请从左上角打开本地 MIDI 或 MusicXML 开始。</p>
+              <p>请点击左上角「新建」「打开盒谱」或「导入钢琴 MIDI → 简洁版」开始。</p>
             </div>
           ) : (
             <WorkbenchPianoRoll
@@ -991,14 +1962,30 @@ export const App: React.FC = () => {
               allowedPitches={profile.pitches}
               readOnly={isReadOnlyView}
               selectedId={selectedId}
+              selectedIds={selectedIds}
               issues={currentIssues}
               playheadSource={playheadSource}
               zoomPxPerQ={zoomPxPerQ}
+              snapDen={snapDen}
+              rollTool={rollTool}
+              loopRange={{ enabled: loopEnabled, startQ: loopStartQ, endQ: loopEndQ }}
               scrollTrigger={scrollTrigger}
-              onSelectNote={(id) => setSelectedId(id)}
+              onSelectNote={(id) => setSelectedIds(id ? [id] : [])}
+              onSelectNotes={(ids) => setSelectedIds(ids)}
               onSeekQuarter={handleSeek}
               onPreviewPitch={(midi) => void playerRef.current?.previewNote(midi)}
               onCommitRollNotes={handleCommitRollNotes}
+              onInsertNoteAtCell={handleInsertNoteAtCell}
+              onRejectedUnavailablePitch={(midi) =>
+                setEditorNotice(`${midiToName(midi)} (MIDI ${midi}) 不在 30 音机芯可用音范围内，不能直接写入。`)
+              }
+              onDeleteSelection={handleDeleteSelection}
+              onCopySelection={handleCopySelection}
+              onPasteAtPlayhead={handlePasteAtPlayhead}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onNudgeSelection={handleNudgeSelection}
+              onChangeLoopRange={(s, e) => handleLoopChange(true, s, e)}
             />
           )}
         </main>
@@ -1007,7 +1994,7 @@ export const App: React.FC = () => {
           <section className="panel-card">
             <h2>3. 机芯规则与问题定位</h2>
             {!targetRevision ? (
-              <p className="muted-copy">生成目标八音盒谱或导入 MusicXML 后显示。</p>
+              <p className="muted-copy">新建、打开草稿或生成简洁版后显示校验结果。</p>
             ) : (
               <div className="meta-list">
                 <div>
@@ -1117,6 +2104,48 @@ export const App: React.FC = () => {
           </section>
         </aside>
       </div>
+
+      {pendingAction && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          data-testid="unsaved-prompt-modal"
+        >
+          <div className="modal-card">
+            <h3>当前工程有未保存为 .musicbox.json 的改动</h3>
+            <p className="muted-copy">
+              切换前是否将当前修改导出保存为 <code>.musicbox.json</code>？选择「取消」会保留当前谱面不动。
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="unsaved-save-btn"
+                onClick={() => void resolvePendingAction("save")}
+              >
+                保存 .musicbox.json 并继续
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-testid="unsaved-discard-btn"
+                onClick={() => void resolvePendingAction("discard")}
+              >
+                放弃改动
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-testid="unsaved-cancel-btn"
+                onClick={() => void resolvePendingAction("cancel")}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -4,10 +4,12 @@ import {
   parseFraction,
   quarterToSeconds,
   secondsToQuarter,
+  type NoteEventWire,
   type ScoreWire,
+  type TempoEventWire,
 } from "./score";
 
-export type AuditionTimbre = "music_box" | "piano";
+export type AuditionTimbre = "music_box" | "piano" | "glockenspiel";
 
 export interface AudioSignalStats {
   timbre: AuditionTimbre;
@@ -17,337 +19,625 @@ export interface AudioSignalStats {
   nonZeroFrames: number;
   scheduledNotes: number;
   contextState: string;
+  volume?: number;
+  loopEnabled?: boolean;
+  loopStartQ?: number;
+  loopEndQ?: number;
 }
 
-export interface PlaybackCallbacks {
+export interface LoopWindowSec {
+  startQ: number;
+  endQ: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export interface ScheduledNoteItem {
+  id: string;
+  midi: number;
+  onsetQ: number;
+  offsetSec: number;
+  durationSec: number;
+  velocity: number;
+}
+
+export interface WorkbenchPlayerCallbacks {
   onPositionQuarter: (q: number, sec: number) => void;
   onPlayingChange: (playing: boolean) => void;
   onSignalStats: (stats: AudioSignalStats) => void;
 }
 
-interface ScheduledNoteSec {
-  time: number;
-  midi: number;
-  durationSec: number;
-  velocity: number;
+interface ActiveSynthNodes {
+  synth: Tone.PolySynth;
+  effect: Tone.ToneAudioNode | null;
 }
 
-declare global {
-  interface Window {
-    __musicboxAudioStats?: AudioSignalStats;
+export function clampVolume(vol: number): number {
+  if (!Number.isFinite(vol)) return 0.75;
+  return Math.max(0, Math.min(1, vol));
+}
+
+export function volumeToLinearGain(vol: number): number {
+  return clampVolume(vol) * 0.7;
+}
+
+export function computeLoopWindowSec(
+  startQ: number,
+  endQ: number,
+  tempos: readonly TempoEventWire[]
+): LoopWindowSec {
+  const safeStart = Math.max(0, Number.isFinite(startQ) ? startQ : 0);
+  const safeEnd = Math.max(safeStart, Number.isFinite(endQ) ? endQ : safeStart);
+  const startSec = quarterToSeconds(safeStart, tempos);
+  const endSec = quarterToSeconds(safeEnd, tempos);
+  return {
+    startQ: safeStart,
+    endQ: safeEnd,
+    startSec,
+    endSec,
+    durationSec: Math.max(0, endSec - startSec),
+  };
+}
+
+export function collectLoopScheduledEvents(
+  events: readonly NoteEventWire[],
+  tempos: readonly TempoEventWire[],
+  windowStartQ: number,
+  windowEndQ?: number
+): ScheduledNoteItem[] {
+  const baseSec = quarterToSeconds(Math.max(0, windowStartQ), tempos);
+  const hasEndBound = windowEndQ !== undefined && Number.isFinite(windowEndQ);
+  const eps = 1e-9;
+
+  const out: ScheduledNoteItem[] = [];
+  for (const ev of events) {
+    const onsetQ = fractionToNumber(parseFraction(ev.onset_q));
+    if (onsetQ < windowStartQ - eps) continue;
+    // Loop interval is strictly half-open [startQ, endQ); notes at endQ belong to next cycle.
+    if (hasEndBound && onsetQ >= (windowEndQ as number) - eps) continue;
+
+    const rawDurQ = Math.max(1 / 64, fractionToNumber(parseFraction(ev.duration_q)));
+    const noteStartSec = quarterToSeconds(onsetQ, tempos);
+    const noteEndSec = quarterToSeconds(onsetQ + rawDurQ, tempos);
+    const durSec = Math.max(0.06, Math.min(2.6, noteEndSec - noteStartSec));
+    const velocity =
+      ev.velocity !== null && ev.velocity !== undefined
+        ? Math.max(0.1, Math.min(1, ev.velocity / 127))
+        : 0.78;
+
+    out.push({
+      id: ev.id,
+      midi: ev.midi,
+      onsetQ,
+      offsetSec: Math.max(0, noteStartSec - baseSec),
+      durationSec: durSec,
+      velocity,
+    });
   }
+  out.sort((a, b) => a.offsetSec - b.offsetSec || a.midi - b.midi || a.id.localeCompare(b.id));
+  return out;
 }
 
 export class WorkbenchPlayer {
+  private callbacks: WorkbenchPlayerCallbacks;
   private timbre: AuditionTimbre = "music_box";
-  private synth: Tone.PolySynth<Tone.FMSynth | Tone.Synth> | null = null;
-  private gain: Tone.Gain | null = null;
+  private volume = 0.75;
+  private loopEnabled = false;
+  private loopStartQ = 0;
+  private loopEndQ = 4;
+
+  private masterGain: Tone.Gain | null = null;
   private analyser: Tone.Analyser | null = null;
-  private part: Tone.Part<ScheduledNoteSec> | null = null;
+  private synthNodes: ActiveSynthNodes | null = null;
+  private part: Tone.Part | null = null;
   private stopEventId: number | null = null;
   private rafId: number | null = null;
-  private playToken = 0;
+  private previewProbeTimer: number | null = null;
 
-  private playing = false;
-  private startOffsetSec = 0;
-  private currentQuarter = 0;
-  private activeScore: ScoreWire | null = null;
-  private endTimeSec = 0;
-  private scheduledNotes = 0;
+  private currentScore: ScoreWire | null = null;
+  private playOriginSec = 0;
+  private playStartQ = 0;
+  private isPlaying = false;
+  private playToken = 0;
+  private activeSessionHandle: { cancelled: boolean } | null = null;
+  private loopWindow: LoopWindowSec | null = null;
+
   private lastRms = 0;
   private peakRms = 0;
   private nonZeroFrames = 0;
-  private meterDecayUntil = 0;
+  private scheduledNotes = 0;
 
-  private callbacks: PlaybackCallbacks;
-
-  constructor(callbacks: PlaybackCallbacks) {
+  constructor(callbacks: WorkbenchPlayerCallbacks) {
     this.callbacks = callbacks;
-    this.publishStats();
+    this.emitStats();
   }
 
-  private ensureAudioGraph(): void {
-    if (!this.gain) {
-      this.gain = new Tone.Gain(0.45);
-      this.analyser = new Tone.Analyser("waveform", 256);
-      this.gain.connect(this.analyser);
-      this.gain.toDestination();
-    }
-    if (!this.synth) {
-      this.synth = this.buildSynth(this.timbre);
-      this.synth.connect(this.gain);
-    }
-  }
-
-  private buildSynth(timbre: AuditionTimbre): Tone.PolySynth<Tone.FMSynth | Tone.Synth> {
-    if (timbre === "music_box") {
-      // Bright plucked bell/steel-tine envelope (synthesized locally, zero network fetch)
-      const poly = new Tone.PolySynth(Tone.FMSynth, {
-        harmonicity: 3.5,
-        modulationIndex: 4.5,
-        oscillator: { type: "sine" },
-        modulation: { type: "triangle" },
-        envelope: {
-          attack: 0.002,
-          decay: 0.85,
-          sustain: 0.02,
-          release: 0.9,
-        },
-        modulationEnvelope: {
-          attack: 0.001,
-          decay: 0.14,
-          sustain: 0,
-          release: 0.12,
-        },
-      });
-      poly.maxPolyphony = 24;
-      return poly;
-    }
-    // Warm upright/felt piano local synth
-    const poly = new Tone.PolySynth(Tone.Synth, {
-      oscillator: { type: "triangle8" },
-      envelope: {
-        attack: 0.006,
-        decay: 0.55,
-        sustain: 0.2,
-        release: 0.65,
-      },
-    });
-    poly.maxPolyphony = 24;
-    return poly;
-  }
-
-  private disposeScheduleOnly(): void {
-    const transport = Tone.getTransport();
-    transport.stop();
-    transport.cancel(0);
-    if (this.stopEventId !== null) {
-      transport.clear(this.stopEventId);
-      this.stopEventId = null;
-    }
-    if (this.part) {
-      this.part.stop(0);
-      this.part.dispose();
-      this.part = null;
-    }
-    if (this.synth) {
-      this.synth.releaseAll();
-    }
-  }
-
-  private sampleRms(): number {
-    if (!this.analyser) return 0;
-    const raw = this.analyser.getValue();
-    if (!(raw instanceof Float32Array) || raw.length === 0) return 0;
-    let sumSq = 0;
-    for (let i = 0; i < raw.length; i += 1) {
-      const v = raw[i];
-      sumSq += v * v;
-    }
-    return Math.sqrt(sumSq / raw.length);
-  }
-
-  private publishStats(): void {
+  private emitStats(): void {
+    const contextState = this.masterGain ? Tone.getContext().rawContext.state : "suspended";
     const stats: AudioSignalStats = {
       timbre: this.timbre,
-      playing: this.playing,
+      playing: this.isPlaying,
       lastRms: this.lastRms,
       peakRms: this.peakRms,
       nonZeroFrames: this.nonZeroFrames,
       scheduledNotes: this.scheduledNotes,
-      contextState: Tone.getContext().state,
+      contextState,
+      volume: this.volume,
+      loopEnabled: this.loopEnabled,
+      loopStartQ: this.loopStartQ,
+      loopEndQ: this.loopEndQ,
     };
-    window.__musicboxAudioStats = stats;
+    if (typeof window !== "undefined") {
+      (window as unknown as { __musicboxAudioStats?: AudioSignalStats }).__musicboxAudioStats =
+        stats;
+    }
     this.callbacks.onSignalStats(stats);
   }
 
-  private ensureMeterLoop(): void {
-    if (this.rafId !== null) return;
-    const tick = () => {
-      const rms = this.sampleRms();
-      this.lastRms = rms;
-      if (rms > this.peakRms) this.peakRms = rms;
-      if (rms > 1e-5) this.nonZeroFrames += 1;
-
-      if (this.playing && this.activeScore) {
-        const transport = Tone.getTransport();
-        const elapsedSec = this.startOffsetSec + transport.seconds;
-        const totalQ = fractionToNumber(parseFraction(this.activeScore.total_q));
-        const q = secondsToQuarter(elapsedSec, this.activeScore.tempos, totalQ);
-        this.currentQuarter = q;
-        this.callbacks.onPositionQuarter(q, elapsedSec);
-      }
-
-      this.publishStats();
-
-      if (this.playing || performance.now() < this.meterDecayUntil) {
-        this.rafId = window.requestAnimationFrame(tick);
-      } else {
-        this.rafId = null;
-      }
-    };
-    this.rafId = window.requestAnimationFrame(tick);
-  }
-
-  async setTimbre(nextTimbre: AuditionTimbre): Promise<void> {
-    if (this.timbre === nextTimbre) return;
-    const wasPlaying = this.playing;
-    const resumeScore = this.activeScore;
-    const resumeQuarter = this.currentQuarter;
-
-    this.playToken += 1;
-    this.disposeScheduleOnly();
-
-    if (this.synth) {
-      this.synth.dispose();
-      this.synth = null;
-    }
-    this.timbre = nextTimbre;
-    this.ensureAudioGraph();
-    this.publishStats();
-
-    if (wasPlaying && resumeScore) {
-      await this.playScoreFrom(resumeScore, resumeQuarter);
-    }
-  }
-
-  async previewNote(midi: number, durationSec = 0.35): Promise<void> {
+  private async ensureAudioReady(): Promise<void> {
     await Tone.start();
-    this.ensureAudioGraph();
-    if (!this.synth) return;
-    const freq = Tone.Frequency(midi, "midi").toFrequency();
-    this.synth.triggerAttackRelease(freq, durationSec, Tone.now(), 0.72);
-    this.meterDecayUntil = performance.now() + 900;
-    this.ensureMeterLoop();
-  }
-
-  async playScoreFrom(score: ScoreWire, startQ: number): Promise<void> {
-    const token = ++this.playToken;
-    await Tone.start();
-    if (token !== this.playToken) return;
-
-    this.ensureAudioGraph();
-    this.disposeScheduleOnly();
-
-    this.activeScore = score;
-    const totalQ = fractionToNumber(parseFraction(score.total_q));
-    const clampedStartQ = Math.max(0, Math.min(totalQ, startQ));
-    const offsetSec = quarterToSeconds(clampedStartQ, score.tempos);
-    this.startOffsetSec = offsetSec;
-    this.currentQuarter = clampedStartQ;
-
-    const noteItems: ScheduledNoteSec[] = [];
-    let maxEnd = 0.05;
-    for (const ev of score.events) {
-      const onsetQ = parseFraction(ev.onset_q);
-      const durQ = parseFraction(ev.duration_q);
-      const onsetSec = quarterToSeconds(onsetQ, score.tempos);
-      const endSec = quarterToSeconds(
-        fractionToNumber(onsetQ) + fractionToNumber(durQ),
-        score.tempos
-      );
-      if (endSec <= offsetSec) continue;
-      const relTime = Math.max(0, onsetSec - offsetSec);
-      const durSec = Math.max(0.08, Math.min(2.2, endSec - Math.max(onsetSec, offsetSec)));
-      if (relTime + durSec > maxEnd) maxEnd = relTime + durSec;
-      const vel = ev.velocity !== null && ev.velocity !== undefined ? Math.max(0.25, Math.min(1, ev.velocity / 127)) : 0.72;
-      noteItems.push({
-        time: relTime,
-        midi: ev.midi,
-        durationSec: durSec,
-        velocity: vel,
-      });
+    const ctx = Tone.getContext();
+    if (ctx.state !== "running") {
+      await ctx.resume();
     }
-
-    const totalEndSec = Math.max(0.1, quarterToSeconds(totalQ, score.tempos) - offsetSec);
-    this.endTimeSec = Math.max(maxEnd, totalEndSec) + 0.2;
-    this.scheduledNotes = noteItems.length;
-
-    const synth = this.synth;
-    if (!synth) return;
-
-    const part = new Tone.Part<ScheduledNoteSec>((time, item) => {
-      if (!item) return;
-      const freq = Tone.Frequency(item.midi, "midi").toFrequency();
-      synth.triggerAttackRelease(freq, item.durationSec, time, item.velocity);
-    }, noteItems);
-    part.start(0);
-    this.part = part;
-
-    const transport = Tone.getTransport();
-    this.stopEventId = transport.scheduleOnce(() => {
-      if (token !== this.playToken) return;
-      this.stop();
-    }, this.endTimeSec);
-
-    this.playing = true;
-    this.callbacks.onPlayingChange(true);
-    transport.seconds = 0;
-    transport.start("+0.02");
-    this.ensureMeterLoop();
-    this.publishStats();
-  }
-
-  pause(): void {
-    this.playToken += 1;
-    if (this.playing && this.activeScore) {
-      const elapsedSec = this.startOffsetSec + Tone.getTransport().seconds;
-      const totalQ = fractionToNumber(parseFraction(this.activeScore.total_q));
-      this.currentQuarter = secondsToQuarter(elapsedSec, this.activeScore.tempos, totalQ);
-      this.callbacks.onPositionQuarter(this.currentQuarter, elapsedSec);
+    if (!this.masterGain || !this.analyser) {
+      this.masterGain = new Tone.Gain(volumeToLinearGain(this.volume));
+      this.analyser = new Tone.Analyser("waveform", 256);
+      this.masterGain.connect(this.analyser);
+      this.analyser.toDestination();
     }
-    this.playing = false;
-    this.disposeScheduleOnly();
-    this.meterDecayUntil = performance.now() + 300;
-    this.callbacks.onPlayingChange(false);
-    this.publishStats();
-  }
-
-  stop(): void {
-    this.playToken += 1;
-    this.playing = false;
-    this.disposeScheduleOnly();
-    this.startOffsetSec = 0;
-    this.currentQuarter = 0;
-    this.meterDecayUntil = performance.now() + 300;
-    this.callbacks.onPositionQuarter(0, 0);
-    this.callbacks.onPlayingChange(false);
-    this.publishStats();
-  }
-
-  seekQuarter(score: ScoreWire, q: number): void {
-    const totalQ = fractionToNumber(parseFraction(score.total_q));
-    const clampedQ = Math.max(0, Math.min(totalQ, q));
-    this.activeScore = score;
-    this.currentQuarter = clampedQ;
-    const sec = quarterToSeconds(clampedQ, score.tempos);
-    this.callbacks.onPositionQuarter(clampedQ, sec);
-    if (this.playing) {
-      void this.playScoreFrom(score, clampedQ);
+    if (!this.synthNodes) {
+      this.synthNodes = this.buildSynthForTimbre(this.timbre);
     }
   }
 
-  updateScoreMetadata(score: ScoreWire): void {
-    const wasPlaying = this.playing;
-    if (wasPlaying) {
-      this.pause();
+  private buildSynthForTimbre(kind: AuditionTimbre): ActiveSynthNodes {
+    if (!this.masterGain) {
+      throw new Error("Audio gain graph not initialized.");
     }
-    this.activeScore = score;
+    if (kind === "piano") {
+      const filter = new Tone.Filter(2400, "lowpass").connect(this.masterGain);
+      const synth = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "triangle" },
+        envelope: { attack: 0.008, decay: 0.55, sustain: 0.22, release: 0.75 },
+      }).connect(filter);
+      synth.maxPolyphony = 24;
+      return { synth, effect: filter };
+    }
+    if (kind === "glockenspiel") {
+      const highpass = new Tone.Filter(480, "highpass").connect(this.masterGain);
+      const synth = new Tone.PolySynth(Tone.FMSynth, {
+        harmonicity: 7.0,
+        modulationIndex: 11.5,
+        oscillator: { type: "sine" },
+        modulation: { type: "sine" },
+        envelope: { attack: 0.001, decay: 0.42, sustain: 0.04, release: 0.65 },
+        modulationEnvelope: { attack: 0.001, decay: 0.055, sustain: 0.0, release: 0.05 },
+      }).connect(highpass);
+      synth.maxPolyphony = 24;
+      return { synth, effect: highpass };
+    }
+    // music_box default
+    const shelf = new Tone.Filter(360, "highpass").connect(this.masterGain);
+    const synth = new Tone.PolySynth(Tone.FMSynth, {
+      harmonicity: 5.5,
+      modulationIndex: 4.5,
+      oscillator: { type: "sine" },
+      modulation: { type: "triangle" },
+      envelope: { attack: 0.002, decay: 0.95, sustain: 0.0, release: 0.4 },
+      modulationEnvelope: { attack: 0.001, decay: 0.14, sustain: 0.0, release: 0.05 },
+    }).connect(shelf);
+    synth.maxPolyphony = 24;
+    return { synth, effect: shelf };
   }
 
-  dispose(): void {
-    this.playToken += 1;
-    this.playing = false;
-    this.disposeScheduleOnly();
+  private disposeSynthNodes(): void {
+    if (!this.synthNodes) return;
+    try {
+      this.synthNodes.synth.releaseAll();
+      this.synthNodes.synth.disconnect();
+      this.synthNodes.synth.dispose();
+    } catch {
+      // Ignore cleanup errors during rapid switches
+    }
+    try {
+      this.synthNodes.effect?.disconnect();
+      this.synthNodes.effect?.dispose();
+    } catch {
+      // Ignore cleanup errors during rapid switches
+    }
+    this.synthNodes = null;
+  }
+
+  private stopRafLoop(): void {
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    this.synth?.dispose();
-    this.analyser?.dispose();
-    this.gain?.dispose();
-    this.synth = null;
+  }
+
+  private sampleAnalyserRms(): void {
+    if (!this.analyser) return;
+    const raw = this.analyser.getValue();
+    const samples = Array.isArray(raw) ? raw[0] : raw;
+    if (!(samples instanceof Float32Array) || samples.length === 0) return;
+
+    let sumSq = 0;
+    for (let i = 0; i < samples.length; i += 1) {
+      const v = samples[i];
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / samples.length);
+    this.lastRms = rms;
+    if (rms > this.peakRms) this.peakRms = rms;
+    if (rms > 1e-4) this.nonZeroFrames += 1;
+  }
+
+  private startRafLoop(): void {
+    this.stopRafLoop();
+    const tick = () => {
+      if (!this.isPlaying || !this.currentScore) {
+        return;
+      }
+      const transport = Tone.getTransport();
+      this.sampleAnalyserRms();
+
+      if (this.loopWindow && this.loopWindow.durationSec > 1e-6) {
+        const rawSec = Math.max(0, transport.seconds);
+        const modSec = rawSec % this.loopWindow.durationSec;
+        const absSec = this.loopWindow.startSec + modSec;
+        const totalQNum = fractionToNumber(parseFraction(this.currentScore.total_q));
+        const q = secondsToQuarter(absSec, this.currentScore.tempos, Math.max(totalQNum, this.loopWindow.endQ));
+        this.playStartQ = q;
+        this.callbacks.onPositionQuarter(q, absSec);
+      } else {
+        const elapsedSec = Math.max(0, transport.seconds);
+        const absSec = this.playOriginSec + elapsedSec;
+        const totalQNum = fractionToNumber(parseFraction(this.currentScore.total_q));
+        const q = secondsToQuarter(absSec, this.currentScore.tempos, totalQNum);
+        this.playStartQ = q;
+        this.callbacks.onPositionQuarter(q, absSec);
+      }
+
+      this.emitStats();
+      this.rafId = window.requestAnimationFrame(tick);
+    };
+    this.rafId = window.requestAnimationFrame(tick);
+  }
+
+  private cancelAllScheduled(): void {
+    this.playToken += 1;
+    if (this.activeSessionHandle) {
+      this.activeSessionHandle.cancelled = true;
+      this.activeSessionHandle = null;
+    }
+    this.stopRafLoop();
+
+    const transport = Tone.getTransport();
+    if (this.stopEventId !== null) {
+      transport.clear(this.stopEventId);
+      this.stopEventId = null;
+    }
+    transport.loop = false;
+    transport.stop();
+    transport.cancel(0);
+    transport.seconds = 0;
+
+    if (this.part) {
+      try {
+        this.part.stop(0);
+        this.part.dispose();
+      } catch {
+        // Ignore disposal errors
+      }
+      this.part = null;
+    }
+    try {
+      this.synthNodes?.synth.releaseAll();
+    } catch {
+      // Ignore release errors
+    }
+    this.scheduledNotes = 0;
+  }
+
+  async playScoreFrom(score: ScoreWire, fromQ: number): Promise<void> {
+    this.cancelAllScheduled();
+    await this.ensureAudioReady();
+
+    this.currentScore = score;
+    const totalQNum = Math.max(0, fractionToNumber(parseFraction(score.total_q)));
+    const clampedFromQ = Math.max(0, Math.min(totalQNum, fromQ));
+    const token = this.playToken;
+    const sessionHandle = { cancelled: false };
+    this.activeSessionHandle = sessionHandle;
+
+    const transport = Tone.getTransport();
+    transport.cancel(0);
+    transport.stop();
+    transport.seconds = 0;
+    transport.bpm.value = 120;
+
+    const activeLoop =
+      this.loopEnabled && this.loopEndQ > this.loopStartQ
+        ? computeLoopWindowSec(this.loopStartQ, this.loopEndQ, score.tempos)
+        : null;
+
+    if (activeLoop && activeLoop.durationSec > 1e-6) {
+      this.loopWindow = activeLoop;
+      this.playOriginSec = activeLoop.startSec;
+
+      const items = collectLoopScheduledEvents(
+        score.events,
+        score.tempos,
+        activeLoop.startQ,
+        activeLoop.endQ
+      );
+      this.scheduledNotes = items.length;
+
+      const part = new Tone.Part<{
+        time: number;
+        midi: number;
+        dur: number;
+        vel: number;
+      }>((time, value) => {
+        if (token !== this.playToken || sessionHandle.cancelled || !this.synthNodes) return;
+        const freq = Tone.Frequency(value.midi, "midi").toFrequency();
+        const dur =
+          this.timbre === "music_box"
+            ? Math.min(value.dur, 0.55)
+            : this.timbre === "glockenspiel"
+              ? Math.min(value.dur, 0.45)
+              : value.dur;
+        this.synthNodes.synth.triggerAttackRelease(freq, dur, time, value.vel);
+      }, items.map((it) => ({
+        time: it.offsetSec,
+        midi: it.midi,
+        dur: it.durationSec,
+        vel: it.velocity,
+      })));
+
+      transport.loop = true;
+      transport.loopStart = 0;
+      transport.loopEnd = activeLoop.durationSec;
+
+      const startInWindowQ =
+        clampedFromQ >= activeLoop.startQ - 1e-6 && clampedFromQ < activeLoop.endQ - 1e-6
+          ? clampedFromQ
+          : activeLoop.startQ;
+      const startOffsetSec = Math.max(
+        0,
+        Math.min(
+          activeLoop.durationSec - 1e-4,
+          quarterToSeconds(startInWindowQ, score.tempos) - activeLoop.startSec
+        )
+      );
+
+      this.playStartQ = startInWindowQ;
+      this.callbacks.onPositionQuarter(startInWindowQ, activeLoop.startSec + startOffsetSec);
+
+      part.start(0);
+      this.part = part;
+      this.isPlaying = true;
+      this.callbacks.onPlayingChange(true);
+      this.emitStats();
+      transport.start(undefined, startOffsetSec);
+      this.startRafLoop();
+      return;
+    }
+
+    // Standard non-looping playback from clampedFromQ to score end
+    this.loopWindow = null;
+    this.playStartQ = clampedFromQ;
+    this.playOriginSec = quarterToSeconds(clampedFromQ, score.tempos);
+    const totalEndSec = quarterToSeconds(totalQNum, score.tempos);
+    const remainingSec = Math.max(0.25, totalEndSec - this.playOriginSec + 0.15);
+
+    const items = collectLoopScheduledEvents(score.events, score.tempos, clampedFromQ);
+    this.scheduledNotes = items.length;
+
+    const part = new Tone.Part<{
+      time: number;
+      midi: number;
+      dur: number;
+      vel: number;
+    }>((time, value) => {
+      if (token !== this.playToken || sessionHandle.cancelled || !this.synthNodes) return;
+      const freq = Tone.Frequency(value.midi, "midi").toFrequency();
+      const dur =
+        this.timbre === "music_box"
+          ? Math.min(value.dur, 0.55)
+          : this.timbre === "glockenspiel"
+            ? Math.min(value.dur, 0.45)
+            : value.dur;
+      this.synthNodes.synth.triggerAttackRelease(freq, dur, time, value.vel);
+    }, items.map((it) => ({
+      time: it.offsetSec,
+      midi: it.midi,
+      dur: it.durationSec,
+      vel: it.velocity,
+    })));
+    part.start(0);
+    this.part = part;
+
+    this.stopEventId = transport.scheduleOnce(() => {
+      if (token !== this.playToken || sessionHandle.cancelled) return;
+      this.cancelAllScheduled();
+      this.isPlaying = false;
+      this.lastRms = 0;
+      this.callbacks.onPlayingChange(false);
+      this.callbacks.onPositionQuarter(totalQNum, totalEndSec);
+      this.emitStats();
+    }, remainingSec);
+
+    this.isPlaying = true;
+    this.callbacks.onPlayingChange(true);
+    this.emitStats();
+    transport.start(undefined, 0);
+    this.startRafLoop();
+  }
+
+  pause(): void {
+    const score = this.currentScore;
+    const savedQ = this.playStartQ;
+    this.cancelAllScheduled();
+    this.isPlaying = false;
+    this.lastRms = 0;
+    this.callbacks.onPlayingChange(false);
+    if (score) {
+      const sec = quarterToSeconds(savedQ, score.tempos);
+      this.callbacks.onPositionQuarter(savedQ, sec);
+    }
+    this.emitStats();
+  }
+
+  stop(): void {
+    this.cancelAllScheduled();
+    this.isPlaying = false;
+    this.lastRms = 0;
+    this.playOriginSec = 0;
+    this.playStartQ = 0;
+    this.callbacks.onPlayingChange(false);
+    this.callbacks.onPositionQuarter(0, 0);
+    this.emitStats();
+  }
+
+  seekQuarter(score: ScoreWire, q: number): void {
+    const totalQNum = Math.max(0, fractionToNumber(parseFraction(score.total_q)));
+    const clamped = Math.max(0, Math.min(totalQNum, q));
+    const sec = quarterToSeconds(clamped, score.tempos);
+    this.currentScore = score;
+    this.playStartQ = clamped;
+    this.callbacks.onPositionQuarter(clamped, sec);
+    if (this.isPlaying) {
+      void this.playScoreFrom(score, clamped);
+    }
+  }
+
+  async setTimbre(nextTimbre: AuditionTimbre): Promise<void> {
+    if (nextTimbre === this.timbre) return;
+    const wasPlaying = this.isPlaying;
+    const resumeScore = this.currentScore;
+    const resumeQ = this.playStartQ;
+
+    this.cancelAllScheduled();
+    this.isPlaying = false;
+    this.lastRms = 0;
+    if (wasPlaying) {
+      this.callbacks.onPlayingChange(false);
+    }
+    this.timbre = nextTimbre;
+    if (this.masterGain) {
+      this.disposeSynthNodes();
+      this.synthNodes = this.buildSynthForTimbre(nextTimbre);
+    }
+    this.emitStats();
+
+    if (wasPlaying && resumeScore) {
+      await this.playScoreFrom(resumeScore, resumeQ);
+    }
+  }
+
+  setVolume(nextVolume: number): void {
+    const clamped = clampVolume(nextVolume);
+    this.volume = clamped;
+    if (this.masterGain) {
+      this.masterGain.gain.setValueAtTime(volumeToLinearGain(clamped), Tone.now());
+    }
+    this.emitStats();
+  }
+
+  setLoop(enabled: boolean, startQ: number, endQ: number): void {
+    const safeStart = Math.max(0, Number.isFinite(startQ) ? startQ : 0);
+    const safeEnd = Math.max(safeStart, Number.isFinite(endQ) ? endQ : safeStart);
+    const changed =
+      this.loopEnabled !== enabled ||
+      Math.abs(this.loopStartQ - safeStart) > 1e-6 ||
+      Math.abs(this.loopEndQ - safeEnd) > 1e-6;
+    this.loopEnabled = enabled;
+    this.loopStartQ = safeStart;
+    this.loopEndQ = safeEnd;
+
+    if (!changed) {
+      this.emitStats();
+      return;
+    }
+
+    if (this.isPlaying && this.currentScore) {
+      const score = this.currentScore;
+      const startFrom = enabled ? safeStart : this.playStartQ;
+      void this.playScoreFrom(score, startFrom);
+    } else {
+      this.emitStats();
+    }
+  }
+
+  updateScoreMetadata(score: ScoreWire): void {
+    this.currentScore = score;
+  }
+
+  async previewNote(midi: number): Promise<void> {
+    await this.ensureAudioReady();
+    if (!this.synthNodes) return;
+    const freq = Tone.Frequency(midi, "midi").toFrequency();
+    this.synthNodes.synth.triggerAttackRelease(freq, 0.35, Tone.now(), 0.85);
+    this.emitStats();
+
+    if (this.previewProbeTimer !== null) {
+      window.clearInterval(this.previewProbeTimer);
+      this.previewProbeTimer = null;
+    }
+    let samples = 0;
+    this.previewProbeTimer = window.setInterval(() => {
+      this.sampleAnalyserRms();
+      this.emitStats();
+      samples += 1;
+      if (samples >= 10 && this.previewProbeTimer !== null) {
+        window.clearInterval(this.previewProbeTimer);
+        this.previewProbeTimer = null;
+      }
+    }, 30);
+  }
+
+  getStats(): AudioSignalStats {
+    const contextState =
+      typeof window !== "undefined" ? Tone.getContext().rawContext.state : "suspended";
+    return {
+      timbre: this.timbre,
+      playing: this.isPlaying,
+      lastRms: this.lastRms,
+      peakRms: this.peakRms,
+      nonZeroFrames: this.nonZeroFrames,
+      scheduledNotes: this.scheduledNotes,
+      contextState,
+      volume: this.volume,
+      loopEnabled: this.loopEnabled,
+      loopStartQ: this.loopStartQ,
+      loopEndQ: this.loopEndQ,
+    };
+  }
+
+  dispose(): void {
+    this.cancelAllScheduled();
+    if (this.previewProbeTimer !== null) {
+      window.clearInterval(this.previewProbeTimer);
+      this.previewProbeTimer = null;
+    }
+    this.isPlaying = false;
+    this.disposeSynthNodes();
+    try {
+      this.analyser?.disconnect();
+      this.analyser?.dispose();
+    } catch {
+      // Ignore cleanup errors
+    }
+    try {
+      this.masterGain?.disconnect();
+      this.masterGain?.dispose();
+    } catch {
+      // Ignore cleanup errors
+    }
     this.analyser = null;
-    this.gain = null;
+    this.masterGain = null;
   }
 }

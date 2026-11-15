@@ -459,17 +459,162 @@ export function applyExportFailure(
   };
 }
 
-function recomputeTotalQ(score: ScoreWire, events: readonly NoteEventWire[]): string {
-  let maxQ = parseFraction(score.total_q);
-  for (const m of score.measures) {
-    const endM = parseFraction(m.end_q);
-    if (cmpFraction(endM, maxQ) > 0) maxQ = endM;
+export function sortNoteEvents(events: readonly NoteEventWire[]): NoteEventWire[] {
+  return [...events].sort((a, b) => {
+    const cmpOnset = cmpFraction(parseFraction(a.onset_q), parseFraction(b.onset_q));
+    if (cmpOnset !== 0) return cmpOnset;
+    if (a.midi !== b.midi) return a.midi - b.midi;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function snapFraction(f: FractionVal, snapDen: number): FractionVal {
+  const den = BigInt(Math.max(1, Math.round(snapDen)));
+  const scaled = (2n * f.n * den + (f.n >= 0n ? f.d : -f.d)) / (2n * f.d);
+  return normalizeFraction(scaled, den);
+}
+
+export function generateUniqueEventId(existing: readonly NoteEventWire[], prefix = "usr"): string {
+  const used = new Set(existing.map((e) => e.id));
+  let maxNum = 0;
+  const re = new RegExp(`^${prefix}_(\\d+)$`);
+  for (const id of used) {
+    const m = re.exec(id);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
   }
+  let idx = maxNum + 1;
+  while (used.has(`${prefix}_${String(idx).padStart(5, "0")}`)) {
+    idx += 1;
+  }
+  return `${prefix}_${String(idx).padStart(5, "0")}`;
+}
+
+export function newScore(title = "未命名八音盒作品"): ScoreWire {
+  return {
+    schema_version: 1,
+    source_sha256: null,
+    parts: ["P1"],
+    part_names: { P1: "Music Box" },
+    total_q: "4",
+    measure_count: 1,
+    event_count: 0,
+    measures: [
+      {
+        measure_index: 0,
+        measure: "1",
+        start_q: "0",
+        end_q: "4",
+        length_q: "4",
+        nominal_q: "4",
+        beats: 4,
+        beat_type: 4,
+        implicit: false,
+      },
+    ],
+    tempos: [{ onset_q: "0", quarter_bpm: "120", source: "score" }],
+    events: [],
+    warnings: [],
+    unsupported_issues: [],
+    metadata: { title, manual: true },
+  };
+}
+
+export function addMeasureToScore(score: ScoreWire): ScoreWire {
+  const last = score.measures[score.measures.length - 1];
+  const beats = last?.beats ?? 4;
+  const beatType = last?.beat_type ?? 4;
+  const nominalQ = last
+    ? parseFraction(last.nominal_q)
+    : normalizeFraction(BigInt(beats * 4), BigInt(beatType));
+  const startQ = last ? parseFraction(last.end_q) : { n: 0n, d: 1n };
+  const endQ = addFraction(startQ, nominalQ);
+  const nextIndex = score.measures.length;
+  const parsedLastLabel = last ? Number.parseInt(last.measure, 10) : 0;
+  const nextLabel = Number.isFinite(parsedLastLabel) && parsedLastLabel >= 1
+    ? String(parsedLastLabel + 1)
+    : String(nextIndex + 1);
+
+  const nextMeasure: MeasureSpanWire = {
+    measure_index: nextIndex,
+    measure: nextLabel,
+    start_q: formatFraction(startQ),
+    end_q: formatFraction(endQ),
+    length_q: formatFraction(nominalQ),
+    nominal_q: formatFraction(nominalQ),
+    beats,
+    beat_type: beatType,
+    implicit: false,
+  };
+  const measures = [...score.measures, nextMeasure];
+  return {
+    ...score,
+    measures,
+    measure_count: measures.length,
+    total_q: nextMeasure.end_q,
+  };
+}
+
+export function ensureScoreCoversEnd(score: ScoreWire, endQ: FractionVal): ScoreWire {
+  let curr = score;
+  if (curr.measures.length === 0) {
+    curr = addMeasureToScore({ ...curr, measures: [] });
+  }
+  while (
+    curr.measures.length === 0 ||
+    cmpFraction(parseFraction(curr.measures[curr.measures.length - 1].end_q), endQ) < 0
+  ) {
+    curr = addMeasureToScore(curr);
+  }
+  const finalEndQ = curr.measures[curr.measures.length - 1].end_q;
+  if (curr.total_q !== finalEndQ) {
+    return {
+      ...curr,
+      total_q: finalEndQ,
+      measure_count: curr.measures.length,
+    };
+  }
+  return curr;
+}
+
+export function isSingleTempoScore(score: ScoreWire): boolean {
+  if (score.tempos.length !== 1) return false;
+  const onset = parseFraction(score.tempos[0].onset_q);
+  return cmpFraction(onset, { n: 0n, d: 1n }) <= 0;
+}
+
+export function setSingleTempoBpm(score: ScoreWire, bpmInput: string | number): ScoreWire {
+  if (!isSingleTempoScore(score)) {
+    return score;
+  }
+  let parsed: FractionVal;
+  try {
+    parsed = parseFraction(bpmInput);
+  } catch {
+    return score;
+  }
+  if (cmpFraction(parsed, { n: 0n, d: 1n }) <= 0) {
+    return score;
+  }
+  const formatted = formatFraction(parsed);
+  if (formatted === score.tempos[0].quarter_bpm) {
+    return score;
+  }
+  return {
+    ...score,
+    tempos: [{ ...score.tempos[0], quarter_bpm: formatted }],
+  };
+}
+
+export function maxEventsEndQ(events: readonly NoteEventWire[]): FractionVal {
+  let maxQ: FractionVal = { n: 0n, d: 1n };
   for (const ev of events) {
     const endE = addFraction(parseFraction(ev.onset_q), parseFraction(ev.duration_q));
     if (cmpFraction(endE, maxQ) > 0) maxQ = endE;
   }
-  return formatFraction(maxQ);
+  return maxQ;
 }
 
 export function applyScoreEdit(
@@ -501,114 +646,94 @@ export function applyScoreEdit(
 
   if (!changed) return state;
 
-  const sortedEvents = [...nextEvents].sort((a, b) => {
-    const cmpOnset = cmpFraction(parseFraction(a.onset_q), parseFraction(b.onset_q));
-    if (cmpOnset !== 0) return cmpOnset;
-    if (a.midi !== b.midi) return a.midi - b.midi;
-    return a.id.localeCompare(b.id);
-  });
-
-  const nextScore: ScoreWire = {
-    ...state.score,
-    events: sortedEvents,
-    event_count: sortedEvents.length,
-    total_q: recomputeTotalQ(state.score, sortedEvents),
-  };
-
-  const revisionId = nextRevisionId();
-  return {
-    revisionId,
-    score: nextScore,
-    validation: {
-      status: "stale",
-      revisionId,
-      passed: false,
-      issues: [],
+  const sortedEvents = sortNoteEvents(nextEvents);
+  const nextScore = ensureScoreCoversEnd(
+    {
+      ...state.score,
+      events: sortedEvents,
+      event_count: sortedEvents.length,
     },
-    readback: {
-      midi: { status: "idle", revisionId },
-      musicxml: { status: "idle", revisionId },
-    },
-  };
+    maxEventsEndQ(sortedEvents)
+  );
+
+  return createRevisionState(nextScore, "stale");
+}
+
+export interface RollNoteSnapshot {
+  id: string | number;
+  pitch: number;
+  start: number;
+  length: number;
 }
 
 export function applyRollCommittedNotes(
   state: WorkbenchRevisionState,
-  rollNotes: ReadonlyArray<{ id: string | number; pitch: number; start: number; length: number }>,
-  allowedPitches: readonly number[],
-  snapDen = 4
+  rollNotes: ReadonlyArray<RollNoteSnapshot>,
+  _allowedPitches: readonly number[],
+  snapDen = 4,
+  baselineRollNotes?: ReadonlyArray<RollNoteSnapshot>,
+  editKind?: string
 ): WorkbenchRevisionState {
   const byId = new Map(rollNotes.map((n) => [String(n.id), n]));
+  const baselineById = baselineRollNotes
+    ? new Map(baselineRollNotes.map((n) => [String(n.id), n]))
+    : null;
   let anyChanged = false;
+  const allowDurationChange = editKind !== "move" && editKind !== "duplicate";
+  const allowPitchChange = editKind !== "resize";
+
   const nextEvents = state.score.events.map((ev) => {
     const edited = byId.get(ev.id);
     if (!edited) return ev;
 
-    const origStart = fractionToNumber(parseFraction(ev.onset_q));
-    const origDur = fractionToNumber(parseFraction(ev.duration_q));
+    const base = baselineById?.get(ev.id);
+    const origStart = base ? base.start : fractionToNumber(parseFraction(ev.onset_q));
+    const origDur = base ? base.length : fractionToNumber(parseFraction(ev.duration_q));
+    const origPitch = base ? Math.round(base.pitch) : ev.midi;
+
     const startChanged = Math.abs(edited.start - origStart) > 1e-4;
-    const durChanged = Math.abs(edited.length - origDur) > 1e-4;
-    const pitchChanged = Math.round(edited.pitch) !== ev.midi;
+    const durChanged = allowDurationChange && Math.abs(edited.length - origDur) > 1e-4;
+    const pitchChanged = allowPitchChange && Math.round(edited.pitch) !== origPitch;
 
     if (!startChanged && !durChanged && !pitchChanged) {
       return ev;
     }
     anyChanged = true;
 
-    const snappedPitch = pitchChanged
-      ? allowedPitches.length > 0
-        ? nearestAllowedPitch(Math.round(edited.pitch), allowedPitches)
-        : Math.round(edited.pitch)
-      : ev.midi;
-
+    const nextMidi = pitchChanged ? Math.max(0, Math.min(127, Math.round(edited.pitch))) : ev.midi;
     const nextOnsetStr = startChanged
       ? formatFraction(numberToFraction(Math.max(0, edited.start), snapDen))
       : ev.onset_q;
-    const minDur = { n: 1n, d: BigInt(snapDen) };
-    const nextDurFrac = durChanged
-      ? numberToFraction(Math.max(1 / snapDen, edited.length), snapDen)
-      : parseFraction(ev.duration_q);
-    const clampedDur = cmpFraction(nextDurFrac, minDur) < 0 ? minDur : nextDurFrac;
+
+    let nextDurStr = ev.duration_q;
+    if (durChanged) {
+      const minDur = { n: 1n, d: BigInt(Math.max(1, snapDen)) };
+      const rawDurFrac = numberToFraction(Math.max(1 / Math.max(1, snapDen), edited.length), snapDen);
+      const clampedDur = cmpFraction(rawDurFrac, minDur) < 0 ? minDur : rawDurFrac;
+      nextDurStr = formatFraction(clampedDur);
+    }
 
     return {
       ...ev,
-      midi: snappedPitch,
+      midi: nextMidi,
       onset_q: nextOnsetStr,
-      duration_q: formatFraction(clampedDur),
+      duration_q: nextDurStr,
     };
   });
 
   if (!anyChanged) return state;
 
-  const sortedEvents = [...nextEvents].sort((a, b) => {
-    const cmpOnset = cmpFraction(parseFraction(a.onset_q), parseFraction(b.onset_q));
-    if (cmpOnset !== 0) return cmpOnset;
-    if (a.midi !== b.midi) return a.midi - b.midi;
-    return a.id.localeCompare(b.id);
-  });
-
-  const nextScore: ScoreWire = {
-    ...state.score,
-    events: sortedEvents,
-    event_count: sortedEvents.length,
-    total_q: recomputeTotalQ(state.score, sortedEvents),
-  };
-
-  const revisionId = nextRevisionId();
-  return {
-    revisionId,
-    score: nextScore,
-    validation: {
-      status: "stale",
-      revisionId,
-      passed: false,
-      issues: [],
+  const sortedEvents = sortNoteEvents(nextEvents);
+  const nextScore = ensureScoreCoversEnd(
+    {
+      ...state.score,
+      events: sortedEvents,
+      event_count: sortedEvents.length,
     },
-    readback: {
-      midi: { status: "idle", revisionId },
-      musicxml: { status: "idle", revisionId },
-    },
-  };
+    maxEventsEndQ(sortedEvents)
+  );
+
+  return createRevisionState(nextScore, "stale");
 }
 
 export interface WorkspaceOwnership {

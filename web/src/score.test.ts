@@ -1,20 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
+  addMeasureToScore,
   applyExportFailure,
   applyExportSuccess,
+  applyRollCommittedNotes,
   applyScoreEdit,
   applyValidationResponse,
   buildTempoSegments,
   createInitialOwnership,
   createRevisionState,
+  ensureScoreCoversEnd,
   formatFraction,
   isCurrentRevision,
   isOwnedArrange,
   isOwnedImport,
   isOwnedRevisionAction,
+  newScore,
   parseFraction,
   quarterToSeconds,
   secondsToQuarter,
+  setSingleTempoBpm,
   type ArrangeOwnershipToken,
   type ScoreWire,
   type WorkspaceOwnership,
@@ -171,5 +176,142 @@ describe("request ownership guards", () => {
     expect(isOwnedArrange(ownership, arrangeB)).toBe(false);
     expect(isOwnedRevisionAction(ownership, revActionB)).toBe(false);
     expect(isOwnedRevisionAction(ownership, { contextEpoch: 2, revisionId: "rev-11" })).toBe(true);
+  });
+});
+
+describe("precision regression for short 1/16q notes and disallowed pitch preservation", () => {
+  it("preserves untouched 1/16q note and source_refs when sibling note is dragged", () => {
+    const score = makeMinimalScore();
+    score.events[0] = {
+      ...score.events[0],
+      id: "src_00001",
+      onset_q: "0",
+      duration_q: "1/16",
+      source_refs: [
+        {
+          part: "P1",
+          measure: "1",
+          measure_index: 0,
+          note_index: 1,
+          onset_q: "0",
+          duration_q: "1/16",
+          voice: "1",
+          staff: "1",
+          midi: 72,
+          pitch: "C5",
+        },
+      ],
+    };
+    const rev1 = createRevisionState(score);
+    const baseline = [
+      { id: "src_00001", pitch: 72, start: 0, length: 0.0625 },
+      { id: "n2", pitch: 74, start: 1, length: 1 },
+    ];
+    // Simulate move of n2 with snapDen=4 even when roll returned clamped length 0.125 on short note
+    const rev2 = applyRollCommittedNotes(
+      rev1,
+      [
+        { id: "src_00001", pitch: 72, start: 0, length: 0.125 },
+        { id: "n2", pitch: 74, start: 2, length: 1 },
+      ],
+      [72, 74, 76],
+      4,
+      baseline,
+      "move"
+    );
+
+    const shortEv = rev2.score.events.find((e) => e.id === "src_00001")!;
+    const movedEv = rev2.score.events.find((e) => e.id === "n2")!;
+    expect(shortEv.onset_q).toBe("0");
+    expect(shortEv.duration_q).toBe("1/16");
+    expect(shortEv.source_refs).toHaveLength(1);
+    expect(shortEv.source_refs[0].duration_q).toBe("1/16");
+    expect(movedEv.onset_q).toBe("2");
+    expect(movedEv.duration_q).toBe("1");
+  });
+
+  it("preserves 1/16q duration when moving the short note's own onset", () => {
+    const score = makeMinimalScore();
+    score.events[0] = { ...score.events[0], id: "short1", onset_q: "0", duration_q: "1/16" };
+    const rev1 = createRevisionState(score);
+    const baseline = [
+      { id: "short1", pitch: 72, start: 0, length: 0.0625 },
+      { id: "n2", pitch: 74, start: 1, length: 1 },
+    ];
+    const rev2 = applyRollCommittedNotes(
+      rev1,
+      [
+        { id: "short1", pitch: 72, start: 0.5, length: 0.125 },
+        { id: "n2", pitch: 74, start: 1, length: 1 },
+      ],
+      [72, 74],
+      4,
+      baseline,
+      "move"
+    );
+    const movedShort = rev2.score.events.find((e) => e.id === "short1")!;
+    expect(movedShort.onset_q).toBe("1/2");
+    expect(movedShort.duration_q).toBe("1/16");
+  });
+
+  it("does not silently coerce pitch when dragged onto an unavailable MIDI pitch", () => {
+    const score = makeMinimalScore();
+    const rev1 = createRevisionState(score);
+    const baseline = [
+      { id: "n1", pitch: 72, start: 0, length: 0.5 },
+      { id: "n2", pitch: 74, start: 1, length: 1 },
+    ];
+    const rev2 = applyRollCommittedNotes(
+      rev1,
+      [
+        { id: "n1", pitch: 54, start: 0, length: 0.5 },
+        { id: "n2", pitch: 74, start: 1, length: 1 },
+      ],
+      [53, 55, 72, 74],
+      4,
+      baseline,
+      "move"
+    );
+    expect(rev2.score.events.find((e) => e.id === "n1")!.midi).toBe(54);
+  });
+});
+
+describe("manual score helpers: newScore, addMeasure, ensureScoreCoversEnd, setSingleTempoBpm", () => {
+  it("creates a blank 4/4 120 BPM score and expands full measures cleanly", () => {
+    const blank = newScore("My Waltz");
+    expect(blank.total_q).toBe("4");
+    expect(blank.measure_count).toBe(1);
+    expect(blank.event_count).toBe(0);
+    expect(blank.parts).toEqual(["P1"]);
+    expect(blank.tempos).toEqual([{ onset_q: "0", quarter_bpm: "120", source: "score" }]);
+
+    const twoBars = addMeasureToScore(blank);
+    expect(twoBars.measure_count).toBe(2);
+    expect(twoBars.total_q).toBe("8");
+    expect(twoBars.measures[1]).toMatchObject({
+      measure_index: 1,
+      measure: "2",
+      start_q: "4",
+      end_q: "8",
+      length_q: "4",
+      nominal_q: "4",
+      beats: 4,
+      beat_type: 4,
+      implicit: false,
+    });
+
+    const threeBars = ensureScoreCoversEnd(twoBars, parseFraction("9"));
+    expect(threeBars.measure_count).toBe(3);
+    expect(threeBars.total_q).toBe("12");
+  });
+
+  it("edits single-tempo BPM but refuses mutating multi-tempo maps", () => {
+    const blank = newScore();
+    const updated = setSingleTempoBpm(blank, "138");
+    expect(updated.tempos[0].quarter_bpm).toBe("138");
+
+    const multi = makeMinimalScore(); // has 2 tempos
+    const unchanged = setSingleTempoBpm(multi, "140");
+    expect(unchanged.tempos).toEqual(multi.tempos);
   });
 });
