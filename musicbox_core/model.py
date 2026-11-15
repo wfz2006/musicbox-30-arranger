@@ -42,7 +42,7 @@ def parse_fraction(value: F | int | str) -> F:
 
 @dataclass(frozen=True)
 class SourceRef:
-    """Exact provenance link back to an original source score notehead."""
+    """Exact provenance link back to an original source score notehead or MIDI note."""
 
     part: str
     measure: str
@@ -54,6 +54,10 @@ class SourceRef:
     staff: str = "1"
     midi: int | None = None
     pitch: str | None = None
+    track_index: int | None = None
+    channel: int | None = None
+    tick: int | None = None
+    end_tick: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +71,10 @@ class SourceRef:
             "staff": self.staff,
             "midi": self.midi,
             "pitch": self.pitch,
+            "track_index": self.track_index,
+            "channel": self.channel,
+            "tick": self.tick,
+            "end_tick": self.end_tick,
         }
 
 
@@ -87,6 +95,7 @@ class NoteEvent:
     octave_adjusted: bool = False
     adjustment_reason: str | None = None
     duration_clamped_from_q: F | None = None
+    velocity: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +113,7 @@ class NoteEvent:
             "octave_adjusted": self.octave_adjusted,
             "adjustment_reason": self.adjustment_reason,
             "duration_clamped_from_q": str(self.duration_clamped_from_q) if self.duration_clamped_from_q is not None else None,
+            "velocity": self.velocity,
             "source_refs": [ref.to_dict() for ref in self.source_refs],
         }
 

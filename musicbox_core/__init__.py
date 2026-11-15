@@ -13,6 +13,7 @@ from musicbox_core.model import (
     serialize_rationals,
 )
 from musicbox_core.importer import load_score
+from musicbox_core.midi_import import load_midi
 from musicbox_core.arrange import analyze_score, arrange_score
 from musicbox_core.exporter import export_variant
 from musicbox_core.validation import validate_variant
@@ -28,6 +29,7 @@ __all__ = [
     "analyze_score",
     "arrange_score",
     "export_variant",
+    "load_midi",
     "load_score",
     "pitch_name",
     "serialize_rationals",
