@@ -63,8 +63,10 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
     parsed_tracks = 0
     active: dict[tuple[int, int, int], list[tuple[int, int]]] = defaultdict(list)
     intervals: list[dict[str, Any]] = []
+    overlap_events: list[dict[str, Any]] = []
     orphan_note_offs = 0
     tempo_events: list[dict[str, Any]] = []
+    time_signature_events: list[dict[str, Any]] = []
     track_eot_ticks: dict[int, int] = {}
 
     try:
@@ -122,6 +124,18 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
                                 "bpm": float(F(60_000_000, us_per_q)) if us_per_q > 0 else None,
                             }
                         )
+                    elif meta_type == 0x58 and mlen == 4:
+                        num = payload[0]
+                        den = 1 << payload[1]
+                        time_signature_events.append(
+                            {
+                                "track": track_idx,
+                                "tick": tick,
+                                "abs_q": F(tick, ppq),
+                                "beats": num,
+                                "beat_type": den,
+                            }
+                        )
                     elif meta_type == 0x2F:
                         track_eot_ticks[track_idx] = tick
                 elif status in (0xF0, 0xF7):
@@ -144,7 +158,22 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
                         d2 = data[pos + 1]
                         pos += 2
                         if mtype == 0x90 and d2 > 0:
-                            active[(track_idx, ch, d1)].append((tick, d2))
+                            key = (track_idx, ch, d1)
+                            if active[key]:
+                                first_tick, _first_vel = active[key][0]
+                                overlap_events.append(
+                                    {
+                                        "track": track_idx,
+                                        "channel": ch,
+                                        "midi": d1,
+                                        "pitch": pitch_name(d1),
+                                        "first_tick": first_tick,
+                                        "first_onset_q": F(first_tick, ppq),
+                                        "overlap_tick": tick,
+                                        "overlap_onset_q": F(tick, ppq),
+                                    }
+                                )
+                            active[key].append((tick, d2))
                         elif mtype == 0x80 or (mtype == 0x90 and d2 == 0):
                             key = (track_idx, ch, d1)
                             if not active[key]:
@@ -170,15 +199,18 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
     unclosed_notes = sum(len(v) for v in active.values())
     intervals.sort(key=lambda e: (e["onset_q"], e["midi"], e["track"]))
     tempo_events.sort(key=lambda e: (e["abs_q"], e["track"]))
+    time_signature_events.sort(key=lambda e: (e["abs_q"], e["track"]))
     return {
         "status": "ok",
         "format": fmt,
         "num_tracks": ntrks,
         "ppq": ppq,
         "intervals": intervals,
+        "overlap_events": overlap_events,
         "unclosed_notes_count": unclosed_notes,
         "orphan_note_off_count": orphan_note_offs,
         "tempo_events": tempo_events,
+        "time_signature_events": time_signature_events,
         "track0_eot_q": F(track_eot_ticks[0], ppq) if 0 in track_eot_ticks else None,
         "max_eot_q": F(max(track_eot_ticks.values()), ppq) if track_eot_ticks else None,
     }
@@ -482,3 +514,408 @@ def validate_variant(score: ScoreIR, paths: dict[str, Path]) -> dict[str, Any]:
             "layer3_musical_summary": layer3,
         }
     )
+
+
+def _check_midi_score_overlaps(score: ScoreIR) -> list[dict[str, Any]]:
+    """Detect same-part/channel same-pitch interval overlaps that make MIDI note-off pairing ambiguous."""
+    part_to_ch: dict[str, int] = {}
+    for idx, part_id in enumerate(score.parts):
+        ch = idx % 16
+        if ch == 9:
+            ch = 10
+        part_to_ch[part_id] = ch
+
+    by_track_ch_midi: dict[tuple[str, int, int], list[Any]] = defaultdict(list)
+    for ev in score.events:
+        ch = part_to_ch.get(ev.part, 0)
+        by_track_ch_midi[(ev.part, ch, ev.midi)].append(ev)
+
+    overlaps: list[dict[str, Any]] = []
+    for (part_id, ch, midi_val), evs in sorted(by_track_ch_midi.items()):
+        evs.sort(key=lambda e: (e.onset_q, e.duration_q, e.id))
+        for i in range(len(evs) - 1):
+            cur = evs[i]
+            nxt = evs[i + 1]
+            if cur.onset_q + cur.duration_q > nxt.onset_q:
+                overlaps.append(
+                    {
+                        "code": "midi_overlap",
+                        "message": (
+                            f"MIDI channel overlap on {pitch_name(midi_val)} in {part_id} (ch {ch}): "
+                            f"{cur.id} ({cur.onset_q}..{cur.onset_q + cur.duration_q}) overlaps "
+                            f"{nxt.id} starting at {nxt.onset_q}q."
+                        ),
+                        "event_ids": [cur.id, nxt.id],
+                        "onset_q": str(nxt.onset_q),
+                        "previous_onset_q": str(cur.onset_q),
+                        "previous_end_q": str(cur.onset_q + cur.duration_q),
+                        "midi": midi_val,
+                        "pitch": pitch_name(midi_val),
+                        "part": part_id,
+                        "channel": ch,
+                        "source_ref": nxt.source_refs[0].to_dict() if nxt.source_refs else None,
+                    }
+                )
+    return overlaps
+
+
+def _validate_musicxml_file(score: ScoreIR, xml_path: Path) -> dict[str, Any]:
+    """Validate a single MusicXML file against 30-note constraints and ScoreIR fidelity."""
+    issues: list[dict[str, Any]] = []
+    if not xml_path.is_file():
+        issues.append(
+            {
+                "code": "missing_export_file",
+                "message": f"Exported MusicXML file missing: {xml_path.name}",
+                "event_ids": [],
+            }
+        )
+        return serialize_rationals({"format": "musicxml", "status": "fail", "passed": False, "issues": issues, "checks": {}})
+
+    audit_mod = _import_audit_module()
+    xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
+    xml_audit = audit_mod.audit_text(xml_text)
+    xml_l1_ok = bool(xml_audit.get("ok")) and len(xml_audit["errors"]) == 0
+    if not xml_l1_ok:
+        for err in xml_audit["errors"]:
+            issues.append(
+                {
+                    "code": "musicxml_audit_failed",
+                    "subcode": err.get("code"),
+                    "message": f"MusicXML mechanical audit error: {err.get('code')}",
+                    "event_ids": [],
+                    "detail": err,
+                }
+            )
+
+    notation_diag = inspect_notation_durations(xml_path, input_id=xml_path.name)
+    notation_ok = (
+        notation_diag.get("status") in ("pass", "ok")
+        and notation_diag.get("mismatch_count", -1) == 0
+        and notation_diag.get("unsupported_count", -1) == 0
+    )
+    if not notation_ok:
+        issues.append(
+            {
+                "code": "musicxml_notation_mismatch",
+                "message": (
+                    f"MusicXML graphic notation check failed: mismatches={notation_diag.get('mismatch_count')}, "
+                    f"unsupported={notation_diag.get('unsupported_count')}"
+                ),
+                "event_ids": [],
+            }
+        )
+
+    xml_transpose = summarize_xml_transposition(xml_path, input_id=xml_path.name)
+    no_transpose_ok = xml_transpose.get("status") == "ok" and len(xml_transpose.get("transpositions", [])) == 0
+    if not no_transpose_ok:
+        issues.append(
+            {
+                "code": "musicxml_unexpected_transpose",
+                "message": "Exported MusicXML contains unexpected <transpose> tags.",
+                "event_ids": [],
+            }
+        )
+
+    ir_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in score.events)
+    xml_ir_parity: dict[str, Any]
+    try:
+        xml_reloaded = load_score(xml_path)
+        xml_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in xml_reloaded.events)
+        xml_events_match = xml_multiset == ir_multiset
+        xml_total_q_match = xml_reloaded.total_q == score.total_q
+        xml_measures_match = [
+            (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in xml_reloaded.measures
+        ] == [
+            (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in score.measures
+        ]
+        xml_tempos_match = [(t.onset_q, t.quarter_bpm) for t in xml_reloaded.tempos] == [
+            (t.onset_q, t.quarter_bpm) for t in score.tempos
+        ]
+        xml_ir_ok = xml_events_match and xml_total_q_match and xml_measures_match and xml_tempos_match
+        if not xml_ir_ok:
+            issues.append(
+                {
+                    "code": "musicxml_readback_mismatch",
+                    "message": (
+                        f"MusicXML readback mismatch against ScoreIR: events={xml_events_match}, "
+                        f"total_q={xml_total_q_match}, measures={xml_measures_match}, tempos={xml_tempos_match}"
+                    ),
+                    "event_ids": [],
+                }
+            )
+        xml_ir_parity = {
+            "status": "pass" if xml_ir_ok else "fail",
+            "events_match": xml_events_match,
+            "total_q_match": xml_total_q_match,
+            "measures_match": xml_measures_match,
+            "tempos_match": xml_tempos_match,
+            "reloaded_event_count": len(xml_reloaded.events),
+            "ir_event_count": len(score.events),
+        }
+    except Exception as exc:
+        xml_ir_ok = False
+        issues.append(
+            {
+                "code": "musicxml_reload_failed",
+                "message": f"Failed to reload exported MusicXML: {type(exc).__name__}: {exc}",
+                "event_ids": [],
+            }
+        )
+        xml_ir_parity = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+
+    try:
+        m21_xml = m21_converter.parse(str(xml_path), forceSource=True)
+        xml_counter = _extract_m21_strike_counter(m21_xml)
+        ir_counter: Counter[tuple[int, F]] = Counter((e.midi, e.onset_q) for e in score.events)
+        m21_ok = xml_counter == ir_counter
+        m21_check = {
+            "status": "pass" if m21_ok else "fail",
+            "xml_strike_count": sum(xml_counter.values()),
+            "ir_strike_count": sum(ir_counter.values()),
+            "xml_equals_ir": m21_ok,
+        }
+        if not m21_ok:
+            issues.append(
+                {
+                    "code": "musicxml_music21_mismatch",
+                    "message": "Independent music21 MusicXML strike parse does not match ScoreIR.",
+                    "event_ids": [],
+                }
+            )
+    except Exception as exc:
+        m21_ok = False
+        m21_check = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+        issues.append(
+            {
+                "code": "musicxml_music21_exception",
+                "message": f"music21 failed to parse MusicXML: {type(exc).__name__}: {exc}",
+                "event_ids": [],
+            }
+        )
+
+    passed = xml_l1_ok and notation_ok and no_transpose_ok and xml_ir_ok and m21_ok
+    return serialize_rationals(
+        {
+            "format": "musicxml",
+            "status": "pass" if passed else "fail",
+            "passed": passed,
+            "issues": issues,
+            "checks": {
+                "xml_audit": {
+                    "status": "pass" if xml_l1_ok else "fail",
+                    "errors": xml_audit["errors"],
+                    "unique_strikes": xml_audit.get("unique_strikes"),
+                },
+                "notation_durations": {
+                    "status": notation_diag.get("status"),
+                    "mismatch_count": notation_diag.get("mismatch_count"),
+                    "unsupported_count": notation_diag.get("unsupported_count"),
+                },
+                "zero_transpose_tag": {
+                    "status": "pass" if no_transpose_ok else "fail",
+                    "transpositions": xml_transpose.get("transpositions"),
+                },
+                "xml_vs_ir": xml_ir_parity,
+                "music21_cross_check": m21_check,
+            },
+        }
+    )
+
+
+def _validate_midi_file(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
+    """Validate a single SMF MIDI file against 30-note constraints, overlap ambiguity, and ScoreIR fidelity."""
+    issues: list[dict[str, Any]] = []
+    if not midi_path.is_file():
+        issues.append(
+            {
+                "code": "missing_export_file",
+                "message": f"Exported MIDI file missing: {midi_path.name}",
+                "event_ids": [],
+            }
+        )
+        return serialize_rationals({"format": "midi", "status": "fail", "passed": False, "issues": issues, "checks": {}})
+
+    score_overlaps = _check_midi_score_overlaps(score)
+    issues.extend(score_overlaps)
+
+    midi_intervals_res = extract_midi_note_intervals(midi_path)
+    raw_overlaps = midi_intervals_res.get("overlap_events", []) if midi_intervals_res.get("status") == "ok" else []
+    if raw_overlaps and not score_overlaps:
+        for ov in raw_overlaps:
+            issues.append(
+                {
+                    "code": "midi_overlap",
+                    "message": (
+                        f"MIDI channel overlap detected on {ov['pitch']} track {ov['track']} ch {ov['channel']} "
+                        f"at {ov['overlap_onset_q']}q."
+                    ),
+                    "event_ids": [],
+                    "onset_q": str(ov["overlap_onset_q"]),
+                    "midi": ov["midi"],
+                    "pitch": ov["pitch"],
+                }
+            )
+
+    midi_constraints = inspect_midi_constraints(midi_path, input_id=midi_path.name)
+    midi_l1_ok = midi_constraints.get("status") == "pass" and bool(midi_constraints.get("ok"))
+    if not midi_l1_ok:
+        for err_code in midi_constraints.get("errors", []):
+            issues.append(
+                {
+                    "code": "midi_constraints_failed",
+                    "subcode": err_code,
+                    "message": f"MIDI mechanical constraint failed: {err_code}",
+                    "event_ids": [],
+                }
+            )
+
+    ir_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in score.events)
+    if midi_intervals_res.get("status") != "ok":
+        midi_ir_ok = False
+        issues.append(
+            {
+                "code": "midi_readback_parse_error",
+                "message": f"Failed to parse exported MIDI: {midi_intervals_res.get('reason')}",
+                "event_ids": [],
+            }
+        )
+        midi_ir_parity: dict[str, Any] = {"status": "fail", **midi_intervals_res}
+    else:
+        midi_multiset = Counter(
+            (ev["midi"], ev["onset_q"], ev["duration_q"]) for ev in midi_intervals_res["intervals"]
+        )
+        midi_events_match = midi_multiset == ir_multiset
+        midi_eot_match = (
+            midi_intervals_res["track0_eot_q"] == score.total_q
+            and midi_intervals_res["max_eot_q"] == score.total_q
+        )
+        midi_clean_off = (
+            midi_intervals_res["unclosed_notes_count"] == 0
+            and midi_intervals_res["orphan_note_off_count"] == 0
+            and len(raw_overlaps) == 0
+            and len(score_overlaps) == 0
+        )
+        expected_tempos = [(t.onset_q, encode_tempo_us(t.quarter_bpm)[0]) for t in sorted(score.tempos, key=lambda x: x.onset_q)]
+        actual_tempos = [(te["abs_q"], te["us_per_quarter"]) for te in midi_intervals_res["tempo_events"]]
+        tempo_bounds_ok = all(
+            te["us_per_quarter"] > 0 and F(100) <= F(60_000_000, te["us_per_quarter"]) <= F(220)
+            for te in midi_intervals_res["tempo_events"]
+        )
+        midi_tempos_match = (actual_tempos == expected_tempos) and tempo_bounds_ok
+
+        expected_tsigs: list[tuple[F, int, int]] = []
+        prev_sig: tuple[int, int] | None = None
+        for m in score.measures:
+            sig = (m.beats, m.beat_type)
+            if sig != prev_sig:
+                prev_sig = sig
+                expected_tsigs.append((m.start_q, m.beats, m.beat_type))
+        actual_tsigs = [
+            (ts["abs_q"], ts["beats"], ts["beat_type"])
+            for ts in midi_intervals_res.get("time_signature_events", [])
+        ]
+        midi_tsigs_match = actual_tsigs == expected_tsigs
+
+        midi_ir_ok = (
+            midi_events_match
+            and midi_eot_match
+            and midi_clean_off
+            and midi_tempos_match
+            and midi_tsigs_match
+        )
+        if not midi_ir_ok and not score_overlaps and not raw_overlaps:
+            issues.append(
+                {
+                    "code": "midi_readback_mismatch",
+                    "message": (
+                        f"MIDI readback mismatch against ScoreIR: events={midi_events_match}, eot={midi_eot_match}, "
+                        f"clean_off={midi_clean_off}, tempos={midi_tempos_match}, time_sigs={midi_tsigs_match}"
+                    ),
+                    "event_ids": [],
+                }
+            )
+        midi_ir_parity = {
+            "status": "pass" if midi_ir_ok else "fail",
+            "events_match": midi_events_match,
+            "track0_eot_matches_total_q": midi_eot_match,
+            "clean_note_offs": midi_clean_off,
+            "tempos_match": midi_tempos_match,
+            "tempo_bounds_ok": tempo_bounds_ok,
+            "time_signatures_match": midi_tsigs_match,
+            "midi_interval_count": len(midi_intervals_res["intervals"]),
+            "ir_event_count": len(score.events),
+            "ppq": midi_intervals_res["ppq"],
+            "expected_tempos": expected_tempos,
+            "actual_tempos": actual_tempos,
+            "expected_time_signatures": expected_tsigs,
+            "actual_time_signatures": actual_tsigs,
+        }
+
+    if score_overlaps or raw_overlaps:
+        m21_ok = False
+        m21_check = {"status": "skipped_due_to_midi_overlap"}
+    else:
+        try:
+            m21_midi = m21_converter.parse(str(midi_path), forceSource=True, quantizePost=False)
+            midi_counter = _extract_m21_strike_counter(m21_midi)
+            ir_counter: Counter[tuple[int, F]] = Counter((e.midi, e.onset_q) for e in score.events)
+            m21_ok = midi_counter == ir_counter
+            m21_check = {
+                "status": "pass" if m21_ok else "fail",
+                "midi_strike_count": sum(midi_counter.values()),
+                "ir_strike_count": sum(ir_counter.values()),
+                "midi_equals_ir": m21_ok,
+            }
+            if not m21_ok:
+                issues.append(
+                    {
+                        "code": "midi_music21_mismatch",
+                        "message": "Independent music21 MIDI strike parse does not match ScoreIR.",
+                        "event_ids": [],
+                    }
+                )
+        except Exception as exc:
+            m21_ok = False
+            m21_check = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+            issues.append(
+                {
+                    "code": "midi_music21_exception",
+                    "message": f"music21 failed to parse MIDI: {type(exc).__name__}: {exc}",
+                    "event_ids": [],
+                }
+            )
+
+    passed = midi_l1_ok and midi_ir_ok and m21_ok and not score_overlaps and not raw_overlaps
+    return serialize_rationals(
+        {
+            "format": "midi",
+            "status": "pass" if passed else "fail",
+            "passed": passed,
+            "issues": issues,
+            "checks": {
+                "midi_constraints": {
+                    "status": midi_constraints.get("status"),
+                    "ok": midi_constraints.get("ok"),
+                    "errors": midi_constraints.get("errors"),
+                    "real_note_on_count": midi_constraints.get("real_note_on_count"),
+                    "unique_strike_count": midi_constraints.get("unique_strike_count"),
+                    "minimum_same_pitch_gap_q": midi_constraints.get("minimum_same_pitch_gap_q"),
+                    "tempos": midi_constraints.get("tempos"),
+                },
+                "midi_vs_ir": midi_ir_parity,
+                "music21_cross_check": m21_check,
+            },
+        }
+    )
+
+
+def validate_score_file(score: ScoreIR, path: Path | str, file_format: str) -> dict[str, Any]:
+    """Independently read back and validate a single exported file ('midi' or 'musicxml') against ScoreIR."""
+    fmt = file_format.strip().lower()
+    file_path = Path(path)
+    if fmt in ("midi", "mid"):
+        return _validate_midi_file(score, file_path)
+    if fmt in ("musicxml", "xml"):
+        return _validate_musicxml_file(score, file_path)
+    raise ValueError(f"Unsupported validation file_format '{file_format}'. Expected 'midi' or 'musicxml'.")

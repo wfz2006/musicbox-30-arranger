@@ -177,7 +177,10 @@ def _export_midi(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
             off_tick = to_tick(ev.onset_q + ev.duration_q)
             if off_tick <= on_tick:
                 raise AssertionError(f"Zero/negative MIDI duration tick on {ev.id}")
-            vel = 94 if ev.role == "melody" else default_vel
+            if ev.velocity is not None:
+                vel = max(1, min(127, int(ev.velocity)))
+            else:
+                vel = 94 if ev.role == "melody" else default_vel
             # Order note-off (prio 2) strictly before note-on (prio 3) at matching ticks.
             msgs.append((off_tick, 2, bytes([0x80 | ch, ev.midi & 0x7F, 0])))
             msgs.append((on_tick, 3, bytes([0x90 | ch, ev.midi & 0x7F, vel & 0x7F])))
@@ -448,18 +451,17 @@ def _export_musicxml(score: ScoreIR, xml_path: Path) -> None:
     xml_path.write_text(xml_text, encoding="utf-8")
 
 
-def export_variant(score: ScoreIR, directory: Path | str, name: str) -> dict[str, Path]:
-    """Export arranged ScoreIR variant as MusicXML and Format-1 MIDI without touching inputs."""
-    out_dir = Path(directory)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    xml_path = out_dir / f"{name}.musicxml"
-    midi_path = out_dir / f"{name}.mid"
-
+def _validate_export_preconditions(score: ScoreIR, out_path: Path) -> None:
     if score.source_path is not None:
         src = Path(score.source_path)
-        for tgt in (xml_path, midi_path):
-            if _paths_refer_to_same_file(tgt, src):
-                raise ValueError(f"Refusing to overwrite input file '{src}' with export '{tgt}'.")
+        if _paths_refer_to_same_file(out_path, src):
+            raise ValueError(f"Refusing to overwrite input file '{src}' with export '{out_path}'.")
+
+    if not score.events:
+        raise UnsupportedScoreError(
+            "Cannot export empty score.",
+            issues=[{"code": "empty_score", "detail": "Score contains zero note events."}],
+        )
 
     for ev in score.events:
         if ev.midi not in ALLOWED_SET:
@@ -473,7 +475,32 @@ def export_variant(score: ScoreIR, directory: Path | str, name: str) -> dict[str
                 issues=[{"code": "invalid_export_duration", "duration_q": str(ev.duration_q), "event_id": ev.id}],
             )
 
-    _export_musicxml(score, xml_path)
-    midi_meta = _export_midi(score, midi_path)
-    score.metadata["export_serialization"] = serialize_rationals(midi_meta)
+
+def export_score_file(score: ScoreIR, path: Path | str, file_format: str) -> Path:
+    """Export ScoreIR to a single file ('midi' or 'musicxml') without overwriting source_path."""
+    fmt = file_format.strip().lower()
+    if fmt in ("midi", "mid"):
+        canonical = "midi"
+    elif fmt in ("musicxml", "xml"):
+        canonical = "musicxml"
+    else:
+        raise ValueError(f"Unsupported export file_format '{file_format}'. Expected 'midi' or 'musicxml'.")
+
+    out_path = Path(path)
+    _validate_export_preconditions(score, out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if canonical == "musicxml":
+        _export_musicxml(score, out_path)
+    else:
+        midi_meta = _export_midi(score, out_path)
+        score.metadata["export_serialization"] = serialize_rationals(midi_meta)
+    return out_path
+
+
+def export_variant(score: ScoreIR, directory: Path | str, name: str) -> dict[str, Path]:
+    """Export arranged ScoreIR variant as MusicXML and Format-1 MIDI without touching inputs."""
+    out_dir = Path(directory)
+    xml_path = export_score_file(score, out_dir / f"{name}.musicxml", "musicxml")
+    midi_path = export_score_file(score, out_dir / f"{name}.mid", "midi")
     return {"musicxml": xml_path, "midi": midi_path}

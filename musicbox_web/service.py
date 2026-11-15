@@ -1,0 +1,233 @@
+"""Service layer bridging HTTP API endpoints and musicbox_core without leaking local paths."""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from musicbox_core.arrange import arrange_score
+from musicbox_core.exporter import export_score_file
+from musicbox_core.importer import load_score
+from musicbox_core.midi_import import load_midi
+from musicbox_core.model import UnsupportedScoreError, serialize_rationals
+from musicbox_core.validation import validate_score_file
+from musicbox_web.contracts import (
+    _strip_local_paths,
+    check_score,
+    get_profile,
+    score_from_wire,
+    score_to_wire,
+)
+
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB upload cap
+
+
+class ServiceError(Exception):
+    """Structured error surfaced cleanly by the HTTP layer."""
+
+    status_code: int = 400
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        issues: list[dict[str, Any]] | None = None,
+        revision_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.issues = serialize_rationals(issues or [])
+        self.revision_id = revision_id
+        self.extra = serialize_rationals(extra or {})
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+            "issues": self.issues,
+        }
+        if self.revision_id is not None:
+            payload["revision_id"] = self.revision_id
+        payload.update(self.extra)
+        return _strip_local_paths(payload)
+
+
+class BadRequestError(ServiceError):
+    status_code = 400
+
+
+class PayloadTooLargeError(ServiceError):
+    status_code = 413
+
+
+class ValidationFailedError(ServiceError):
+    status_code = 422
+
+
+def import_uploaded_score(filename: str, content: bytes) -> dict[str, Any]:
+    """Parse an uploaded .mid/.midi/.musicxml/.xml file into a sanitized ScoreWire dict."""
+    if not content:
+        raise BadRequestError("empty_upload", "Uploaded file is empty.")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise PayloadTooLargeError(
+            "upload_too_large",
+            f"Uploaded file exceeds {MAX_UPLOAD_BYTES} bytes limit.",
+        )
+
+    safe_name = Path(filename or "upload").name
+    ext = Path(safe_name).suffix.lower()
+    if ext not in (".mid", ".midi", ".musicxml", ".xml"):
+        raise ValidationFailedError(
+            "unsupported_input",
+            f"Unsupported file extension '{ext}'. W1 accepts .mid, .midi, .musicxml, and .xml.",
+            issues=[{"code": "unsupported_input", "subcode": "unsupported_extension", "extension": ext, "event_ids": []}],
+        )
+
+    with tempfile.TemporaryDirectory(prefix="musicbox_import_") as tmp_dir:
+        tmp_path = Path(tmp_dir) / f"input{ext}"
+        tmp_path.write_bytes(content)
+        try:
+            score = load_midi(tmp_path) if ext in (".mid", ".midi") else load_score(tmp_path)
+        except UnsupportedScoreError as exc:
+            sanitized_issues = _strip_local_paths(
+                [
+                    {
+                        "code": issue.get("code", "unsupported_input"),
+                        "message": issue.get("detail") or issue.get("message") or exc.message,
+                        "event_ids": issue.get("event_ids", []),
+                        **{k: v for k, v in issue.items() if k not in ("path", "source_path", "code", "message", "event_ids")},
+                    }
+                    for issue in exc.issues
+                ]
+            )
+            raise ValidationFailedError(
+                "unsupported_input",
+                exc.message.replace(str(tmp_path), safe_name),
+                issues=sanitized_issues,
+            ) from exc
+
+    wire = score_to_wire(score)
+    return {"score": wire}
+
+
+def arrange_wire_score(source_wire: dict[str, Any], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run the existing arranger on a ScoreWire payload and return ScoreWire variants."""
+    try:
+        source_score = score_from_wire(source_wire)
+    except UnsupportedScoreError as exc:
+        raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues) from exc
+
+    opts = dict(options or {})
+    allowed_opts: dict[str, Any] = {}
+    if "texture" in opts and opts["texture"] is not None:
+        allowed_opts["texture"] = str(opts["texture"])
+    if "melody_part" in opts and opts["melody_part"]:
+        allowed_opts["melody_part"] = str(opts["melody_part"])
+    if "transpose" in opts and opts["transpose"] is not None:
+        allowed_opts["transpose"] = int(opts["transpose"])
+    if "time_scale" in opts and opts["time_scale"] is not None:
+        allowed_opts["time_scale"] = opts["time_scale"]
+
+    try:
+        res = arrange_score(source_score, options=allowed_opts)
+    except UnsupportedScoreError as exc:
+        raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues) from exc
+
+    clean_analysis = _strip_local_paths(serialize_rationals(res["analysis"]))
+    variants_wire = {
+        v_name: score_to_wire(v_score)
+        for v_name, v_score in res.get("variants", {}).items()
+    }
+    return serialize_rationals(
+        {
+            "status": res["status"],
+            "analysis": clean_analysis,
+            "candidates": _strip_local_paths(res["candidates"]),
+            "variants": variants_wire,
+            "changes": _strip_local_paths(res["changes"]),
+        }
+    )
+
+
+def validate_wire_revision(revision_id: str, score_wire: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate 30-note music box rules for a specific revision_id and ScoreWire."""
+    rev = str(revision_id or "").strip()
+    if not rev:
+        raise BadRequestError("missing_revision_id", "revision_id is required.")
+
+    try:
+        score = score_from_wire(score_wire)
+    except UnsupportedScoreError as exc:
+        raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues, revision_id=rev) from exc
+
+    issues = check_score(score)
+    return {
+        "revision_id": rev,
+        "passed": len(issues) == 0,
+        "issues": issues,
+    }
+
+
+def export_wire_revision(
+    revision_id: str,
+    score_wire: dict[str, Any],
+    file_format: str,
+) -> tuple[bytes, str, dict[str, Any]]:
+    """Validate rules, write a single format in an isolated temp dir, independently read back, and return bytes."""
+    rev = str(revision_id or "").strip()
+    if not rev:
+        raise BadRequestError("missing_revision_id", "revision_id is required.")
+
+    fmt = str(file_format or "").strip().lower()
+    if fmt == "midi":
+        ext = ".mid"
+        media_type = "audio/midi"
+    elif fmt == "musicxml":
+        ext = ".musicxml"
+        media_type = "application/vnd.recordare.musicxml+xml"
+    else:
+        raise BadRequestError(
+            "invalid_export_format",
+            f"Unsupported export format '{file_format}'. Expected 'midi' or 'musicxml'.",
+            revision_id=rev,
+        )
+
+    try:
+        score = score_from_wire(score_wire)
+    except UnsupportedScoreError as exc:
+        raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues, revision_id=rev) from exc
+
+    rule_issues = check_score(score)
+    if rule_issues:
+        first_code = str(rule_issues[0].get("code", "rule_validation_failed"))
+        raise ValidationFailedError(
+            first_code,
+            f"Score failed 30-note music box rules: {rule_issues[0].get('message')}",
+            issues=rule_issues,
+            revision_id=rev,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="musicbox_export_") as tmp_dir:
+        out_path = Path(tmp_dir) / f"export{ext}"
+        try:
+            export_score_file(score, out_path, fmt)
+        except UnsupportedScoreError as exc:
+            raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues, revision_id=rev) from exc
+
+        report = _strip_local_paths(validate_score_file(score, out_path, fmt))
+        if not report.get("passed"):
+            issues = report.get("issues", [])
+            first_code = str(issues[0].get("code", "export_readback_failed")) if issues else "export_readback_failed"
+            first_msg = str(issues[0].get("message", "Export readback validation failed.")) if issues else "Export readback validation failed."
+            raise ValidationFailedError(
+                first_code,
+                first_msg,
+                issues=issues,
+                revision_id=rev,
+                extra={"report": report},
+            )
+        file_bytes = out_path.read_bytes()
+
+    return file_bytes, media_type, report
