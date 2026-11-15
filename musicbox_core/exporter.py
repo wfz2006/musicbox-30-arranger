@@ -33,6 +33,8 @@ ALLOWED_SET = frozenset(ALLOWED_MIDI)
 MIN_BPM = F(100)
 MAX_BPM = F(220)
 MAX_PPQ = 32767
+MUSICXML_TEMPO_PRECISION = 6
+MUSICXML_TEMPO_SCALE = 10**MUSICXML_TEMPO_PRECISION
 
 
 def _encode_vlq(value: int) -> bytes:
@@ -72,6 +74,29 @@ def encode_tempo_us(quarter_bpm: F) -> tuple[int, dict[str, Any]]:
         "us_delta": round(float(written_us - exact_us), 6),
         "serialized_bpm": float(serialized_bpm),
     }
+
+
+def format_decimal_fraction(value: F, decimals: int = MUSICXML_TEMPO_PRECISION) -> str:
+    """Format an exact non-negative rational rounded cleanly to fixed decimal places."""
+    scale = 10**decimals
+    scaled = round(value * scale)
+    whole, frac = divmod(scaled, scale)
+    if frac == 0:
+        return str(whole)
+    return f"{whole}.{frac:0{decimals}d}".rstrip("0")
+
+
+def encode_tempo_xml(quarter_bpm: F) -> tuple[F, int | float, str]:
+    """Deterministically quantize rational quarter_bpm to MusicXML decimal precision."""
+    if quarter_bpm <= 0:
+        raise ValueError(f"Tempo must be positive, got {quarter_bpm}")
+    scaled = round(quarter_bpm * MUSICXML_TEMPO_SCALE)
+    quantized_bpm = F(scaled, MUSICXML_TEMPO_SCALE)
+    if quantized_bpm.denominator == 1:
+        val_num: int | float = int(quantized_bpm)
+    else:
+        val_num = float(quantized_bpm)
+    return quantized_bpm, val_num, format_decimal_fraction(quantized_bpm, MUSICXML_TEMPO_PRECISION)
 
 
 def _compute_exact_ppq(score: ScoreIR) -> int:
@@ -328,6 +353,7 @@ def _export_musicxml(score: ScoreIR, xml_path: Path) -> None:
         if m.implicit or m.length_q < m.nominal_q:
             implicit_indices.add(m.measure_index)
 
+    exported_tempo_texts: list[str] = []
     for p_idx, part_id in enumerate(score.parts):
         part_stream = m21_stream.Part(id=part_id)
         part_stream.partName = score.part_names.get(part_id, part_id)
@@ -368,10 +394,11 @@ def _export_musicxml(score: ScoreIR, xml_path: Path) -> None:
                 m_stream.insert(0, m21_meter.TimeSignature(f"{m.beats}/{m.beat_type}"))
 
             if p_idx == 0:
-                for t_ev in tempos_by_q.values():
-                    for t in t_ev:
+                for q in sorted(tempos_by_q.keys()):
+                    for t in tempos_by_q[q]:
                         if m.start_q <= t.onset_q < m.end_q:
-                            bpm_val = int(t.quarter_bpm) if t.quarter_bpm.denominator == 1 else round(float(t.quarter_bpm), 6)
+                            _q_bpm, bpm_val, bpm_text = encode_tempo_xml(t.quarter_bpm)
+                            exported_tempo_texts.append(bpm_text)
                             m_stream.insert(t.onset_q - m.start_q, m21_tempo.MetronomeMark(number=bpm_val))
 
             active_voices = [
@@ -428,7 +455,7 @@ def _export_musicxml(score: ScoreIR, xml_path: Path) -> None:
     written = m21_score.write("musicxml", fp=str(xml_path))
     xml_bytes = Path(written).read_bytes()
     root = ET.fromstring(xml_bytes)
-    for part_el in root.findall("part"):
+    for part_idx, part_el in enumerate(root.findall("part")):
         for idx, meas_el in enumerate(part_el.findall("measure")):
             if idx < len(measure_num_labels):
                 meas_el.set("number", measure_num_labels[idx])
@@ -440,6 +467,21 @@ def _export_musicxml(score: ScoreIR, xml_path: Path) -> None:
                         meas_el.remove(child)
             elif "implicit" in meas_el.attrib:
                 del meas_el.attrib["implicit"]
+
+        if part_idx == 0 and exported_tempo_texts:
+            tempo_dirs = [
+                d
+                for d in part_el.findall("./measure/direction")
+                if d.find(".//metronome/per-minute") is not None or d.find("sound[@tempo]") is not None
+            ]
+            if len(tempo_dirs) == len(exported_tempo_texts):
+                for dir_el, tempo_text in zip(tempo_dirs, exported_tempo_texts):
+                    pm_el = dir_el.find(".//metronome/per-minute")
+                    if pm_el is not None:
+                        pm_el.text = tempo_text
+                    sound_el = dir_el.find("sound[@tempo]")
+                    if sound_el is not None:
+                        sound_el.set("tempo", tempo_text)
 
     ET.indent(root, space="  ")
     doctype = (

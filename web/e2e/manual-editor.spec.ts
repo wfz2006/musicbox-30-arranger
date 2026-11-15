@@ -498,3 +498,218 @@ test("W2-4: IndexedDB auto-restore, .musicbox.json save/load across contexts, un
   await expect(racePage.getByTestId("roll-note-usr_00001")).toHaveAttribute("data-pitch", "81");
   await raceCtx.close();
 });
+
+test("W2-R1-1: late .musicbox.json read does NOT overwrite newer project, and live dirty state guards edits made during async read", async ({ page }, testInfo) => {
+  await page.goto("/");
+
+  // Create & save Project A (1 note: C5=72)
+  await page.getByTestId("new-score-btn").click();
+  await page.getByTestId("tool-draw-btn").click();
+  await clickCellOnGrid(page, 72, 0);
+  const [dlA] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("save-project-btn").click(),
+  ]);
+  const projAPath = testInfo.outputPath("project-a.musicbox.json");
+  await dlA.saveAs(projAPath);
+  const projAData = JSON.parse(fs.readFileSync(projAPath, "utf8"));
+  projAData.title = "Project Alpha";
+  fs.writeFileSync(projAPath, JSON.stringify(projAData, null, 2));
+
+  // Create & save Project B (1 note: D5=74)
+  await page.getByTestId("new-score-btn").click();
+  await page.getByTestId("tool-draw-btn").click();
+  await clickCellOnGrid(page, 74, 0);
+  const [dlB] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("save-project-btn").click(),
+  ]);
+  const projBPath = testInfo.outputPath("project-b.musicbox.json");
+  await dlB.saveAs(projBPath);
+  const projBData = JSON.parse(fs.readFileSync(projBPath, "utf8"));
+  projBData.title = "Project Beta";
+  fs.writeFileSync(projBPath, JSON.stringify(projBData, null, 2));
+
+  // Reopen fresh clean page and install File.prototype.text gate specifically for project-a.musicbox.json
+  await page.goto("/");
+  await page.evaluate(() => {
+    const origText = File.prototype.text;
+    const gates: Array<() => void> = [];
+    (window as unknown as { __releaseProjectA: () => void }).__releaseProjectA = () => {
+      while (gates.length > 0) {
+        const fn = gates.shift();
+        if (fn) fn();
+      }
+    };
+    File.prototype.text = async function patchedText(this: File) {
+      const content = await origText.call(this);
+      if (this.name.includes("project-a")) {
+        await new Promise<void>((resolve) => gates.push(resolve));
+      }
+      return content;
+    };
+  });
+
+  // Scenario A: Open A (delayed), immediately open B, edit B note to MIDI 93, then release A
+  await page.getByTestId("open-project-input").setInputFiles(projAPath);
+  await page.getByTestId("open-project-input").setInputFiles(projBPath);
+  await expect(page.getByTestId("project-title-pill")).toHaveText("Project Beta");
+
+  // Edit B note to MIDI 93 (A6)
+  await page.locator('[data-testid^="roll-note-"]').first().click();
+  await page.getByTestId("selected-pitch-select").selectOption("93");
+  await expect(page.locator('[data-testid^="roll-note-"]').first()).toHaveAttribute("data-pitch", "93");
+  const revBefore = await page.getByTestId("revision-badge").innerText();
+
+  // Release delayed Project A read -> MUST NOT overwrite Beta, trigger error, or pop unsaved modal
+  await page.evaluate(() => {
+    (window as unknown as { __releaseProjectA: () => void }).__releaseProjectA();
+  });
+  await page.waitForTimeout(300);
+
+  await expect(page.getByTestId("project-title-pill")).toHaveText("Project Beta *");
+  await expect(page.getByTestId("revision-badge")).toHaveText(revBefore);
+  await expect(page.locator('[data-testid^="roll-note-"]').first()).toHaveAttribute("data-pitch", "93");
+  await expect(page.getByTestId("unsaved-prompt-modal")).toBeHidden();
+  await expect(page.getByTestId("global-error")).toBeHidden();
+
+  // Scenario B (live dirty check during async read): cleanly load Project B, start opening A (delayed),
+  // edit B while A is reading -> releasing A must inspect CURRENT dirty state and prompt instead of discarding!
+  await page.getByTestId("open-project-input").setInputFiles(projBPath);
+  await expect(page.getByTestId("unsaved-prompt-modal")).toBeVisible();
+  await page.getByTestId("unsaved-discard-btn").click();
+  await expect(page.getByTestId("project-title-pill")).toHaveText("Project Beta");
+  await expect(page.locator('[data-testid^="roll-note-"]')).toHaveCount(1);
+
+  await page.getByTestId("open-project-input").setInputFiles(projAPath);
+  // Make B dirty while A is still pending in file.text()
+  await page.getByTestId("tool-draw-btn").click();
+  await clickCellOnGrid(page, 79, 1);
+  await expect(page.locator('[data-testid^="roll-note-"]')).toHaveCount(2);
+
+  await page.evaluate(() => {
+    (window as unknown as { __releaseProjectA: () => void }).__releaseProjectA();
+  });
+  await expect(page.getByTestId("unsaved-prompt-modal")).toBeVisible();
+  await page.getByTestId("unsaved-cancel-btn").click();
+  await expect(page.getByTestId("project-title-pill")).toHaveText("Project Beta *");
+  await expect(page.locator('[data-testid^="roll-note-"]')).toHaveCount(2);
+});
+
+test("W2-R1-2: 132 BPM MIDI exported, reopened as box draft, and exported to MusicXML passes readback", async ({ page }, testInfo) => {
+  await page.goto("/");
+  await page.getByTestId("new-score-btn").click();
+  await page.getByTestId("score-bpm-input").fill("132");
+  await page.getByTestId("apply-bpm-btn").click();
+  await expect(page.getByTestId("score-bpm-input")).toHaveValue("132");
+  await page.getByTestId("tool-draw-btn").click();
+  await clickCellOnGrid(page, 72, 0);
+  await clickCellOnGrid(page, 74, 1);
+
+  await page.getByTestId("validate-btn").click();
+  await expect(page.getByTestId("export-midi-btn")).toBeEnabled();
+
+  const [dlMid] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("export-midi-btn").click(),
+  ]);
+  const mid132Path = testInfo.outputPath("tempo132.mid");
+  await dlMid.saveAs(mid132Path);
+
+  // Reopen the 132 BPM MIDI directly as box draft and export MusicXML
+  await page.getByTestId("open-box-draft-input").setInputFiles(mid132Path);
+  await expect(page.getByTestId("unsaved-prompt-modal")).toBeVisible();
+  await page.getByTestId("unsaved-discard-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"]')).toHaveCount(2);
+  await page.getByTestId("validate-btn").click();
+  await expect(page.getByTestId("export-musicxml-btn")).toBeEnabled();
+
+  const dlXmlPromise = page.waitForEvent("download").catch(() => null);
+  const [xmlResp] = await Promise.all([
+    page.waitForResponse((res) => res.url().includes("/export") && res.request().method() === "POST"),
+    page.getByTestId("export-musicxml-btn").click(),
+  ]);
+  expect(xmlResp.status()).toBe(200);
+  const dlXml = await dlXmlPromise;
+  expect(dlXml).not.toBeNull();
+  const xml132Path = testInfo.outputPath("reopened-132.musicxml");
+  await dlXml!.saveAs(xml132Path);
+  const xmlText = fs.readFileSync(xml132Path, "utf8");
+  expect(xmlText).toContain("131.999842");
+  await expect(page.getByTestId("musicxml-readback-status")).toHaveAttribute("data-status", "pass");
+});
+
+test("W2-R1-3: stop cancels pending AudioContext.resume so delayed audio readiness never starts playback", async ({ browser }) => {
+  const ctx = await browser.newContext({ acceptDownloads: true });
+  await ctx.addInitScript(() => {
+    const win = window as unknown as {
+      __gateAudioResume?: boolean;
+      __gatedResumeCount?: number;
+      __releaseAudioResume?: () => void;
+    };
+    const pendingResumes: Array<() => void> = [];
+    win.__gateAudioResume = false;
+    win.__gatedResumeCount = 0;
+    win.__releaseAudioResume = () => {
+      win.__gateAudioResume = false;
+      while (pendingResumes.length > 0) {
+        const res = pendingResumes.shift();
+        if (res) res();
+      }
+    };
+    const origResume = AudioContext.prototype.resume;
+    AudioContext.prototype.resume = function patchedResume(this: AudioContext) {
+      if (win.__gateAudioResume) {
+        win.__gatedResumeCount = (win.__gatedResumeCount ?? 0) + 1;
+        return new Promise<void>((resolve) => {
+          pendingResumes.push(() => {
+            void origResume.call(this).then(resolve, resolve);
+          });
+        });
+      }
+      return origResume.call(this);
+    };
+  });
+
+  const page = await ctx.newPage();
+  await page.goto("/");
+  await page.getByTestId("new-score-btn").click();
+  await page.getByTestId("tool-draw-btn").click();
+  await clickCellOnGrid(page, 72, 0);
+  await clickCellOnGrid(page, 74, 1);
+  await clickCellOnGrid(page, 76, 2);
+  // Let draw-preview decay settle before testing Play -> Stop pending audio cancellation
+  await page.waitForTimeout(500);
+
+  await page.evaluate(() => {
+    (window as unknown as { __gateAudioResume: boolean; __gatedResumeCount: number }).__gateAudioResume = true;
+    (window as unknown as { __gatedResumeCount: number }).__gatedResumeCount = 0;
+  });
+
+  // Click Play (stalls inside AudioContext.resume) then immediately click Stop
+  await page.getByTestId("play-pause-btn").click();
+  await page.waitForFunction(() => ((window as unknown as { __gatedResumeCount?: number }).__gatedResumeCount ?? 0) > 0);
+  await page.getByTestId("stop-btn").click();
+  await expect(page.getByTestId("play-pause-btn")).toHaveText("播放");
+
+  const beforeStats = await page.evaluate(() => ({
+    stats: (window as unknown as { __musicboxAudioStats?: Record<string, unknown> }).__musicboxAudioStats,
+    gatedCount: (window as unknown as { __gatedResumeCount?: number }).__gatedResumeCount ?? 0,
+  }));
+  expect(beforeStats.gatedCount).toBeGreaterThan(0);
+
+  // Release delayed AudioContext.resume -> must NOT start playing, advance playhead, or emit additional audio frames
+  await page.evaluate(() => {
+    (window as unknown as { __releaseAudioResume: () => void }).__releaseAudioResume();
+  });
+  await page.waitForTimeout(450);
+
+  await expect(page.getByTestId("play-pause-btn")).toHaveText("播放");
+  await expect(page.getByTestId("playhead-readout")).toContainText("0.00q");
+  const afterStats = await page.evaluate(() => (window as unknown as { __musicboxAudioStats?: Record<string, unknown> }).__musicboxAudioStats);
+  expect(afterStats?.playing).toBe(false);
+  expect(afterStats?.scheduledNotes).toBe(0);
+  expect(afterStats?.nonZeroFrames).toBe(beforeStats.stats?.nonZeroFrames ?? 0);
+  await ctx.close();
+});
+

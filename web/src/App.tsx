@@ -217,7 +217,32 @@ export const App: React.FC = () => {
   editorSessionRef.current = editorSession;
   const targetRevisionRef = useRef<WorkbenchRevisionState | null>(targetRevision);
   targetRevisionRef.current = targetRevision;
+  const hasUnsavedChangesRef = useRef<boolean>(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+  const sourceScoreRef = useRef<ScoreWire | null>(sourceScore);
+  sourceScoreRef.current = sourceScore;
   const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
+
+  const updateHasUnsavedChanges = useCallback((next: boolean) => {
+    hasUnsavedChangesRef.current = next;
+    setHasUnsavedChanges(next);
+  }, []);
+
+  const updateSourceScore = useCallback((next: ScoreWire | null) => {
+    sourceScoreRef.current = next;
+    setSourceScore(next);
+  }, []);
+
+  const claimImportOwnership = useCallback(() => {
+    const myImportSeq = ownershipRef.current.importSeq + 1;
+    ownershipRef.current = {
+      ...ownershipRef.current,
+      importSeq: myImportSeq,
+    };
+    setLatestImportSeq(myImportSeq);
+    setImportingSeq(myImportSeq);
+    return myImportSeq;
+  }, []);
   const userInteractedRef = useRef<boolean>(false);
   const autosaveSeqRef = useRef<number>(0);
   const pendingRestoreHydrationRef = useRef<boolean>(false);
@@ -394,6 +419,8 @@ export const App: React.FC = () => {
       playerRef.current?.stop();
       setGlobalError(null);
       setEditorNotice(null);
+      setPendingAction(null);
+      setImportingSeq(null);
       setArrangeBusy(null);
       setRevActionBusy(null);
       setArrangeStatusMsg(null);
@@ -408,11 +435,11 @@ export const App: React.FC = () => {
       if (project.source) {
         setSourceFilename(project.source.filename);
         setSourceKind(project.source.kind);
-        setSourceScore(project.source.score);
+        updateSourceScore(project.source.score);
       } else {
         setSourceFilename(null);
         setSourceKind(null);
-        setSourceScore(null);
+        updateSourceScore(null);
       }
 
       setMelodyPart(project.active_revision.melody_part ?? "");
@@ -447,13 +474,13 @@ export const App: React.FC = () => {
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
-      setHasUnsavedChanges(!markClean);
+      updateHasUnsavedChanges(!markClean);
       setBpmDraft(freshRev.score.tempos[0]?.quarter_bpm ?? "120");
       playerRef.current?.updateScoreMetadata(freshRev.score);
 
       void validateRevisionOwned(freshRev, newEpoch);
     },
-    [playheadSource, validateRevisionOwned]
+    [playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
   useEffect(() => {
@@ -557,13 +584,13 @@ export const App: React.FC = () => {
       targetRevisionRef.current = present;
       setEditorSession(nextSession);
       playerRef.current?.updateScoreMetadata(present.score);
-      setHasUnsavedChanges(true);
+      updateHasUnsavedChanges(true);
       setEditorNotice(null);
       if (nextSelectedIds !== undefined) {
         setSelectedIds(nextSelectedIds);
       }
     },
-    []
+    [updateHasUnsavedChanges]
   );
 
   const executeBlankNewScore = useCallback(() => {
@@ -578,6 +605,8 @@ export const App: React.FC = () => {
     playerRef.current?.stop();
     setGlobalError(null);
     setEditorNotice("已创建空白 4/4（120 BPM）八音盒工程。");
+    setPendingAction(null);
+    setImportingSeq(null);
     setArrangeBusy(null);
     setRevActionBusy(null);
     setArrangeStatusMsg(null);
@@ -591,7 +620,7 @@ export const App: React.FC = () => {
     setInitialVariants({});
     setSourceFilename(null);
     setSourceKind(null);
-    setSourceScore(null);
+    updateSourceScore(null);
     setMelodyPart("");
 
     ownershipRef.current = {
@@ -612,9 +641,9 @@ export const App: React.FC = () => {
     setLoopEndQ(4);
     playerRef.current?.setLoop(loopEnabled, 0, 4);
     setBpmDraft("120");
-    setHasUnsavedChanges(false);
+    updateHasUnsavedChanges(false);
     playerRef.current?.updateScoreMetadata(blank);
-  }, [loopEnabled, playheadSource]);
+  }, [loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore]);
 
   const commitImportedScore = useCallback(
     async (params: {
@@ -640,13 +669,13 @@ export const App: React.FC = () => {
       setInitialVariants({});
       setSourceFilename(fileName);
       setSourceKind(kind);
-      setSourceScore(imported);
+      updateSourceScore(imported);
       setMelodyPart("");
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
       setActiveContextEpoch(newEpoch);
-      setHasUnsavedChanges(false);
+      updateHasUnsavedChanges(false);
 
       const defaultLoopEnd = Math.min(4, Math.max(1, fractionToNumber(parseFraction(imported.total_q))));
       setLoopStartQ(0);
@@ -695,7 +724,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [loopEnabled, playheadSource, validateRevisionOwned]
+    [loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
   const handleSaveProjectDownload = useCallback(() => {
@@ -705,13 +734,13 @@ export const App: React.FC = () => {
     const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
     const safeName = (snap.title || "musicbox_project").replace(/[<>:"/\\|?*]+/g, "_");
     triggerBrowserDownload(blob, `${safeName}.musicbox.json`);
-    setHasUnsavedChanges(false);
+    updateHasUnsavedChanges(false);
     setEditorNotice(`已保存工程文件 ${safeName}.musicbox.json`);
     void persistSnapshotToIdb(snap);
-  }, [buildCurrentProjectSnapshot, persistSnapshotToIdb]);
+  }, [buildCurrentProjectSnapshot, persistSnapshotToIdb, updateHasUnsavedChanges]);
 
   const handleRequestNewScore = () => {
-    if (hasUnsavedChanges && (targetRevisionRef.current || sourceScore)) {
+    if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
       setPendingAction({ type: "new" });
       return;
     }
@@ -727,14 +756,8 @@ export const App: React.FC = () => {
     if (!file) return;
 
     userInteractedRef.current = true;
-    const myImportSeq = ownershipRef.current.importSeq + 1;
-    ownershipRef.current = {
-      ...ownershipRef.current,
-      importSeq: myImportSeq,
-    };
-    setLatestImportSeq(myImportSeq);
+    const myImportSeq = claimImportOwnership();
     setGlobalError(null);
-    setImportingSeq(myImportSeq);
 
     try {
       const lower = file.name.toLowerCase();
@@ -745,7 +768,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (hasUnsavedChanges && (targetRevisionRef.current || sourceScore)) {
+      if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
         setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
         setPendingAction({
           type: "import_result",
@@ -784,18 +807,31 @@ export const App: React.FC = () => {
     if (!file) return;
 
     userInteractedRef.current = true;
+    const myImportSeq = claimImportOwnership();
     setGlobalError(null);
     try {
       const text = await file.text();
+      if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
+        return;
+      }
       const parsed = parseProjectFile(text);
-      if (hasUnsavedChanges && (targetRevisionRef.current || sourceScore)) {
+      if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
+        return;
+      }
+      if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
+        setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
         setPendingAction({ type: "open_project", project: parsed });
         return;
       }
       activateProject(parsed, true);
       setEditorNotice(`已加载工程「${parsed.title}」（已重新签发修订号并待校验）`);
     } catch (err) {
+      if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
+        return;
+      }
       setGlobalError(`打开工程失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
     }
   };
 
@@ -883,7 +919,7 @@ export const App: React.FC = () => {
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
-      setHasUnsavedChanges(true);
+      updateHasUnsavedChanges(true);
       setArrangeStatusMsg(
         `已生成简洁版：主旋律=${chosenPart || "auto"}, transpose=${tr}, time_scale=${scale}, 击音=${sparseScore.event_count}`
       );

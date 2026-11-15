@@ -26,7 +26,13 @@ from inspect_notation_midi import (  # noqa: E402
     summarize_xml_transposition,
 )
 
-from .exporter import encode_tempo_us
+from .exporter import (
+    MAX_BPM,
+    MIN_BPM,
+    MUSICXML_TEMPO_PRECISION,
+    encode_tempo_us,
+    encode_tempo_xml,
+)
 from .importer import LEGACY_AUDITOR_PATH, load_score
 from .model import ALLOWED_MIDI, ScoreIR, pitch_name, serialize_rationals
 
@@ -276,6 +282,139 @@ def _compute_duration_seconds(score: ScoreIR) -> float:
     return round(float(total_sec), 3)
 
 
+def _extract_expected_xml_tempo_info(
+    score: ScoreIR,
+) -> tuple[list[Any], list[tuple[F, F]], bool, bool]:
+    expected_tempos = sorted(score.tempos, key=lambda t: t.onset_q)
+    expected_pairs: list[tuple[F, F]] = []
+    source_bounds_ok = True
+    expected_bounds_ok = True
+    for src_t in expected_tempos:
+        if not (MIN_BPM <= src_t.quarter_bpm <= MAX_BPM):
+            source_bounds_ok = False
+        exp_xml_bpm = encode_tempo_xml(src_t.quarter_bpm)[0] if src_t.quarter_bpm > 0 else src_t.quarter_bpm
+        if not (MIN_BPM <= exp_xml_bpm <= MAX_BPM):
+            expected_bounds_ok = False
+        expected_pairs.append((src_t.onset_q, exp_xml_bpm))
+    return expected_tempos, expected_pairs, source_bounds_ok, expected_bounds_ok
+
+
+def _check_audit_playback_vs_notation(
+    expected_pairs: list[tuple[F, F]],
+    xml_audit: dict[str, Any],
+) -> tuple[bool, bool]:
+    tempo_events = xml_audit.get("tempo_events", [])
+    sound_pairs = sorted((ev["onset"], F(ev["qpm"])) for ev in tempo_events if ev.get("source") == "sound")
+    metronome_pairs = sorted((ev["onset"], F(ev["qpm"])) for ev in tempo_events if ev.get("source") == "metronome")
+    has_conflict = any(err.get("code") == "tempo_conflict" for err in xml_audit.get("errors", []))
+    playback_matches_notation = (
+        not has_conflict
+        and sound_pairs == expected_pairs
+        and metronome_pairs == expected_pairs
+    )
+    audit_bounds_ok = all(MIN_BPM <= F(ev["qpm"]) <= MAX_BPM for ev in tempo_events)
+    return playback_matches_notation, audit_bounds_ok
+
+
+def _build_xml_reload_error_parity(
+    score: ScoreIR,
+    xml_audit: dict[str, Any],
+    exc: Exception,
+) -> dict[str, Any]:
+    _expected_tempos, expected_pairs, source_bounds_ok, expected_bounds_ok = _extract_expected_xml_tempo_info(score)
+    playback_matches_notation, audit_bounds_ok = _check_audit_playback_vs_notation(expected_pairs, xml_audit)
+    return {
+        "status": "fail",
+        "error": f"{type(exc).__name__}: {exc}",
+        "events_match": False,
+        "total_q_match": False,
+        "measures_match": False,
+        "tempos_match": False,
+        "tempo_bounds_ok": source_bounds_ok and expected_bounds_ok and audit_bounds_ok,
+        "playback_matches_notation": playback_matches_notation,
+    }
+
+
+def _compare_musicxml_tempos(
+    score: ScoreIR,
+    xml_reloaded: ScoreIR,
+    xml_audit: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare MusicXML tempos against ScoreIR using deterministic decimal quantization."""
+    expected_tempos, expected_pairs, source_bounds_ok, expected_bounds_ok = _extract_expected_xml_tempo_info(score)
+    actual_tempos = sorted(xml_reloaded.tempos, key=lambda t: t.onset_q)
+
+    tempo_encoding_deltas: list[dict[str, Any]] = []
+    for idx, src_t in enumerate(expected_tempos):
+        _, exp_xml_bpm = expected_pairs[idx]
+        act_t = actual_tempos[idx] if idx < len(actual_tempos) else None
+        tempo_encoding_deltas.append(
+            {
+                "onset_q": str(src_t.onset_q),
+                "source_bpm": str(src_t.quarter_bpm),
+                "expected_xml_bpm": str(exp_xml_bpm),
+                "actual_xml_bpm": str(act_t.quarter_bpm) if act_t is not None else None,
+                "encoding_error_bpm": float(abs(src_t.quarter_bpm - exp_xml_bpm)),
+                "readback_delta_bpm": float(abs(act_t.quarter_bpm - exp_xml_bpm)) if act_t is not None else None,
+            }
+        )
+
+    actual_pairs = [(t.onset_q, t.quarter_bpm) for t in actual_tempos]
+    tempos_match = actual_pairs == expected_pairs
+    playback_matches_notation, audit_bounds_ok = _check_audit_playback_vs_notation(expected_pairs, xml_audit)
+    reloaded_bounds_ok = all(MIN_BPM <= t.quarter_bpm <= MAX_BPM for t in actual_tempos)
+    tempo_bounds_ok = source_bounds_ok and expected_bounds_ok and reloaded_bounds_ok and audit_bounds_ok
+
+    return {
+        "tempos_match": tempos_match,
+        "tempo_bounds_ok": tempo_bounds_ok,
+        "playback_matches_notation": playback_matches_notation,
+        "tempo_precision_decimals": MUSICXML_TEMPO_PRECISION,
+        "expected_tempos": [(str(onset), str(bpm)) for onset, bpm in expected_pairs],
+        "actual_tempos": [(str(onset), str(bpm)) for onset, bpm in actual_pairs],
+        "tempo_encoding_deltas": tempo_encoding_deltas,
+        "ok": tempos_match and playback_matches_notation and tempo_bounds_ok,
+    }
+
+
+def _evaluate_musicxml_ir_parity(
+    score: ScoreIR,
+    xml_path: Path,
+    xml_audit: dict[str, Any],
+) -> tuple[bool, dict[str, Any], list[Any], list[Any]]:
+    """Shared Layer-2 XML vs ScoreIR parity check used by single-file and two-format validators."""
+    ir_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in score.events)
+    xml_reloaded = load_score(xml_path)
+    xml_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in xml_reloaded.events)
+    xml_events_match = xml_multiset == ir_multiset
+    xml_total_q_match = xml_reloaded.total_q == score.total_q
+    xml_measures_match = [
+        (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in xml_reloaded.measures
+    ] == [
+        (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in score.measures
+    ]
+    tempo_cmp = _compare_musicxml_tempos(score, xml_reloaded, xml_audit)
+    xml_ir_ok = xml_events_match and xml_total_q_match and xml_measures_match and bool(tempo_cmp["ok"])
+    diff_missing = [] if xml_ir_ok else list((ir_multiset - xml_multiset).elements())[:5]
+    diff_extra = [] if xml_ir_ok else list((xml_multiset - ir_multiset).elements())[:5]
+    parity: dict[str, Any] = {
+        "status": "pass" if xml_ir_ok else "fail",
+        "events_match": xml_events_match,
+        "total_q_match": xml_total_q_match,
+        "measures_match": xml_measures_match,
+        "tempos_match": tempo_cmp["tempos_match"],
+        "tempo_bounds_ok": tempo_cmp["tempo_bounds_ok"],
+        "playback_matches_notation": tempo_cmp["playback_matches_notation"],
+        "tempo_precision_decimals": tempo_cmp["tempo_precision_decimals"],
+        "expected_tempos": tempo_cmp["expected_tempos"],
+        "actual_tempos": tempo_cmp["actual_tempos"],
+        "tempo_encoding_deltas": tempo_cmp["tempo_encoding_deltas"],
+        "reloaded_event_count": len(xml_reloaded.events),
+        "ir_event_count": len(score.events),
+    }
+    return xml_ir_ok, parity, diff_missing, diff_extra
+
+
 def validate_variant(score: ScoreIR, paths: dict[str, Path]) -> dict[str, Any]:
     """Validate exported MusicXML + MIDI artifacts on disk across Layers 1, 2, and 3."""
     xml_path = Path(paths["musicxml"])
@@ -356,42 +495,22 @@ def validate_variant(score: ScoreIR, paths: dict[str, Path]) -> dict[str, Any]:
     ir_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in score.events)
     xml_ir_parity: dict[str, Any]
     try:
-        xml_reloaded = load_score(xml_path)
-        xml_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in xml_reloaded.events)
-        xml_events_match = xml_multiset == ir_multiset
-        xml_total_q_match = xml_reloaded.total_q == score.total_q
-        xml_measures_match = [
-            (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in xml_reloaded.measures
-        ] == [
-            (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in score.measures
-        ]
-        xml_tempos_match = [(t.onset_q, t.quarter_bpm) for t in xml_reloaded.tempos] == [
-            (t.onset_q, t.quarter_bpm) for t in score.tempos
-        ]
-        xml_ir_ok = xml_events_match and xml_total_q_match and xml_measures_match and xml_tempos_match
+        xml_ir_ok, xml_ir_parity, diff_missing, diff_extra = _evaluate_musicxml_ir_parity(score, xml_path, xml_audit)
+        xml_ir_parity["missing_sample"] = diff_missing
+        xml_ir_parity["extra_sample"] = diff_extra
         if not xml_ir_ok:
-            diff_missing = list((ir_multiset - xml_multiset).elements())[:5]
-            diff_extra = list((xml_multiset - ir_multiset).elements())[:5]
             failure_reasons.append(
-                f"layer2_xml_ir_mismatch:events={xml_events_match},total_q={xml_total_q_match},measures={xml_measures_match},tempos={xml_tempos_match}"
+                f"layer2_xml_ir_mismatch:events={xml_ir_parity['events_match']},"
+                f"total_q={xml_ir_parity['total_q_match']},"
+                f"measures={xml_ir_parity['measures_match']},"
+                f"tempos={xml_ir_parity['tempos_match']},"
+                f"playback_tempo={xml_ir_parity['playback_matches_notation']},"
+                f"tempo_bounds={xml_ir_parity['tempo_bounds_ok']}"
             )
-        else:
-            diff_missing, diff_extra = [], []
-        xml_ir_parity = {
-            "status": "pass" if xml_ir_ok else "fail",
-            "events_match": xml_events_match,
-            "total_q_match": xml_total_q_match,
-            "measures_match": xml_measures_match,
-            "tempos_match": xml_tempos_match,
-            "reloaded_event_count": len(xml_reloaded.events),
-            "ir_event_count": len(score.events),
-            "missing_sample": diff_missing,
-            "extra_sample": diff_extra,
-        }
     except Exception as exc:
         xml_ir_ok = False
         failure_reasons.append(f"layer2_xml_reload_exception:{type(exc).__name__}:{exc}")
-        xml_ir_parity = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+        xml_ir_parity = _build_xml_reload_error_parity(score, xml_audit, exc)
 
     midi_intervals_res = extract_midi_note_intervals(midi_path)
     if midi_intervals_res.get("status") != "ok":
@@ -620,39 +739,21 @@ def _validate_musicxml_file(score: ScoreIR, xml_path: Path) -> dict[str, Any]:
     ir_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in score.events)
     xml_ir_parity: dict[str, Any]
     try:
-        xml_reloaded = load_score(xml_path)
-        xml_multiset = Counter((ev.midi, ev.onset_q, ev.duration_q) for ev in xml_reloaded.events)
-        xml_events_match = xml_multiset == ir_multiset
-        xml_total_q_match = xml_reloaded.total_q == score.total_q
-        xml_measures_match = [
-            (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in xml_reloaded.measures
-        ] == [
-            (m.measure, m.start_q, m.end_q, m.beats, m.beat_type) for m in score.measures
-        ]
-        xml_tempos_match = [(t.onset_q, t.quarter_bpm) for t in xml_reloaded.tempos] == [
-            (t.onset_q, t.quarter_bpm) for t in score.tempos
-        ]
-        xml_ir_ok = xml_events_match and xml_total_q_match and xml_measures_match and xml_tempos_match
+        xml_ir_ok, xml_ir_parity, _diff_missing, _diff_extra = _evaluate_musicxml_ir_parity(score, xml_path, xml_audit)
         if not xml_ir_ok:
             issues.append(
                 {
                     "code": "musicxml_readback_mismatch",
                     "message": (
-                        f"MusicXML readback mismatch against ScoreIR: events={xml_events_match}, "
-                        f"total_q={xml_total_q_match}, measures={xml_measures_match}, tempos={xml_tempos_match}"
+                        f"MusicXML readback mismatch against ScoreIR: events={xml_ir_parity['events_match']}, "
+                        f"total_q={xml_ir_parity['total_q_match']}, measures={xml_ir_parity['measures_match']}, "
+                        f"tempos={xml_ir_parity['tempos_match']}, "
+                        f"playback_tempo={xml_ir_parity['playback_matches_notation']}, "
+                        f"tempo_bounds={xml_ir_parity['tempo_bounds_ok']}"
                     ),
                     "event_ids": [],
                 }
             )
-        xml_ir_parity = {
-            "status": "pass" if xml_ir_ok else "fail",
-            "events_match": xml_events_match,
-            "total_q_match": xml_total_q_match,
-            "measures_match": xml_measures_match,
-            "tempos_match": xml_tempos_match,
-            "reloaded_event_count": len(xml_reloaded.events),
-            "ir_event_count": len(score.events),
-        }
     except Exception as exc:
         xml_ir_ok = False
         issues.append(
@@ -662,7 +763,7 @@ def _validate_musicxml_file(score: ScoreIR, xml_path: Path) -> dict[str, Any]:
                 "event_ids": [],
             }
         )
-        xml_ir_parity = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+        xml_ir_parity = _build_xml_reload_error_parity(score, xml_audit, exc)
 
     try:
         m21_xml = m21_converter.parse(str(xml_path), forceSource=True)

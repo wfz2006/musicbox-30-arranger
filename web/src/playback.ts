@@ -343,14 +343,18 @@ export class WorkbenchPlayer {
 
   async playScoreFrom(score: ScoreWire, fromQ: number): Promise<void> {
     this.cancelAllScheduled();
+    const token = this.playToken;
+    const sessionHandle = { cancelled: false };
+    this.activeSessionHandle = sessionHandle;
+
     await this.ensureAudioReady();
+    if (token !== this.playToken || sessionHandle.cancelled) {
+      return;
+    }
 
     this.currentScore = score;
     const totalQNum = Math.max(0, fractionToNumber(parseFraction(score.total_q)));
     const clampedFromQ = Math.max(0, Math.min(totalQNum, fromQ));
-    const token = this.playToken;
-    const sessionHandle = { cancelled: false };
-    this.activeSessionHandle = sessionHandle;
 
     const transport = Tone.getTransport();
     transport.cancel(0);
@@ -577,8 +581,9 @@ export class WorkbenchPlayer {
   }
 
   async previewNote(midi: number): Promise<void> {
+    const token = this.playToken;
     await this.ensureAudioReady();
-    if (!this.synthNodes) return;
+    if (token !== this.playToken || !this.synthNodes) return;
     const freq = Tone.Frequency(midi, "midi").toFrequency();
     this.synthNodes.synth.triggerAttackRelease(freq, 0.35, Tone.now(), 0.85);
     this.emitStats();
