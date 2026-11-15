@@ -30,10 +30,10 @@ python -B tests/test_mvp.py -v
 ```powershell
 # 1. 创建工作区私有 Python 虚拟环境并安装核心与 Web 依赖
 uv venv .venv --python 3.14
-.\.venv\Scripts\python.exe -m pip install -r requirements-web.txt
+uv pip install --python .\.venv\Scripts\python.exe -r requirements-web.txt
 
-# 2. 安装前端依赖并构建（产出 web/dist）
-npm.cmd --prefix web install
+# 2. 按锁文件安装前端依赖并构建（产出 web/dist）
+npm.cmd --prefix web ci
 npm.cmd --prefix web run build
 
 # 3. 启动本机工作台服务（停止请在终端按 Ctrl+C 或关闭对应 PID）

@@ -193,6 +193,25 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.busy-badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+
+.busy-idle {
+  background: #ede8dc;
+  color: var(--muted);
+}
+
+.busy-importing,
+.busy-arranging,
+.busy-checking {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+
 .rev-badge {
   font-family: ui-monospace, monospace;
   font-size: 12px;

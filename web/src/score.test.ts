@@ -5,13 +5,19 @@ import {
   applyScoreEdit,
   applyValidationResponse,
   buildTempoSegments,
+  createInitialOwnership,
   createRevisionState,
   formatFraction,
   isCurrentRevision,
+  isOwnedArrange,
+  isOwnedImport,
+  isOwnedRevisionAction,
   parseFraction,
   quarterToSeconds,
   secondsToQuarter,
+  type ArrangeOwnershipToken,
   type ScoreWire,
+  type WorkspaceOwnership,
 } from "./score";
 
 function makeMinimalScore(): ScoreWire {
@@ -132,5 +138,38 @@ describe("ignores outdated validation and download", () => {
     });
     expect(afterStaleExport).toBe(rev2);
     expect(afterStaleExport.readback.midi.status).toBe("idle");
+  });
+});
+
+describe("request ownership guards", () => {
+  it("invalidates stale imports, context-switched arranges, and post-edit arranges cleanly", () => {
+    let ownership: WorkspaceOwnership = createInitialOwnership();
+    ownership = { ...ownership, importSeq: 1, contextEpoch: 1, arrangeSeq: 1, revisionId: null };
+    const arrangeA: ArrangeOwnershipToken = {
+      arrangeSeq: 1,
+      contextEpoch: 1,
+      importSeq: 1,
+      targetRevisionId: null,
+    };
+    expect(isOwnedArrange(ownership, arrangeA)).toBe(true);
+
+    // Switching to another file invalidates prior import & arrange tokens
+    ownership = { ...ownership, importSeq: 2, contextEpoch: 2, arrangeSeq: 2, revisionId: "rev-10" };
+    expect(isOwnedImport(ownership, 1)).toBe(false);
+    expect(isOwnedImport(ownership, 2)).toBe(true);
+    expect(isOwnedArrange(ownership, arrangeA)).toBe(false);
+
+    // Editing current revision while an arrange on rev-10 is pending invalidates both arrange & rev actions
+    const arrangeB: ArrangeOwnershipToken = {
+      arrangeSeq: 3,
+      contextEpoch: 2,
+      importSeq: 2,
+      targetRevisionId: "rev-10",
+    };
+    const revActionB = { contextEpoch: 2, revisionId: "rev-10" };
+    ownership = { ...ownership, arrangeSeq: 3, revisionId: "rev-11" };
+    expect(isOwnedArrange(ownership, arrangeB)).toBe(false);
+    expect(isOwnedRevisionAction(ownership, revActionB)).toBe(false);
+    expect(isOwnedRevisionAction(ownership, { contextEpoch: 2, revisionId: "rev-11" })).toBe(true);
   });
 });

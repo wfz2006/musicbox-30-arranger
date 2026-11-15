@@ -18,19 +18,26 @@ import {
   applyRollCommittedNotes,
   applyScoreEdit,
   applyValidationResponse,
+  createInitialOwnership,
   createRevisionState,
   formatFraction,
   fractionToNumber,
   isCurrentRevision,
+  isOwnedArrange,
+  isOwnedImport,
+  isOwnedRevisionAction,
   midiToName,
   parseFraction,
   quarterToSeconds,
   stepAllowedPitch,
   subFraction,
+  type ArrangeOwnershipToken,
   type IssueWire,
   type ProfileWire,
+  type RevisionActionToken,
   type ScoreWire,
   type WorkbenchRevisionState,
+  type WorkspaceOwnership,
 } from "./score";
 
 const FALLBACK_ALLOWED_PITCHES = [
@@ -69,7 +76,11 @@ export const App: React.FC = () => {
     melodyPart: string;
   } | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [activeContextEpoch, setActiveContextEpoch] = useState<number>(0);
+  const [latestImportSeq, setLatestImportSeq] = useState<number>(0);
+  const [importingSeq, setImportingSeq] = useState<number | null>(null);
+  const [arrangeBusy, setArrangeBusy] = useState<ArrangeOwnershipToken | null>(null);
+  const [revActionBusy, setRevActionBusy] = useState<RevisionActionToken | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [onsetDraft, setOnsetDraft] = useState<string>("");
@@ -94,6 +105,26 @@ export const App: React.FC = () => {
   const playerRef = useRef<WorkbenchPlayer | null>(null);
   const targetRevisionRef = useRef<WorkbenchRevisionState | null>(null);
   targetRevisionRef.current = targetRevision;
+  const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
+
+  const isImporting = importingSeq !== null;
+  const isCurrentArrangeBusy =
+    arrangeBusy !== null &&
+    arrangeBusy.contextEpoch === activeContextEpoch &&
+    arrangeBusy.importSeq === latestImportSeq &&
+    arrangeBusy.targetRevisionId === (targetRevision?.revisionId ?? null);
+  const isCurrentRevActionBusy =
+    revActionBusy !== null &&
+    revActionBusy.contextEpoch === activeContextEpoch &&
+    revActionBusy.revisionId === (targetRevision?.revisionId ?? null);
+  const controlsBusy = isImporting || isCurrentArrangeBusy || isCurrentRevActionBusy;
+  const busyKind = isImporting
+    ? "importing"
+    : isCurrentArrangeBusy
+      ? "arranging"
+      : isCurrentRevActionBusy
+        ? "checking"
+        : "idle";
 
   useEffect(() => {
     void fetchProfile()
@@ -146,19 +177,31 @@ export const App: React.FC = () => {
     e.target.value = "";
     if (!file) return;
 
-    playerRef.current?.stop();
+    const myImportSeq = ownershipRef.current.importSeq + 1;
+    ownershipRef.current = {
+      ...ownershipRef.current,
+      importSeq: myImportSeq,
+    };
+    setLatestImportSeq(myImportSeq);
     setGlobalError(null);
-    setArrangeStatusMsg(null);
-    setArrangeSelection(null);
-    setBusyAction("importing");
+    setImportingSeq(myImportSeq);
 
     try {
       const lower = file.name.toLowerCase();
       const kind: "midi" | "musicxml" =
         lower.endsWith(".mid") || lower.endsWith(".midi") ? "midi" : "musicxml";
       const res = await importScoreFile(file);
-      const imported = res.score;
+      if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
+        return;
+      }
 
+      const imported = res.score;
+      const newEpoch = ownershipRef.current.contextEpoch + 1;
+      const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+      playerRef.current?.stop();
+      setArrangeBusy(null);
+      setRevActionBusy(null);
+      setArrangeSelection(null);
       setSourceFilename(file.name);
       setSourceKind(kind);
       setSourceScore(imported);
@@ -166,27 +209,63 @@ export const App: React.FC = () => {
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
+      setActiveContextEpoch(newEpoch);
 
       if (kind === "musicxml") {
         const revState = createRevisionState(imported, "stale");
+        ownershipRef.current = {
+          contextEpoch: newEpoch,
+          importSeq: myImportSeq,
+          arrangeSeq: nextArrangeSeq,
+          revisionId: revState.revisionId,
+        };
+        targetRevisionRef.current = revState;
         setTargetRevision(revState);
         setActiveView("target");
         setSelectedId(imported.events[0]?.id ?? null);
-        // Immediately run rule check for imported MusicXML target
-        const currentId = revState.revisionId;
-        const val = await validateRevision(currentId, revState.score);
-        setTargetRevision((prev) =>
-          prev && isCurrentRevision(prev, val.revision_id)
-            ? applyValidationResponse(prev, val)
-            : prev
-        );
+        setArrangeStatusMsg(null);
+
+        const revToken: RevisionActionToken = {
+          contextEpoch: newEpoch,
+          revisionId: revState.revisionId,
+        };
+        try {
+          const val = await validateRevision(revState.revisionId, revState.score);
+          if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
+            return;
+          }
+          setTargetRevision((prev) =>
+            prev && isCurrentRevision(prev, val.revision_id)
+              ? applyValidationResponse(prev, val)
+              : prev
+          );
+        } catch (valErr) {
+          if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
+            return;
+          }
+          if (valErr instanceof ApiError) {
+            setGlobalError(`校验请求失败 [${valErr.code}]: ${valErr.message}`);
+          }
+        }
       } else {
+        ownershipRef.current = {
+          contextEpoch: newEpoch,
+          importSeq: myImportSeq,
+          arrangeSeq: nextArrangeSeq,
+          revisionId: null,
+        };
+        targetRevisionRef.current = null;
         setTargetRevision(null);
         setActiveView("source");
         setSelectedId(imported.events[0]?.id ?? null);
-        setArrangeStatusMsg("已导入原始 MIDI（只读参考，不受 30 音机芯规则拦截）。请点击「生成简洁版」完成改编。");
+        setArrangeStatusMsg(
+          "已导入原始 MIDI（只读参考，不受 30 音机芯规则拦截）。请点击「生成简洁版」完成改编。"
+        );
       }
     } catch (err) {
+      if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
+        return;
+      }
       if (err instanceof ApiError) {
         const detail = err.issues.length > 0 ? ` (${err.issues[0].message})` : "";
         setGlobalError(`导入失败 [${err.code}]: ${err.message}${detail}`);
@@ -194,19 +273,36 @@ export const App: React.FC = () => {
         setGlobalError(`导入失败: ${String(err)}`);
       }
     } finally {
-      setBusyAction(null);
+      setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
     }
   };
 
   const handleArrangeSparse = async () => {
     if (!sourceScore) return;
+    const requestedSource = sourceScore;
+    const myArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+    ownershipRef.current = {
+      ...ownershipRef.current,
+      arrangeSeq: myArrangeSeq,
+    };
+    const token: ArrangeOwnershipToken = {
+      arrangeSeq: myArrangeSeq,
+      contextEpoch: ownershipRef.current.contextEpoch,
+      importSeq: ownershipRef.current.importSeq,
+      targetRevisionId: ownershipRef.current.revisionId,
+    };
+
     playerRef.current?.stop();
     setGlobalError(null);
-    setBusyAction("arranging");
+    setArrangeBusy(token);
     try {
       const options: { texture: "sparse"; melody_part?: string } = { texture: "sparse" };
       if (melodyPart) options.melody_part = melodyPart;
-      const res = await arrangeSparse(sourceScore, options);
+      const res = await arrangeSparse(requestedSource, options);
+      if (!isOwnedArrange(ownershipRef.current, token)) {
+        return;
+      }
+
       const selectedCand = res.candidates?.selected;
       if (res.status !== "ok" || !res.variants.sparse) {
         setArrangeSelection(null);
@@ -220,12 +316,18 @@ export const App: React.FC = () => {
         return;
       }
 
+      playerRef.current?.stop();
       const sparseScore = res.variants.sparse;
       const tr = Number(selectedCand?.transpose_semitones ?? 0);
       const scale = String(selectedCand?.time_scale ?? "1");
       const chosenPart = String(res.candidates?.melody_part ?? melodyPart ?? "");
       setArrangeSelection({ transpose: tr, timeScale: scale, melodyPart: chosenPart });
       const revState = createRevisionState(sparseScore, "stale");
+      ownershipRef.current = {
+        ...ownershipRef.current,
+        revisionId: revState.revisionId,
+      };
+      targetRevisionRef.current = revState;
       setTargetRevision(revState);
       setActiveView("target");
       setSelectedId(sparseScore.events[0]?.id ?? null);
@@ -235,49 +337,81 @@ export const App: React.FC = () => {
       setArrangeStatusMsg(
         `已生成简洁版：主旋律=${chosenPart || "auto"}, transpose=${tr}, time_scale=${scale}, 击音=${sparseScore.event_count}`
       );
+      setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
 
-      const currentId = revState.revisionId;
-      const val = await validateRevision(currentId, revState.score);
-      setTargetRevision((prev) =>
-        prev && isCurrentRevision(prev, val.revision_id)
-          ? applyValidationResponse(prev, val)
-          : prev
-      );
+      const revToken: RevisionActionToken = {
+        contextEpoch: token.contextEpoch,
+        revisionId: revState.revisionId,
+      };
+      setRevActionBusy(revToken);
+      try {
+        const val = await validateRevision(revState.revisionId, revState.score);
+        if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
+          return;
+        }
+        setTargetRevision((prev) =>
+          prev && isCurrentRevision(prev, val.revision_id)
+            ? applyValidationResponse(prev, val)
+            : prev
+        );
+      } catch (valErr) {
+        if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
+          return;
+        }
+        if (valErr instanceof ApiError) {
+          setGlobalError(`校验请求失败 [${valErr.code}]: ${valErr.message}`);
+        }
+      } finally {
+        setRevActionBusy((curr) =>
+          curr && curr.contextEpoch === revToken.contextEpoch && curr.revisionId === revToken.revisionId
+            ? null
+            : curr
+        );
+      }
     } catch (err) {
+      if (!isOwnedArrange(ownershipRef.current, token)) {
+        return;
+      }
       if (err instanceof ApiError) {
         setGlobalError(`改编失败 [${err.code}]: ${err.message}`);
       } else {
         setGlobalError(`改编失败: ${String(err)}`);
       }
     } finally {
-      setBusyAction(null);
+      setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
     }
   };
 
   const handleEditNote = useCallback(
     (eventId: string, patch: { midi?: number; onset_q?: string; duration_q?: string }) => {
-      setTargetRevision((prev) => {
-        if (!prev) return prev;
-        const next = applyScoreEdit(prev, eventId, patch);
-        if (next !== prev) {
-          playerRef.current?.updateScoreMetadata(next.score);
-        }
-        return next;
-      });
+      const current = targetRevisionRef.current;
+      if (!current) return;
+      const next = applyScoreEdit(current, eventId, patch);
+      if (next === current) return;
+      ownershipRef.current = {
+        ...ownershipRef.current,
+        revisionId: next.revisionId,
+      };
+      targetRevisionRef.current = next;
+      playerRef.current?.updateScoreMetadata(next.score);
+      setTargetRevision(next);
     },
     []
   );
 
   const handleCommitRollNotes = useCallback(
     (nextNotes: Parameters<typeof applyRollCommittedNotes>[1]) => {
-      setTargetRevision((prev) => {
-        if (!prev) return prev;
-        const next = applyRollCommittedNotes(prev, nextNotes, profile.pitches, 4);
-        if (next !== prev) {
-          playerRef.current?.updateScoreMetadata(next.score);
-        }
-        return next;
-      });
+      const current = targetRevisionRef.current;
+      if (!current) return;
+      const next = applyRollCommittedNotes(current, nextNotes, profile.pitches, 4);
+      if (next === current) return;
+      ownershipRef.current = {
+        ...ownershipRef.current,
+        revisionId: next.revisionId,
+      };
+      targetRevisionRef.current = next;
+      playerRef.current?.updateScoreMetadata(next.score);
+      setTargetRevision(next);
     },
     [profile.pitches]
   );
@@ -285,52 +419,79 @@ export const App: React.FC = () => {
   const handleValidateCurrent = async () => {
     const rev = targetRevisionRef.current;
     if (!rev) return;
-    const requestedRevId = rev.revisionId;
+    const token: RevisionActionToken = {
+      contextEpoch: ownershipRef.current.contextEpoch,
+      revisionId: rev.revisionId,
+    };
     setGlobalError(null);
+    setRevActionBusy(token);
     setTargetRevision((prev) =>
-      prev && isCurrentRevision(prev, requestedRevId)
+      prev && isCurrentRevision(prev, token.revisionId)
         ? { ...prev, validation: { ...prev.validation, status: "checking" } }
         : prev
     );
     try {
-      const res = await validateRevision(requestedRevId, rev.score);
+      const res = await validateRevision(token.revisionId, rev.score);
+      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
+        return;
+      }
       setTargetRevision((prev) =>
         prev && isCurrentRevision(prev, res.revision_id)
           ? applyValidationResponse(prev, res)
           : prev
       );
     } catch (err) {
+      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
+        return;
+      }
       if (err instanceof ApiError) {
         setGlobalError(`校验请求失败 [${err.code}]: ${err.message}`);
       }
+    } finally {
+      setRevActionBusy((curr) =>
+        curr && curr.contextEpoch === token.contextEpoch && curr.revisionId === token.revisionId
+          ? null
+          : curr
+      );
     }
   };
 
   const handleExportFormat = async (fmt: "midi" | "musicxml") => {
     const rev = targetRevisionRef.current;
     if (!rev) return;
-    const requestedRevId = rev.revisionId;
+    const token: RevisionActionToken = {
+      contextEpoch: ownershipRef.current.contextEpoch,
+      revisionId: rev.revisionId,
+    };
     setGlobalError(null);
-    setTargetRevision((prev) => applyExportPending(prev ?? rev, fmt, requestedRevId));
+    setRevActionBusy(token);
+    setTargetRevision((prev) => applyExportPending(prev ?? rev, fmt, token.revisionId));
     try {
-      const result = await exportRevision(requestedRevId, rev.score, fmt);
-      // Guard: only download & record pass if no edit happened while exporting
+      const result = await exportRevision(token.revisionId, rev.score, fmt);
+      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
+        return;
+      }
       const latest = targetRevisionRef.current;
-      if (!isCurrentRevision(latest, requestedRevId) || !isCurrentRevision(latest, result.revisionId)) {
+      if (!isCurrentRevision(latest, token.revisionId) || !isCurrentRevision(latest, result.revisionId)) {
         return;
       }
       triggerBrowserDownload(result.blob, result.filename);
       setTargetRevision((prev) =>
-        prev ? applyExportSuccess(prev, fmt, result.revisionId, result.filename) : prev
+        prev && isCurrentRevision(prev, result.revisionId)
+          ? applyExportSuccess(prev, fmt, result.revisionId, result.filename)
+          : prev
       );
     } catch (err) {
+      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
+        return;
+      }
       const latest = targetRevisionRef.current;
-      if (!isCurrentRevision(latest, requestedRevId)) return;
+      if (!isCurrentRevision(latest, token.revisionId)) return;
       if (err instanceof ApiError) {
         if (err.revisionId && !isCurrentRevision(latest, err.revisionId)) return;
         setTargetRevision((prev) =>
           prev
-            ? applyExportFailure(prev, fmt, requestedRevId, {
+            ? applyExportFailure(prev, fmt, token.revisionId, {
                 code: err.code,
                 message: err.message,
                 issues: err.issues,
@@ -340,7 +501,7 @@ export const App: React.FC = () => {
       } else {
         setTargetRevision((prev) =>
           prev
-            ? applyExportFailure(prev, fmt, requestedRevId, {
+            ? applyExportFailure(prev, fmt, token.revisionId, {
                 code: "export_error",
                 message: String(err),
                 issues: [],
@@ -348,6 +509,12 @@ export const App: React.FC = () => {
             : prev
         );
       }
+    } finally {
+      setRevActionBusy((curr) =>
+        curr && curr.contextEpoch === token.contextEpoch && curr.revisionId === token.revisionId
+          ? null
+          : curr
+      );
     }
   };
 
@@ -477,6 +644,19 @@ export const App: React.FC = () => {
         </div>
 
         <div className="topbar-right">
+          <span
+            className={`busy-badge busy-${busyKind}`}
+            data-testid="busy-indicator"
+            data-busy-kind={busyKind}
+          >
+            {busyKind === "importing"
+              ? "正在导入…"
+              : busyKind === "arranging"
+                ? "正在改编…"
+                : busyKind === "checking"
+                  ? "处理中…"
+                  : "就绪"}
+          </span>
           {targetRevision && (
             <>
               <span className="rev-badge" data-testid="revision-badge">
@@ -499,7 +679,7 @@ export const App: React.FC = () => {
                 type="button"
                 className="btn"
                 data-testid="validate-btn"
-                disabled={busyAction !== null}
+                disabled={controlsBusy}
                 onClick={() => void handleValidateCurrent()}
               >
                 校验规则
@@ -508,7 +688,7 @@ export const App: React.FC = () => {
                 type="button"
                 className="btn btn-export"
                 data-testid="export-midi-btn"
-                disabled={busyAction !== null}
+                disabled={controlsBusy}
                 onClick={() => void handleExportFormat("midi")}
               >
                 下载 MIDI
@@ -517,7 +697,7 @@ export const App: React.FC = () => {
                 type="button"
                 className="btn btn-export"
                 data-testid="export-musicxml-btn"
-                disabled={busyAction !== null}
+                disabled={controlsBusy}
                 onClick={() => void handleExportFormat("musicxml")}
               >
                 下载 MusicXML
@@ -586,10 +766,10 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn btn-primary full-width"
                   data-testid="arrange-sparse-btn"
-                  disabled={busyAction !== null}
+                  disabled={controlsBusy}
                   onClick={() => void handleArrangeSparse()}
                 >
-                  {busyAction === "arranging" ? "改编中…" : "生成简洁版 (sparse)"}
+                  {isCurrentArrangeBusy ? "改编中…" : "生成简洁版 (sparse)"}
                 </button>
 
                 {arrangeStatusMsg && <div className="info-box">{arrangeStatusMsg}</div>}

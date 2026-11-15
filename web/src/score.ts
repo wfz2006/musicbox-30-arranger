@@ -610,3 +610,54 @@ export function applyRollCommittedNotes(
     },
   };
 }
+
+export interface WorkspaceOwnership {
+  contextEpoch: number;
+  importSeq: number;
+  arrangeSeq: number;
+  revisionId: string | null;
+}
+
+export interface ArrangeOwnershipToken {
+  arrangeSeq: number;
+  contextEpoch: number;
+  importSeq: number;
+  targetRevisionId: string | null;
+}
+
+export interface RevisionActionToken {
+  contextEpoch: number;
+  revisionId: string;
+}
+
+export function createInitialOwnership(): WorkspaceOwnership {
+  return {
+    contextEpoch: 0,
+    importSeq: 0,
+    arrangeSeq: 0,
+    revisionId: null,
+  };
+}
+
+export function isOwnedImport(ownership: WorkspaceOwnership, importSeq: number): boolean {
+  return ownership.importSeq === importSeq;
+}
+
+export function isOwnedArrange(
+  ownership: WorkspaceOwnership,
+  token: ArrangeOwnershipToken
+): boolean {
+  return (
+    ownership.arrangeSeq === token.arrangeSeq &&
+    ownership.contextEpoch === token.contextEpoch &&
+    ownership.importSeq === token.importSeq &&
+    ownership.revisionId === token.targetRevisionId
+  );
+}
+
+export function isOwnedRevisionAction(
+  ownership: WorkspaceOwnership,
+  token: RevisionActionToken
+): boolean {
+  return ownership.contextEpoch === token.contextEpoch && ownership.revisionId === token.revisionId;
+}
