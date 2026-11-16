@@ -281,4 +281,64 @@ describe("ProjectV1 serialization, validation, and IndexedDB adapter", () => {
     );
     expect(invalidParsed.preview_settings.timbre).toBe("music_box");
   });
+
+  it("isolates editor_tracks_v1 across sparse & flowing variants while keeping source raw and opening legacy v1 cleanly", () => {
+    const rawSource = newScore("Source");
+    rawSource.events = [
+      { id: "src_1", midi: 72, onset_q: "0", duration_q: "1", role: "melody", source_refs: [], part: "P1", voice: "1", staff: "1" },
+    ];
+    rawSource.event_count = 1;
+
+    const sparse = newScore("Sparse");
+    sparse.events = [
+      { id: "sp_1", midi: 72, onset_q: "0", duration_q: "1/2", role: "melody", source_refs: [], part: "P1", voice: "1", staff: "1" },
+    ];
+    sparse.event_count = 1;
+    sparse.editor_tracks_v1 = {
+      tracks: [
+        { id: "melody", name: "旋律", timbre: "inherit", volume: 1, mute: false, solo: false },
+        { id: "accompaniment", name: "伴奏", timbre: "inherit", volume: 1, mute: false, solo: false },
+        { id: "trk_sp", name: "稀疏自定义轨", timbre: "piano", volume: 0.7, mute: false, solo: false },
+      ],
+      note_tracks: { sp_1: "trk_sp", stale_deleted_id: "trk_sp" },
+    };
+
+    const flowing = newScore("Flowing");
+    flowing.events = [
+      { id: "fl_1", midi: 74, onset_q: "0", duration_q: "1/2", role: "melody", source_refs: [], part: "P1", voice: "1", staff: "1" },
+    ];
+    flowing.event_count = 1;
+
+    const snap = buildProjectSnapshot({
+      projectId: "proj-tracks",
+      title: "Tracks",
+      mode: "arranged",
+      source: { filename: "src.mid", kind: "midi", score: rawSource },
+      variants: { sparse, flowing },
+      activeScore: sparse,
+      arrangementGroups: [
+        {
+          group_id: "g1",
+          label: "#1",
+          created_at: "2026-11-17T00:00:00Z",
+          options: {},
+          selected: {},
+          analysis: {},
+          changes: {},
+          snapshots: { sparse, flowing },
+          edited_variants: { sparse, flowing },
+          active_variant: "sparse",
+        },
+      ],
+      activeGroupId: "g1",
+      activeVariantKey: "sparse",
+      previewSettings: { timbre: "music_box", volume: 0.75, loopEnabled: false, loopStartQ: 0, loopEndQ: 4 },
+    });
+
+    const parsed = parseProjectFile(serializeProjectFile(snap));
+    expect("editor_tracks_v1" in parsed.source!.score).toBe(false);
+    expect(parsed.arrangement_groups![0].edited_variants.sparse!.editor_tracks_v1?.tracks.map((t) => t.id)).toContain("trk_sp");
+    expect(parsed.arrangement_groups![0].edited_variants.sparse!.editor_tracks_v1?.note_tracks).toEqual({ sp_1: "trk_sp" });
+    expect("editor_tracks_v1" in parsed.arrangement_groups![0].edited_variants.flowing!).toBe(false);
+  });
 });

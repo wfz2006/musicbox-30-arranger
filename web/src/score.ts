@@ -1,3 +1,5 @@
+import { normalizeEditorTracks, type EditorTracksV1 } from "./editorTracks";
+
 export interface FractionVal {
   n: bigint;
   d: bigint;
@@ -84,6 +86,7 @@ export interface ScoreWire {
   warnings: Array<Record<string, unknown>>;
   unsupported_issues: Array<Record<string, unknown>>;
   metadata: Record<string, unknown>;
+  editor_tracks_v1?: EditorTracksV1;
 }
 
 export interface ProfileWire {
@@ -828,11 +831,15 @@ export function applyScoreEdit(
   if (!changed) return state;
 
   const sortedEvents = sortNoteEvents(nextEvents);
+  const preservedTracks = state.score.editor_tracks_v1
+    ? normalizeEditorTracks(state.score.editor_tracks_v1, sortedEvents)
+    : undefined;
   const nextScore = ensureScoreCoversEnd(
     {
       ...state.score,
       events: sortedEvents,
       event_count: sortedEvents.length,
+      ...(preservedTracks ? { editor_tracks_v1: preservedTracks } : {}),
     },
     maxEventsEndQ(sortedEvents)
   );
@@ -905,11 +912,15 @@ export function applyRollCommittedNotes(
   if (!anyChanged) return state;
 
   const sortedEvents = sortNoteEvents(nextEvents);
+  const preservedTracks = state.score.editor_tracks_v1
+    ? normalizeEditorTracks(state.score.editor_tracks_v1, sortedEvents)
+    : undefined;
   const nextScore = ensureScoreCoversEnd(
     {
       ...state.score,
       events: sortedEvents,
       event_count: sortedEvents.length,
+      ...(preservedTracks ? { editor_tracks_v1: preservedTracks } : {}),
     },
     maxEventsEndQ(sortedEvents)
   );

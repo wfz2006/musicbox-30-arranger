@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { saveClientFile } from "./api";
+import { exportRevision, saveClientFile, validateRevision } from "./api";
+import { newScore } from "./score";
 
 describe("saveClientFile desktop vs browser paths", () => {
   afterEach(() => {
@@ -58,5 +59,39 @@ describe("saveClientFile desktop vs browser paths", () => {
     expect(click).toHaveBeenCalledOnce();
     expect(appendChild).toHaveBeenCalledOnce();
     expect(removeChild).toHaveBeenCalledOnce();
+  });
+
+  it("strips local editor_tracks_v1 before sending score payloads to validateRevision and exportRevision", async () => {
+    const sentBodies: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        sentBodies.push(init?.body ?? "");
+        return {
+          ok: true,
+          headers: { get: () => null },
+          json: async () => ({ revision_id: "rev_1", passed: true, issues: [] }),
+          blob: async () => new Blob(["OK"]),
+        };
+      })
+    );
+
+    const sc = newScore("Strip Test");
+    sc.editor_tracks_v1 = {
+      tracks: [
+        { id: "melody", name: "旋律", timbre: "inherit", volume: 1, mute: false, solo: false },
+        { id: "accompaniment", name: "伴奏", timbre: "piano", volume: 0.6, mute: true, solo: false },
+      ],
+      note_tracks: { a: "melody" },
+    };
+
+    await validateRevision("rev_1", sc);
+    await exportRevision("rev_1", sc, "midi");
+
+    expect(sentBodies).toHaveLength(2);
+    for (const raw of sentBodies) {
+      const parsed = JSON.parse(raw);
+      expect("editor_tracks_v1" in parsed.score).toBe(false);
+    }
   });
 });

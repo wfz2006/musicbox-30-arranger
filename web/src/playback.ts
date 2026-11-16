@@ -1,4 +1,5 @@
 import * as Tone from "tone";
+import { resolveFallbackTrackIdForRole, type AuditionMix } from "./editorTracks";
 import {
   fractionToNumber,
   parseFraction,
@@ -54,6 +55,9 @@ export interface AudioSignalStats {
   roleFilter?: AuditionRoleFilter;
   scheduledRoles?: string[];
   scheduledEventIds?: string[];
+  trackCount?: number;
+  activeTrackId?: string;
+  audibleTracks?: string[];
 }
 
 export interface LoopWindowSec {
@@ -182,6 +186,12 @@ export class WorkbenchPlayer {
   private allowedEventIds: ReadonlySet<string> | null = null;
   private scheduledRoles: string[] = [];
   private scheduledEventIds: string[] = [];
+  private trackMix: AuditionMix | null = null;
+  private activeTrackId = "melody";
+  private trackChannels = new Map<
+    string,
+    { trackGain: Tone.Gain; voice: AuditionVoice; timbre: AuditionTimbre }
+  >();
 
   constructor(callbacks: WorkbenchPlayerCallbacks) {
     this.callbacks = callbacks;
@@ -205,6 +215,11 @@ export class WorkbenchPlayer {
       roleFilter: this.roleFilter,
       scheduledRoles: [...this.scheduledRoles],
       scheduledEventIds: [...this.scheduledEventIds],
+      trackCount: this.trackMix ? this.trackMix.tracks.length : 1,
+      activeTrackId: this.activeTrackId,
+      audibleTracks: this.trackMix
+        ? this.trackMix.tracks.filter((t) => t.audible).map((t) => t.id)
+        : undefined,
     };
     if (typeof window !== "undefined") {
       const win = window as unknown as {
@@ -231,9 +246,88 @@ export class WorkbenchPlayer {
       this.limiter.connect(this.analyser);
       this.analyser.toDestination();
     }
-    if (!this.voice || this.voice.timbre !== this.timbre) {
+    if (this.trackMix) {
+      this.disposeVoice();
+      this.syncTrackChannels(this.trackMix);
+    } else if (!this.voice || this.voice.timbre !== this.timbre) {
       this.disposeVoice();
       this.voice = createVoice(this.timbre, this.masterGain);
+    }
+  }
+
+  private rampAudioParam(param: unknown, target: number, rampSec = 0.025): void {
+    const p = param as {
+      rampTo?: (val: number, time: number) => void;
+      setValueAtTime?: (val: number, time: number) => void;
+    } | null;
+    if (!p) return;
+    if (typeof p.rampTo === "function") {
+      p.rampTo(target, rampSec);
+    } else {
+      p.setValueAtTime?.(target, Tone.now());
+    }
+  }
+
+  private disposeAllTrackChannels(): void {
+    for (const ch of this.trackChannels.values()) {
+      try {
+        ch.voice.dispose();
+      } catch {
+        // Ignore voice disposal error
+      }
+      try {
+        ch.trackGain.disconnect();
+        ch.trackGain.dispose();
+      } catch {
+        // Ignore gain disposal error
+      }
+    }
+    this.trackChannels.clear();
+  }
+
+  private syncTrackChannels(mix: AuditionMix): void {
+    if (!this.masterGain) return;
+    const activeIds = new Set(mix.tracks.map((t) => t.id));
+    for (const [id, ch] of this.trackChannels.entries()) {
+      if (!activeIds.has(id)) {
+        try {
+          ch.voice.dispose();
+        } catch {
+          // Ignore teardown error
+        }
+        try {
+          ch.trackGain.disconnect();
+          ch.trackGain.dispose();
+        } catch {
+          // Ignore teardown error
+        }
+        this.trackChannels.delete(id);
+      }
+    }
+
+    for (const track of mix.tracks) {
+      const targetGain = track.audible ? clampVolume(track.volume) : 0;
+      const existing = this.trackChannels.get(track.id);
+      if (!existing) {
+        const trackGain = new Tone.Gain(targetGain).connect(this.masterGain);
+        const voice = createVoice(track.resolvedTimbre, trackGain);
+        this.trackChannels.set(track.id, {
+          trackGain,
+          voice,
+          timbre: track.resolvedTimbre,
+        });
+      } else {
+        this.rampAudioParam(existing.trackGain.gain, targetGain);
+        if (existing.timbre !== track.resolvedTimbre) {
+          try {
+            existing.voice.dispose();
+          } catch {
+            // Ignore disposal error
+          }
+          existing.voice = createVoice(track.resolvedTimbre, existing.trackGain);
+          existing.timbre = track.resolvedTimbre;
+        }
+      }
     }
   }
 
@@ -349,6 +443,13 @@ export class WorkbenchPlayer {
     } catch {
       // Ignore release errors
     }
+    for (const ch of this.trackChannels.values()) {
+      try {
+        ch.voice.releaseAll();
+      } catch {
+        // Ignore release errors
+      }
+    }
     this.scheduledNotes = 0;
     this.scheduledRoles = [];
     this.scheduledEventIds = [];
@@ -360,18 +461,35 @@ export class WorkbenchPlayer {
     sessionHandle: { cancelled: boolean }
   ): Tone.Part {
     return new Tone.Part<{
+      id: string;
       time: number;
       midi: number;
       dur: number;
       vel: number;
+      role: string;
     }>((time, value) => {
-      if (token !== this.playToken || sessionHandle.cancelled || !this.voice) return;
+      if (token !== this.playToken || sessionHandle.cancelled) return;
+      const mix = this.trackMix;
+      if (mix) {
+        const trackId =
+          Object.prototype.hasOwnProperty.call(mix.eventToTrack, value.id)
+            ? mix.eventToTrack[value.id]
+            : resolveFallbackTrackIdForRole(value.role);
+        const ch = this.trackChannels.get(trackId);
+        if (ch) {
+          ch.voice.trigger(value.midi, value.dur, time, value.vel);
+          return;
+        }
+      }
+      if (!this.voice) return;
       this.voice.trigger(value.midi, value.dur, time, value.vel);
     }, items.map((it) => ({
+      id: it.id,
       time: it.offsetSec,
       midi: it.midi,
       dur: it.durationSec,
       vel: it.velocity,
+      role: it.role,
     })));
   }
 
@@ -529,6 +647,27 @@ export class WorkbenchPlayer {
   async setTimbre(nextTimbre: AuditionTimbre): Promise<void> {
     const normalized = normalizeAuditionTimbre(nextTimbre);
     if (normalized === this.timbre) return;
+    this.timbre = normalized;
+
+    if (this.trackMix) {
+      const anySolo = this.trackMix.tracks.some((t) => t.solo);
+      const updatedMix: AuditionMix = {
+        ...this.trackMix,
+        defaultTimbre: normalized,
+        tracks: this.trackMix.tracks.map((t) => ({
+          ...t,
+          resolvedTimbre: t.timbre === "inherit" ? normalized : normalizeAuditionTimbre(t.timbre, normalized),
+          audible: !t.mute && (!anySolo || t.solo),
+        })),
+      };
+      this.trackMix = updatedMix;
+      if (this.masterGain) {
+        this.syncTrackChannels(updatedMix);
+      }
+      this.emitStats();
+      return;
+    }
+
     const wasPlaying = this.isPlaying || this.wantsPlaying;
     const resumeScore = this.currentScore;
     const resumeQ = this.playStartQ;
@@ -539,7 +678,6 @@ export class WorkbenchPlayer {
     if (wasPlaying) {
       this.callbacks.onPlayingChange(false);
     }
-    this.timbre = normalized;
     if (this.masterGain) {
       this.disposeVoice();
       this.voice = createVoice(normalized, this.masterGain);
@@ -551,20 +689,36 @@ export class WorkbenchPlayer {
     }
   }
 
+  async setTrackMix(mix: AuditionMix | null, activeTrackId?: string): Promise<void> {
+    if (activeTrackId) {
+      this.activeTrackId = activeTrackId;
+    }
+    this.trackMix = mix;
+    if (!mix) {
+      this.disposeAllTrackChannels();
+      if (this.masterGain && (!this.voice || this.voice.timbre !== this.timbre)) {
+        this.disposeVoice();
+        this.voice = createVoice(this.timbre, this.masterGain);
+      }
+      this.emitStats();
+      return;
+    }
+    if (this.masterGain) {
+      this.syncTrackChannels(mix);
+    }
+    this.emitStats();
+  }
+
+  setActiveTrackId(trackId: string): void {
+    this.activeTrackId = trackId || "melody";
+    this.emitStats();
+  }
+
   setVolume(nextVolume: number): void {
     const clamped = clampVolume(nextVolume);
     this.volume = clamped;
     if (this.masterGain) {
-      const target = volumeToLinearGain(clamped);
-      const gainParam = this.masterGain.gain as unknown as {
-        rampTo?: (val: number, rampTime: number) => void;
-        setValueAtTime?: (val: number, time: number) => void;
-      };
-      if (typeof gainParam.rampTo === "function") {
-        gainParam.rampTo(target, 0.025);
-      } else {
-        gainParam.setValueAtTime?.(target, Tone.now());
-      }
+      this.rampAudioParam(this.masterGain.gain, volumeToLinearGain(clamped));
     }
     this.emitStats();
   }
@@ -602,12 +756,27 @@ export class WorkbenchPlayer {
     return this.isPlaying || this.wantsPlaying;
   }
 
-  async previewNote(midi: number, velocity = 0.85): Promise<void> {
+  async previewNote(midi: number, velocity = 0.85, trackId?: string): Promise<void> {
     const token = this.playToken;
     await this.ensureAudioReady();
-    if (token !== this.playToken || !this.voice) return;
+    if (token !== this.playToken) return;
     const normVel = velocity > 1 ? Math.max(0.05, Math.min(1, velocity / 127)) : Math.max(0.05, Math.min(1, velocity));
-    this.voice.trigger(midi, 0.36, Tone.now(), normVel);
+
+    if (this.trackMix) {
+      const resolvedId = trackId || this.activeTrackId || "melody";
+      const trackCfg =
+        this.trackMix.tracks.find((t) => t.id === resolvedId) ?? this.trackMix.tracks[0];
+      if (!trackCfg || !trackCfg.audible) {
+        this.emitStats();
+        return;
+      }
+      const ch = this.trackChannels.get(trackCfg.id);
+      if (!ch) return;
+      ch.voice.trigger(midi, 0.36, Tone.now(), normVel);
+    } else {
+      if (!this.voice) return;
+      this.voice.trigger(midi, 0.36, Tone.now(), normVel);
+    }
     this.emitStats();
 
     this.clearPreviewProbe();
@@ -667,6 +836,11 @@ export class WorkbenchPlayer {
       roleFilter: this.roleFilter,
       scheduledRoles: [...this.scheduledRoles],
       scheduledEventIds: [...this.scheduledEventIds],
+      trackCount: this.trackMix ? this.trackMix.tracks.length : 1,
+      activeTrackId: this.activeTrackId,
+      audibleTracks: this.trackMix
+        ? this.trackMix.tracks.filter((t) => t.audible).map((t) => t.id)
+        : undefined,
     };
   }
 
@@ -675,6 +849,7 @@ export class WorkbenchPlayer {
     this.cancelAllScheduled();
     this.clearPreviewProbe();
     this.isPlaying = false;
+    this.disposeAllTrackChannels();
     this.disposeVoice();
     try {
       this.analyser?.disconnect();

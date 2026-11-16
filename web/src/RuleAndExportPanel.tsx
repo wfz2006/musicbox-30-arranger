@@ -114,6 +114,9 @@ export const RuleAndExportPanel: React.FC<RuleAndExportPanelProps> = ({
 
       <section className="panel-card">
         <h2>双格式导出与回读</h2>
+        <p className="muted-copy track-export-note">
+          导出包含全部音轨（完整 30 音机芯谱）；分轨音色、音量、静音与独听仅保存在工程中用于试听。
+        </p>
         {!targetRevision ? (
           <p className="muted-copy">导出与 MIDI / MusicXML 回读状态分别独立显示。</p>
         ) : (

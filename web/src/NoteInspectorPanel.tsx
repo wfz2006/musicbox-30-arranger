@@ -1,4 +1,5 @@
 import React from "react";
+import type { EditorTrack } from "./editorTracks";
 import {
   addFraction,
   formatFraction,
@@ -15,6 +16,9 @@ interface NoteInspectorPanelProps {
   selectedCount: number;
   isReadOnlyView: boolean;
   allowedPitches: readonly number[];
+  tracks?: readonly EditorTrack[];
+  selectedTrackId?: string;
+  onMoveSelectedToTrack?: (targetTrackId: string) => void;
   dragPreview: DragPreviewSummary | null;
   onsetDraft: string;
   onChangeOnsetDraft: (val: string) => void;
@@ -30,12 +34,19 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
   selectedCount,
   isReadOnlyView,
   allowedPitches,
+  tracks,
+  selectedTrackId,
+  onMoveSelectedToTrack,
   dragPreview,
   onsetDraft,
   onChangeOnsetDraft,
   onEditNote,
   onInvalidOnsetExpr,
 }) => {
+  const trackLabel =
+    tracks?.find((t) => t.id === selectedTrackId)?.name ??
+    (selectedEvent?.role === "accompaniment" ? "伴奏" : selectedEvent?.role === "melody" ? "主旋律" : "音符");
+
   return (
     <section
       id="inspector-note-section"
@@ -46,7 +57,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
         <h2>音符属性</h2>
         {selectedCount > 0 && (
           <span className="count-pill">
-            {selectedCount > 1 ? `已选 ${selectedCount} 音` : selectedEvent?.role === "accompaniment" ? "伴奏" : selectedEvent?.role === "melody" ? "主旋律" : "音符"}
+            {selectedCount > 1 ? `已选 ${selectedCount} 音` : trackLabel}
           </span>
         )}
       </div>
@@ -94,6 +105,24 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
                 aria-label="音符力度"
                 onChange={(e) => onEditNote(selectedEvent.id, { velocity: Number(e.target.value) })}
               />
+            </label>
+          )}
+
+          {!isReadOnlyView && tracks && tracks.length > 0 && onMoveSelectedToTrack && (
+            <label className="inspector-vel-row">
+              <span>所属试听轨</span>
+              <select
+                data-testid="inspector-track-select"
+                aria-label="所属试听轨"
+                value={selectedTrackId ?? "melody"}
+                onChange={(e) => onMoveSelectedToTrack(e.target.value)}
+              >
+                {tracks.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
             </label>
           )}
 

@@ -2,6 +2,12 @@ import { createSource, PianoRoll, Timeline, type WritableSource } from "@audio-u
 import type { Note as RollNote, NoteId } from "@audio-ui/core/piano-roll";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  ACCOMP_TRACK_ID,
+  getNormalizedTracksForScore,
+  MELODY_TRACK_ID,
+  resolveNoteTrackIdFromNormalized,
+} from "./editorTracks";
+import {
   formatFraction,
   fractionToNumber,
   midiToName,
@@ -218,6 +224,11 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
         velocity: ev.velocity !== null && ev.velocity !== undefined ? ev.velocity / 127 : 0.78,
       })),
     [score.events]
+  );
+  const normalizedTracks = useMemo(() => getNormalizedTracksForScore(score), [score]);
+  const trackNameMap = useMemo(
+    () => new Map(normalizedTracks.tracks.map((t) => [t.id, t.name])),
+    [normalizedTracks]
   );
   const baseRollNotesRef = useRef<RollNote[]>(baseRollNotes);
   baseRollNotesRef.current = baseRollNotes;
@@ -1116,12 +1127,23 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         ? "roll-note--resizing"
                         : "roll-note--moving"
                       : "";
+                    const noteTrackId =
+                      !readOnly && wire
+                        ? resolveNoteTrackIdFromNormalized(normalizedTracks, wire)
+                        : null;
+                    const noteTrackName = noteTrackId ? trackNameMap.get(noteTrackId) ?? noteTrackId : null;
                     const roleClass =
-                      wire?.role === "accompaniment"
+                      noteTrackId === ACCOMP_TRACK_ID
                         ? "roll-note--accomp"
-                        : wire?.role === "melody"
+                        : noteTrackId === MELODY_TRACK_ID
                           ? "roll-note--melody"
-                          : "roll-note--source";
+                          : noteTrackId
+                            ? "roll-note--custom"
+                            : wire?.role === "accompaniment"
+                              ? "roll-note--accomp"
+                              : wire?.role === "melody"
+                                ? "roll-note--melody"
+                                : "roll-note--source";
                     const effVelocity =
                       velPreview && velPreview.id === idStr
                         ? velPreview.velocity
@@ -1136,7 +1158,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         : hasServerIssue
                           ? " · 规则错误"
                           : "";
-                    const fullTitle = `${pitchLabel} · 起音 ${wire?.onset_q ?? formatBeatDecimal(note.start)}q · 时值 ${wire?.duration_q ?? formatBeatDecimal(note.length)}q · 力度 ${effVelocity}${statusSuffix}`;
+                    const trackSuffix = noteTrackName ? ` · 轨 ${noteTrackName}` : "";
+                    const fullTitle = `${pitchLabel} · 起音 ${wire?.onset_q ?? formatBeatDecimal(note.start)}q · 时值 ${wire?.duration_q ?? formatBeatDecimal(note.length)}q · 力度 ${effVelocity}${trackSuffix}${statusSuffix}`;
                     return (
                       <PianoRoll.Note
                         key={idStr}
@@ -1151,6 +1174,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         data-onset-q={wire?.onset_q ?? String(note.start)}
                         data-duration-q={wire?.duration_q ?? String(note.length)}
                         data-velocity={effVelocity}
+                        data-track-id={noteTrackId ?? (wire?.role ?? "source")}
                         data-selected={isSelected ? "true" : "false"}
                         data-has-issue={hasAnyIssue ? "true" : "false"}
                         data-hint-codes={liveCodes ? Array.from(liveCodes).join(",") : ""}
@@ -1249,12 +1273,22 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                 const origVel = wire?.velocity ?? Math.round((rn.velocity ?? 0.78) * 127);
                 const effVel = velPreview && velPreview.id === idStr ? velPreview.velocity : origVel;
                 const isSel = selectedIdSet.has(idStr);
+                const noteTrackId =
+                  !readOnly && wire
+                    ? resolveNoteTrackIdFromNormalized(normalizedTracks, wire)
+                    : null;
                 const roleClass =
-                  wire?.role === "accompaniment"
+                  noteTrackId === ACCOMP_TRACK_ID
                     ? "roll-vel-bar--accomp"
-                    : wire?.role === "melody"
+                    : noteTrackId === MELODY_TRACK_ID
                       ? "roll-vel-bar--melody"
-                      : "roll-vel-bar--source";
+                      : noteTrackId
+                        ? "roll-vel-bar--custom"
+                        : wire?.role === "accompaniment"
+                          ? "roll-vel-bar--accomp"
+                          : wire?.role === "melody"
+                            ? "roll-vel-bar--melody"
+                            : "roll-vel-bar--source";
                 return (
                   <div
                     key={`vel-${idStr}`}

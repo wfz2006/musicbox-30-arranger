@@ -1,4 +1,11 @@
 import {
+  ACCOMP_TRACK_ID,
+  MELODY_TRACK_ID,
+  normalizeEditorTracks,
+  stripEditorTracks,
+  type EditorTracksV1,
+} from "./editorTracks";
+import {
   addFraction,
   addMeasureToScore,
   cmpFraction,
@@ -70,14 +77,37 @@ export function commitRevisionEdit(
   };
 }
 
+function areScoresMechanismIdentical(a: ScoreWire, b: ScoreWire): boolean {
+  const sa = stripEditorTracks(a);
+  const sb = stripEditorTracks(b);
+  return (
+    sa.total_q === sb.total_q &&
+    sa.measure_count === sb.measure_count &&
+    sa.event_count === sb.event_count &&
+    JSON.stringify(sa.tempos) === JSON.stringify(sb.tempos) &&
+    JSON.stringify(sa.measures) === JSON.stringify(sb.measures) &&
+    JSON.stringify(sa.events) === JSON.stringify(sb.events)
+  );
+}
+
+function preserveOrPruneTracks(sourceScore: ScoreWire, nextEvents: readonly NoteEventWire[]): EditorTracksV1 | undefined {
+  if (!sourceScore.editor_tracks_v1) return undefined;
+  return normalizeEditorTracks(sourceScore.editor_tracks_v1, nextEvents);
+}
+
 export function undoEditor(session: EditorSession): { session: EditorSession; changed: boolean } {
   if (session.past.length === 0 || !session.present) {
     return { session, changed: false };
   }
   const previous = session.past[session.past.length - 1];
   const restPast = session.past.slice(0, -1);
-  // Every undo mints a fresh runtime revisionId with invalidated ("stale") validation & readback.
-  const restored = createRevisionState(previous.score, "stale");
+  const onlyTracksChanged = areScoresMechanismIdentical(session.present.score, previous.score);
+  const restored: WorkbenchRevisionState = onlyTracksChanged
+    ? {
+        ...session.present,
+        score: previous.score,
+      }
+    : createRevisionState(previous.score, "stale");
   return {
     session: {
       past: restPast,
@@ -94,8 +124,13 @@ export function redoEditor(session: EditorSession): { session: EditorSession; ch
   }
   const nextSnapshot = session.future[0];
   const restFuture = session.future.slice(1);
-  // Every redo also mints a fresh runtime revisionId with invalidated ("stale") validation & readback.
-  const restored = createRevisionState(nextSnapshot.score, "stale");
+  const onlyTracksChanged = areScoresMechanismIdentical(session.present.score, nextSnapshot.score);
+  const restored: WorkbenchRevisionState = onlyTracksChanged
+    ? {
+        ...session.present,
+        score: nextSnapshot.score,
+      }
+    : createRevisionState(nextSnapshot.score, "stale");
   return {
     session: {
       past: [...session.past, session.present],
@@ -113,6 +148,7 @@ export function insertNoteOnScore(
     onsetQ: FractionVal;
     durationQ: FractionVal;
     allowedPitches?: readonly number[];
+    activeTrackId?: string;
   }
 ): { score: ScoreWire; event: NoteEventWire } | null {
   const midi = Math.round(params.midi);
@@ -125,12 +161,13 @@ export function insertNoteOnScore(
     return null;
   }
 
+  const targetTrackId = params.activeTrackId;
   const created: NoteEventWire = {
     id: generateUniqueEventId(score.events, "usr"),
     midi,
     onset_q: formatFraction(clampedOnset),
     duration_q: formatFraction(params.durationQ),
-    role: "melody",
+    role: targetTrackId === ACCOMP_TRACK_ID ? "accompaniment" : "melody",
     source_refs: [],
     part: score.parts[0] || "P1",
     voice: "1",
@@ -139,11 +176,34 @@ export function insertNoteOnScore(
   };
 
   const sortedEvents = sortNoteEvents([...score.events, created]);
+  let nextTracks = preserveOrPruneTracks(score, sortedEvents);
+  if (targetTrackId && targetTrackId !== MELODY_TRACK_ID) {
+    const baseTracks = nextTracks ?? normalizeEditorTracks(score.editor_tracks_v1, sortedEvents);
+    if (baseTracks.tracks.some((t) => t.id === targetTrackId)) {
+      nextTracks = normalizeEditorTracks(
+        {
+          tracks: baseTracks.tracks,
+          note_tracks: {
+            ...baseTracks.note_tracks,
+            ...(targetTrackId === ACCOMP_TRACK_ID ? {} : { [created.id]: targetTrackId }),
+          },
+        },
+        sortedEvents
+      );
+    }
+  } else if (nextTracks && targetTrackId === MELODY_TRACK_ID) {
+    // Ensure a newly generated/reused ID is not accidentally bound to an old non-melody track
+    const cleanedMap = { ...nextTracks.note_tracks };
+    delete cleanedMap[created.id];
+    nextTracks = { ...nextTracks, note_tracks: cleanedMap };
+  }
+
   const updated = ensureScoreCoversEnd(
     {
       ...score,
       events: sortedEvents,
       event_count: sortedEvents.length,
+      ...(nextTracks ? { editor_tracks_v1: nextTracks } : {}),
     },
     maxEventsEndQ(sortedEvents)
   );
@@ -157,11 +217,13 @@ export function deleteNotesOnScore(score: ScoreWire, ids: ReadonlyArray<string>)
   if (nextEvents.length === score.events.length) {
     return null;
   }
+  const prunedTracks = preserveOrPruneTracks(score, nextEvents);
   // Deleting notes intentionally preserves existing measures and total_q.
   return {
     ...score,
     events: nextEvents,
     event_count: nextEvents.length,
+    ...(prunedTracks ? { editor_tracks_v1: prunedTracks } : {}),
   };
 }
 
@@ -243,7 +305,8 @@ export function copySelectionToClipboard(
 export function pasteClipboardOnScore(
   score: ScoreWire,
   clipboard: ReadonlyArray<NoteClipboardItem>,
-  playheadQ: FractionVal
+  playheadQ: FractionVal,
+  activeTrackId?: string
 ): { score: ScoreWire; createdIds: string[] } | null {
   if (clipboard.length === 0) return null;
   const zero: FractionVal = { n: 0n, d: 1n };
@@ -255,12 +318,18 @@ export function pasteClipboardOnScore(
   for (const item of clipboard) {
     const newId = generateUniqueEventId(runningEvents, "usr");
     const onsetQ = addFraction(baseQ, parseFraction(item.relOnsetQ));
+    const roleForPaste =
+      activeTrackId === ACCOMP_TRACK_ID
+        ? "accompaniment"
+        : activeTrackId === MELODY_TRACK_ID
+          ? "melody"
+          : item.role || "melody";
     const ev: NoteEventWire = {
       id: newId,
       midi: item.midi,
       onset_q: formatFraction(cmpFraction(onsetQ, zero) < 0 ? zero : onsetQ),
       duration_q: item.durationQ,
-      role: item.role || "melody",
+      role: roleForPaste,
       source_refs: [],
       part: score.parts.includes(item.part) ? item.part : (score.parts[0] || "P1"),
       voice: item.voice || "1",
@@ -272,15 +341,56 @@ export function pasteClipboardOnScore(
   }
 
   const sortedEvents = sortNoteEvents(runningEvents);
+  let nextTracks = preserveOrPruneTracks(score, sortedEvents);
+  if (activeTrackId) {
+    const baseTracks = nextTracks ?? normalizeEditorTracks(score.editor_tracks_v1, sortedEvents);
+    if (baseTracks.tracks.some((t) => t.id === activeTrackId)) {
+      const nextMap = { ...baseTracks.note_tracks };
+      for (const id of createdIds) {
+        if (activeTrackId === MELODY_TRACK_ID || activeTrackId === ACCOMP_TRACK_ID) {
+          delete nextMap[id];
+        } else {
+          nextMap[id] = activeTrackId;
+        }
+      }
+      if (Object.keys(nextMap).length > 0 || baseTracks.tracks.length > 2 || score.editor_tracks_v1) {
+        nextTracks = normalizeEditorTracks(
+          { tracks: baseTracks.tracks, note_tracks: nextMap },
+          sortedEvents
+        );
+      }
+    }
+  }
+
   const updated = ensureScoreCoversEnd(
     {
       ...score,
       events: sortedEvents,
       event_count: sortedEvents.length,
+      ...(nextTracks ? { editor_tracks_v1: nextTracks } : {}),
     },
     maxEventsEndQ(sortedEvents)
   );
   return { score: updated, createdIds };
+}
+
+export function applyTrackMutationCommand(
+  session: EditorSession,
+  mutator: (score: ScoreWire) => ScoreWire | null
+): { session: EditorSession; changed: boolean } {
+  if (!session.present) return { session, changed: false };
+  const nextScore = mutator(session.present.score);
+  if (!nextScore || nextScore === session.present.score) {
+    return { session, changed: false };
+  }
+  const preservedRev: WorkbenchRevisionState = {
+    ...session.present,
+    score: nextScore,
+  };
+  return {
+    session: commitRevisionEdit(session, preservedRev),
+    changed: true,
+  };
 }
 
 export function applyScoreMutationCommand(

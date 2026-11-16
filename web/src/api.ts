@@ -1,3 +1,4 @@
+import { stripEditorTracks } from "./editorTracks";
 import type { ArrangeResponseWire, IssueWire, ProfileWire, ScoreWire } from "./score";
 
 export class ApiError extends Error {
@@ -89,7 +90,7 @@ export async function arrangeScoreRequest(
   const res = await fetch("/api/v1/arrange", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ source, options }),
+    body: JSON.stringify({ source: stripEditorTracks(source), options }),
   });
   if (!res.ok) throw await parseErrorResponse(res);
   return (await res.json()) as ArrangeResponseWire;
@@ -104,7 +105,7 @@ export async function validateRevision(
   const res = await fetch("/api/v1/validate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ revision_id: revisionId, score }),
+    body: JSON.stringify({ revision_id: revisionId, score: stripEditorTracks(score) }),
   });
   if (!res.ok) throw await parseErrorResponse(res);
   return (await res.json()) as { revision_id: string; passed: boolean; issues: IssueWire[] };
@@ -124,7 +125,7 @@ export async function exportRevision(
   const res = await fetch(`/api/v1/export/${fileFormat}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ revision_id: revisionId, score }),
+    body: JSON.stringify({ revision_id: revisionId, score: stripEditorTracks(score) }),
   });
   if (!res.ok) throw await parseErrorResponse(res);
   const blob = await res.blob();

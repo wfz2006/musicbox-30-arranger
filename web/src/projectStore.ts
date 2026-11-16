@@ -1,3 +1,4 @@
+import { normalizeEditorTracks, stripEditorTracks } from "./editorTracks";
 import { clampVolume, normalizeAuditionTimbre, type AuditionTimbre } from "./playback";
 import { cmpFraction, parseFraction, type ScoreWire } from "./score";
 
@@ -132,22 +133,30 @@ function stripPathsDeep<T>(input: T): T {
   return input;
 }
 
-export function sanitizeScoreForProject(score: ScoreWire): ScoreWire {
-  return stripPathsDeep({
-    ...score,
+export function sanitizeScoreForProject(score: ScoreWire, stripTracks = false): ScoreWire {
+  const cleanEvents = score.events.map((ev) => ({
+    ...ev,
+    source_refs: ev.source_refs ? ev.source_refs.map((r) => ({ ...r })) : [],
+  }));
+  const normalizedTracks =
+    !stripTracks && score.editor_tracks_v1 !== undefined
+      ? normalizeEditorTracks(score.editor_tracks_v1, cleanEvents)
+      : undefined;
+  const cleanedBase = stripPathsDeep({
+    ...stripEditorTracks(score),
     measures: score.measures.map((m) => ({ ...m })),
     tempos: score.tempos.map((t) => ({ ...t })),
-    events: score.events.map((ev) => ({
-      ...ev,
-      source_refs: ev.source_refs ? ev.source_refs.map((r) => ({ ...r })) : [],
-    })),
+    events: cleanEvents,
     warnings: [...(score.warnings ?? [])],
     unsupported_issues: [...(score.unsupported_issues ?? [])],
     metadata: { ...(score.metadata ?? {}) },
   });
+  return normalizedTracks
+    ? { ...cleanedBase, editor_tracks_v1: normalizedTracks }
+    : cleanedBase;
 }
 
-function assertValidScoreWire(raw: unknown, label: string): ScoreWire {
+function assertValidScoreWire(raw: unknown, label: string, stripTracks = false): ScoreWire {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ProjectFormatError(`${label} 缺少有效的曲谱对象。`);
   }
@@ -200,7 +209,7 @@ function assertValidScoreWire(raw: unknown, label: string): ScoreWire {
     throw new ProjectFormatError(`${label} 分数拍或音符字段无效: ${String(err)}`);
   }
 
-  return sanitizeScoreForProject(raw as ScoreWire);
+  return sanitizeScoreForProject(raw as ScoreWire, stripTracks);
 }
 
 function normalizePreviewSettings(raw: unknown): PreviewSettingsV1 {
@@ -253,7 +262,7 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
     source = {
       filename: cleanFilenameOnly(String(srcObj.filename ?? "source"), "source"),
       kind,
-      score: assertValidScoreWire(srcObj.score, "source.score"),
+      score: assertValidScoreWire(srcObj.score, "source.score", true),
     };
   }
 
@@ -308,8 +317,8 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
       ) as Record<string, unknown>;
 
       const snapshots: ProjectArrangementGroupV1["snapshots"] = {};
-      if (snapsObj.sparse) snapshots.sparse = assertValidScoreWire(snapsObj.sparse, `${groupId}.snapshots.sparse`);
-      if (snapsObj.flowing) snapshots.flowing = assertValidScoreWire(snapsObj.flowing, `${groupId}.snapshots.flowing`);
+      if (snapsObj.sparse) snapshots.sparse = assertValidScoreWire(snapsObj.sparse, `${groupId}.snapshots.sparse`, true);
+      if (snapsObj.flowing) snapshots.flowing = assertValidScoreWire(snapsObj.flowing, `${groupId}.snapshots.flowing`, true);
 
       const editedVariants: ProjectArrangementGroupV1["edited_variants"] = {};
       if (editedObj.sparse) {
@@ -366,7 +375,7 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
       quantizedSource = {
         grid_den: Math.max(1, Number(qs.grid_den ?? 4)),
         changed_count: Math.max(0, Number(qs.changed_count ?? 0)),
-        score: assertValidScoreWire(qs.score, "quantized_source.score"),
+        score: assertValidScoreWire(qs.score, "quantized_source.score", true),
       };
     } else {
       throw new ProjectFormatError("工程文件 quantized_source 格式无效。");

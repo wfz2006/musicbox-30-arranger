@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   addMeasureCommand,
   applyScoreMutationCommand,
+  applyTrackMutationCommand,
   copySelectionToClipboard,
   createEditorSession,
   deleteNotesOnScore,
@@ -14,6 +15,7 @@ import {
   setSingleTempoBpmCommand,
   undoEditor,
 } from "./editorCommands";
+import { addTrackOnScore, moveNotesToTrackOnScore } from "./editorTracks";
 import { applyValidationResponse, createRevisionState, newScore, parseFraction } from "./score";
 
 const ALLOWED_30 = [
@@ -196,5 +198,57 @@ describe("manual composition editor commands & undo/redo history", () => {
 
     session = undoEditor(session).session;
     expect(session.present!.score.events[0].velocity).toBe(127);
+  });
+
+  it("preserves revisionId & pass status across track moves/mix edits, prunes note_tracks on delete, and isolates reused IDs", () => {
+    let rev = createRevisionState(newScore(), "pass");
+    rev = { ...rev, revisionId: "rev_pass_fixed" };
+    let session = createEditorSession(rev);
+
+    // Insert 1 note -> note exists; mark pass for test of pure track move/mix preservation
+    session = applyScoreMutationCommand(session, (sc) => {
+      const ins = insertNoteOnScore(sc, {
+        midi: 72,
+        onsetQ: parseFraction("0"),
+        durationQ: parseFraction("1/4"),
+        allowedPitches: ALLOWED_30,
+      });
+      return ins?.score ?? null;
+    }).session;
+    const id1 = session.present!.score.events[0].id;
+    session = { ...session, present: { ...session.present!, revisionId: "rev_track_base", validation: { ...session.present!.validation, status: "pass" } } };
+
+    // Add custom track & move id1 to it -> physical revisionId and validation pass status stay intact!
+    session = applyTrackMutationCommand(session, (sc) => addTrackOnScore(sc, "高声部")).session;
+    const customId = session.present!.score.editor_tracks_v1!.tracks[2].id;
+    session = applyTrackMutationCommand(session, (sc) => moveNotesToTrackOnScore(sc, [id1], customId)).session;
+    expect(session.present!.revisionId).toBe("rev_track_base");
+    expect(session.present!.validation.status).toBe("pass");
+    expect(session.present!.score.editor_tracks_v1!.note_tracks[id1]).toBe(customId);
+
+    // Undo restores prior track assignment while preserving revisionId
+    session = undoEditor(session).session;
+    expect(session.present!.score.editor_tracks_v1!.note_tracks[id1]).toBeUndefined();
+    expect(session.present!.revisionId).toBe("rev_track_base");
+
+    // Redo restores custom track assignment; deleting id1 cleans note_tracks so next inserted note gets default track!
+    session = redoEditor(session).session;
+    expect(session.present!.score.editor_tracks_v1!.note_tracks[id1]).toBe(customId);
+    session = applyScoreMutationCommand(session, (sc) => deleteNotesOnScore(sc, [id1])).session;
+    expect(session.present!.score.editor_tracks_v1!.note_tracks[id1]).toBeUndefined();
+
+    session = applyScoreMutationCommand(session, (sc) => {
+      const ins2 = insertNoteOnScore(sc, {
+        midi: 74,
+        onsetQ: parseFraction("1"),
+        durationQ: parseFraction("1/4"),
+        allowedPitches: ALLOWED_30,
+        activeTrackId: "melody",
+      });
+      return ins2?.score ?? null;
+    }).session;
+    const reusedId = session.present!.score.events[0].id;
+    expect(reusedId).toBe(id1);
+    expect(session.present!.score.editor_tracks_v1!.note_tracks[reusedId]).toBeUndefined();
   });
 });

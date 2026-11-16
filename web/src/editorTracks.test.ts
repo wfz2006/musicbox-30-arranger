@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+import {
+  ACCOMP_TRACK_ID,
+  addTrackOnScore,
+  buildAuditionMix,
+  deleteTrackOnScore,
+  getTrackNoteCounts,
+  MAX_EDITOR_TRACKS,
+  MELODY_TRACK_ID,
+  moveNotesToTrackOnScore,
+  normalizeEditorTracks,
+  renameTrackOnScore,
+  stripEditorTracks,
+  updateTrackSettingsOnScore,
+} from "./editorTracks";
+import { newScore, type ScoreWire } from "./score";
+
+function sampleScore(): ScoreWire {
+  const sc = newScore("Track Test");
+  sc.events = [
+    {
+      id: "ev_mel",
+      midi: 72,
+      onset_q: "0",
+      duration_q: "1/2",
+      role: "melody",
+      source_refs: [{ part: "P1", measure: "1", measure_index: 0, note_index: 0, onset_q: "0", duration_q: "1/2", voice: "1", staff: "1", midi: 72, pitch: "C5" }],
+      part: "P1",
+      voice: "1",
+      staff: "1",
+      velocity: 92,
+    },
+    {
+      id: "ev_acc",
+      midi: 60,
+      onset_q: "0",
+      duration_q: "1/2",
+      role: "accompaniment",
+      source_refs: [{ part: "P1", measure: "1", measure_index: 0, note_index: 1, onset_q: "0", duration_q: "1/2", voice: "2", staff: "2", midi: 60, pitch: "C4" }],
+      part: "P1",
+      voice: "2",
+      staff: "2",
+      velocity: 68,
+    },
+  ];
+  sc.event_count = 2;
+  return sc;
+}
+
+describe("editorTracks normalization, isolation, mix routing and stripping", () => {
+  it("normalizes corrupt metadata safely, blocks prototype keys, and caps at 8 tracks", () => {
+    const sc = sampleScore();
+    const pollutedRaw = JSON.parse(
+      `{"tracks":[{"id":"__proto__","name":"bad"},{"id":"melody","name":"主","volume":3},{"id":"trk_a","name":"自定义","timbre":"music_box_warm","mute":true,"solo":true}],"note_tracks":{"__proto__":"trk_a","ghost_ev":"trk_a","ev_acc":"missing_trk","ev_mel":"trk_a"}}`
+    );
+
+    const norm = normalizeEditorTracks(pollutedRaw, sc.events);
+    expect(norm.tracks.map((t) => t.id)).toEqual([MELODY_TRACK_ID, ACCOMP_TRACK_ID, "trk_a"]);
+    expect(norm.tracks[0].volume).toBe(1);
+    expect(norm.tracks[2].timbre).toBe("music_box_warm");
+    expect(Object.keys(norm.note_tracks)).toEqual(["ev_mel"]);
+    expect(norm.note_tracks.ev_mel).toBe("trk_a");
+    expect(Object.prototype.hasOwnProperty.call(norm.note_tracks, "__proto__")).toBe(false);
+
+    // Enforces MAX_EDITOR_TRACKS = 8
+    let cur = sc;
+    for (let i = 0; i < 10; i += 1) {
+      cur = addTrackOnScore(cur, `轨${i + 1}`) ?? cur;
+    }
+    expect(cur.editor_tracks_v1!.tracks.length).toBe(MAX_EDITOR_TRACKS);
+    expect(addTrackOnScore(cur, "overflow")).toBeNull();
+  });
+
+  it("refuses deleting non-empty custom tracks, preserves note provenance on move, and computes mute>solo mix", () => {
+    let sc = sampleScore();
+    sc = addTrackOnScore(sc, "副旋律")!;
+    const customId = sc.editor_tracks_v1!.tracks[2].id;
+    sc = renameTrackOnScore(sc, customId, "高音装饰")!;
+    sc = moveNotesToTrackOnScore(sc, ["ev_mel"], customId)!;
+
+    // Notes keep exact role & source_refs when moved across tracks
+    expect(sc.events[0].role).toBe("melody");
+    expect(sc.events[0].source_refs).toEqual([
+      { part: "P1", measure: "1", measure_index: 0, note_index: 0, onset_q: "0", duration_q: "1/2", voice: "1", staff: "1", midi: 72, pitch: "C5" },
+    ]);
+    expect(getTrackNoteCounts(sc)).toEqual({
+      melody: 0,
+      accompaniment: 1,
+      [customId]: 1,
+    });
+
+    // Cannot delete non-empty track; works once emptied
+    expect(deleteTrackOnScore(sc, customId)).toBeNull();
+    expect(deleteTrackOnScore(sc, MELODY_TRACK_ID)).toBeNull();
+
+    sc = updateTrackSettingsOnScore(sc, customId, { solo: true, mute: true, timbre: "glockenspiel", volume: 0.6 })!;
+    sc = updateTrackSettingsOnScore(sc, ACCOMP_TRACK_ID, { solo: true, timbre: "inherit" })!;
+    const mix = buildAuditionMix(sc, "music_box_warm");
+    const tCustom = mix.tracks.find((t) => t.id === customId)!;
+    const tAcc = mix.tracks.find((t) => t.id === ACCOMP_TRACK_ID)!;
+    const tMel = mix.tracks.find((t) => t.id === MELODY_TRACK_ID)!;
+
+    // Mute overrides Solo! Un-soloed melody muted by active solo on accompaniment
+    expect(tCustom.audible).toBe(false);
+    expect(tCustom.resolvedTimbre).toBe("glockenspiel");
+    expect(tAcc.audible).toBe(true);
+    expect(tAcc.resolvedTimbre).toBe("music_box_warm");
+    expect(tMel.audible).toBe(false);
+    expect(mix.eventToTrack).toEqual({ ev_mel: customId, ev_acc: ACCOMP_TRACK_ID });
+
+    // Empty and delete custom track cleanly
+    sc = moveNotesToTrackOnScore(sc, ["ev_mel"], MELODY_TRACK_ID)!;
+    sc = deleteTrackOnScore(sc, customId)!;
+    expect(sc.editor_tracks_v1!.tracks).toHaveLength(2);
+  });
+
+  it("stripEditorTracks removes local track metadata without altering events, fractions, or provenance", () => {
+    let sc = sampleScore();
+    sc = addTrackOnScore(sc, "副轨")!;
+    sc = moveNotesToTrackOnScore(sc, ["ev_mel"], sc.editor_tracks_v1!.tracks[2].id)!;
+    const stripped = stripEditorTracks(sc);
+
+    expect("editor_tracks_v1" in stripped).toBe(false);
+    expect(stripped.events).toEqual(sc.events);
+    expect(stripped.tempos).toEqual(sc.tempos);
+  });
+});

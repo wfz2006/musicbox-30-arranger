@@ -26,6 +26,7 @@ import { mapLoopRangeToSource, mapLoopRangeToTarget, mapSourcePosition, mapTarge
 import {
   addMeasureCommand,
   applyScoreMutationCommand,
+  applyTrackMutationCommand,
   commitRevisionEdit,
   copySelectionToClipboard,
   createEditorSession,
@@ -41,6 +42,19 @@ import {
   type EditorSession,
   type NoteClipboardItem,
 } from "./editorCommands";
+import {
+  addTrackOnScore,
+  buildAuditionMix,
+  deleteTrackOnScore,
+  getNormalizedTracksForScore,
+  getTrackNoteCounts,
+  MELODY_TRACK_ID,
+  moveNotesToTrackOnScore,
+  renameTrackOnScore,
+  resolveNoteTrackIdFromNormalized,
+  updateTrackSettingsOnScore,
+  type EditorTrack,
+} from "./editorTracks";
 import { collectLiveMechanismHints } from "./liveMechanismHints";
 import {
   createPlayheadSource,
@@ -50,6 +64,7 @@ import {
 } from "./pianoRoll";
 import { NoteInspectorPanel } from "./NoteInspectorPanel";
 import { RuleAndExportPanel } from "./RuleAndExportPanel";
+import { TrackMixerPanel } from "./TrackMixerPanel";
 import {
   getFocusableElements,
   resolveModalCycleFocusTarget,
@@ -62,7 +77,6 @@ import {
   computeLoopWindowSec,
   WorkbenchPlayer,
   type AudioSignalStats,
-  type AuditionRoleFilter,
   type AuditionTimbre,
 } from "./playback";
 import {
@@ -238,7 +252,7 @@ export const App: React.FC = () => {
   const [draftConflictOpen, setDraftConflictOpen] = useState<boolean>(false);
   const [draftConflictBackupSaved, setDraftConflictBackupSaved] = useState<boolean>(false);
 
-  const [targetAuditionRole, setTargetAuditionRole] = useState<AuditionRoleFilter>("all");
+  const [activeTrackId, setActiveTrackId] = useState<string>(MELODY_TRACK_ID);
   const [sourceAuditionScope, setSourceAuditionScope] = useState<"all" | "selected">("all");
 
   const [arrangeStatusMsg, setArrangeStatusMsg] = useState<string | null>(null);
@@ -312,6 +326,8 @@ export const App: React.FC = () => {
   });
 
   const [timbre, setTimbre] = useState<AuditionTimbre>("music_box");
+  const timbreRef = useRef<AuditionTimbre>(timbre);
+  timbreRef.current = timbre;
   const [volume, setVolume] = useState<number>(0.75);
   const [loopEnabled, setLoopEnabled] = useState<boolean>(false);
   const [loopStartQ, setLoopStartQ] = useState<number>(0);
@@ -363,8 +379,8 @@ export const App: React.FC = () => {
     voice: "",
   });
   melodySelectionRef.current = { part: melodyPart, staff: melodyStaff, voice: melodyVoice };
-  const targetAuditionRoleRef = useRef<AuditionRoleFilter>(targetAuditionRole);
-  targetAuditionRoleRef.current = targetAuditionRole;
+  const activeTrackIdRef = useRef<string>(activeTrackId);
+  activeTrackIdRef.current = activeTrackId;
   const sourceAuditionScopeRef = useRef<"all" | "selected">(sourceAuditionScope);
   sourceAuditionScopeRef.current = sourceAuditionScope;
   const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
@@ -680,8 +696,27 @@ export const App: React.FC = () => {
             return curr;
           }
           const updated = applyValidationResponse(curr.present, val);
+          const nextSession: EditorSession = { ...curr, present: updated };
+          editorSessionRef.current = nextSession;
           targetRevisionRef.current = updated;
-          return { ...curr, present: updated };
+          if (
+            (activeViewRef.current === "sparse" || activeViewRef.current === "flowing") &&
+            activeGroupIdRef.current
+          ) {
+            const nextGroups = arrangementGroupsRef.current.map((g) =>
+              g.groupId === activeGroupIdRef.current
+                ? { ...g, sessions: { ...g.sessions, [activeViewRef.current]: nextSession } }
+                : g
+            );
+            arrangementGroupsRef.current = nextGroups;
+            setArrangementGroups(nextGroups);
+          } else if (activeViewRef.current === "custom_draft") {
+            customDraftSessionRef.current = nextSession;
+            setCustomDraftSession(nextSession);
+          } else if (activeViewRef.current === "target") {
+            boxSessionRef.current = nextSession;
+          }
+          return nextSession;
         });
       } catch (valErr) {
         if (!isOwnedRevisionAction(ownershipRef.current, revToken)) {
@@ -706,14 +741,15 @@ export const App: React.FC = () => {
   const applyAuditionFilterForSlot = useCallback(
     async (
       slot: ActiveViewSlot,
-      targetRole: AuditionRoleFilter = targetAuditionRoleRef.current,
       sourceScope: "all" | "selected" = sourceAuditionScopeRef.current,
       sel = melodySelectionRef.current,
-      srcScore = sourceScoreRef.current
+      srcScore = sourceScoreRef.current,
+      targetScoreOverride = targetRevisionRef.current?.score
     ) => {
       const player = playerRef.current;
       if (!player) return;
       if (slot === "source") {
+        await player.setTrackMix(null);
         if (sourceScope === "selected" && srcScore) {
           const ids = filterSourceEventsForSelection(srcScore, {
             part: sel.part || undefined,
@@ -726,11 +762,16 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (slot === "sparse" || slot === "flowing") {
-        await player.setAuditionFilter(targetRole, null);
-        return;
+      if (targetScoreOverride) {
+        await player.setAuditionFilter("all", null);
+        await player.setTrackMix(
+          buildAuditionMix(targetScoreOverride, timbreRef.current),
+          activeTrackIdRef.current
+        );
+      } else {
+        await player.setTrackMix(null);
+        await player.setAuditionFilter("all", null);
       }
-      await player.setAuditionFilter("all", null);
     },
     []
   );
@@ -777,6 +818,8 @@ export const App: React.FC = () => {
 
       activeViewRef.current = nextSlot;
       setActiveView(nextSlot);
+      activeTrackIdRef.current = MELODY_TRACK_ID;
+      setActiveTrackId(MELODY_TRACK_ID);
       if (resolvedGroupId !== activeGroupIdRef.current) {
         activeGroupIdRef.current = resolvedGroupId;
         setActiveGroupId(resolvedGroupId);
@@ -831,10 +874,10 @@ export const App: React.FC = () => {
 
       await applyAuditionFilterForSlot(
         nextSlot,
-        targetAuditionRoleRef.current,
         sourceAuditionScopeRef.current,
         melodySelectionRef.current,
-        sourceScoreRef.current
+        sourceScoreRef.current,
+        nextRev?.score
       );
 
       playheadSource.set(mappedQNum);
@@ -967,6 +1010,8 @@ export const App: React.FC = () => {
       setActiveGroupId(chosenGroupId);
       activeViewRef.current = initialSlot;
       setActiveView(initialSlot);
+      activeTrackIdRef.current = MELODY_TRACK_ID;
+      setActiveTrackId(MELODY_TRACK_ID);
 
       const activeGrpObj = groups.find((g) => g.groupId === chosenGroupId) ?? null;
       const initialScale =
@@ -1236,6 +1281,26 @@ export const App: React.FC = () => {
     return displayedScore.events.find((e) => e.id === selectedId) ?? null;
   }, [displayedScore, selectedId]);
 
+  const normalizedTracksMeta = useMemo(() => {
+    if (!targetRevision || activeView === "source") return null;
+    return getNormalizedTracksForScore(targetRevision.score);
+  }, [targetRevision, activeView]);
+
+  const activeTracks: EditorTrack[] = useMemo(
+    () => normalizedTracksMeta?.tracks ?? [],
+    [normalizedTracksMeta]
+  );
+
+  const trackCounts = useMemo(() => {
+    if (!targetRevision || activeView === "source") return {};
+    return getTrackNoteCounts(targetRevision.score);
+  }, [targetRevision, activeView]);
+
+  const selectedTrackId = useMemo(() => {
+    if (!normalizedTracksMeta || !selectedEvent) return MELODY_TRACK_ID;
+    return resolveNoteTrackIdFromNormalized(normalizedTracksMeta, selectedEvent);
+  }, [normalizedTracksMeta, selectedEvent]);
+
   const outOfRangeEvents = useMemo(() => {
     if (!targetRevision) return [];
     return targetRevision.score.events.filter((ev) => !allowedSet.has(ev.midi));
@@ -1294,6 +1359,12 @@ export const App: React.FC = () => {
       }
 
       playerRef.current?.updateScoreMetadata(present.score);
+      if (activeViewRef.current !== "source" && playerRef.current) {
+        void playerRef.current.setTrackMix(
+          buildAuditionMix(present.score, timbreRef.current),
+          activeTrackIdRef.current
+        );
+      }
       updateHasUnsavedChanges(true);
       setEditorNotice(null);
       setHistoricalMarker(null);
@@ -1372,6 +1443,8 @@ export const App: React.FC = () => {
     setEditorSession(session);
     activeViewRef.current = "target";
     setActiveView("target");
+    activeTrackIdRef.current = MELODY_TRACK_ID;
+    setActiveTrackId(MELODY_TRACK_ID);
     activeViewScaleRef.current = "1";
     sourceAnchorQRef.current = "0";
     sourceLoopRangeRef.current = { startQ: "0", endQ: "4" };
@@ -1440,8 +1513,8 @@ export const App: React.FC = () => {
       setExplicitTranspose("");
       setExplicitTimeScale("");
       melodySelectionRef.current = { part: "", staff: "", voice: "" };
-      setTargetAuditionRole("all");
-      targetAuditionRoleRef.current = "all";
+      activeTrackIdRef.current = MELODY_TRACK_ID;
+      setActiveTrackId(MELODY_TRACK_ID);
       setSourceAuditionScope("all");
       sourceAuditionScopeRef.current = "all";
 
@@ -1486,7 +1559,7 @@ export const App: React.FC = () => {
           "已作为可编辑盒谱草稿打开（保留原音及越界音；导出前仍须通过机芯校验）。"
         );
         playerRef.current?.updateScoreMetadata(imported);
-        await applyAuditionFilterForSlot("target");
+        await applyAuditionFilterForSlot("target", "all", { part: "", staff: "", voice: "" }, imported, imported);
         await validateRevisionOwned(revState, newEpoch);
       } else {
         boxSessionRef.current = null;
@@ -1509,7 +1582,7 @@ export const App: React.FC = () => {
           "已作为只读钢琴源谱导入（可超 30 音和 100–220 BPM）。试听并选择主旋律来源后，点击「生成简洁 / 流动两版」。"
         );
         playerRef.current?.updateScoreMetadata(imported);
-        await applyAuditionFilterForSlot("source", "all", "all", { part: "", staff: "", voice: "" }, imported);
+        await applyAuditionFilterForSlot("source", "all", { part: "", staff: "", voice: "" }, imported);
       }
     },
     [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
@@ -1824,12 +1897,7 @@ export const App: React.FC = () => {
       }
 
       if (activeViewRef.current === "source") {
-        void applyAuditionFilterForSlot(
-          "source",
-          targetAuditionRoleRef.current,
-          sourceAuditionScopeRef.current,
-          next
-        );
+        void applyAuditionFilterForSlot("source", sourceAuditionScopeRef.current, next);
       }
     },
     [applyAuditionFilterForSlot, arrangeBusy, infeasibleInfo]
@@ -2112,6 +2180,7 @@ export const App: React.FC = () => {
           onsetQ: parseFraction(onsetQStr),
           durationQ: normalizeFraction(1n, BigInt(snapDen)),
           allowedPitches: profile.pitches,
+          activeTrackId: activeTrackIdRef.current,
         });
         if (!ins) return null;
         createdId = ins.event.id;
@@ -2150,7 +2219,7 @@ export const App: React.FC = () => {
     const snappedCell = Math.max(0, Math.round(playheadQ * snapDen));
     const anchorQ = normalizeFraction(BigInt(snappedCell), BigInt(snapDen));
     const res = applyScoreMutationCommand(session, (sc) => {
-      const pasted = pasteClipboardOnScore(sc, clipboard, anchorQ);
+      const pasted = pasteClipboardOnScore(sc, clipboard, anchorQ, activeTrackIdRef.current);
       if (!pasted) return null;
       pastedIds = pasted.createdIds;
       return pasted.score;
@@ -2411,21 +2480,103 @@ export const App: React.FC = () => {
     playerRef.current?.setLoop(nextEnabled, safeStart, safeEnd);
   };
 
-  const handleAuditionRoleChange = (nextRole: AuditionRoleFilter) => {
-    userInteractedRef.current = true;
-    targetAuditionRoleRef.current = nextRole;
-    setTargetAuditionRole(nextRole);
-    if (activeViewRef.current !== "source") {
-      void applyAuditionFilterForSlot(activeViewRef.current, nextRole, sourceAuditionScopeRef.current);
+  const handleSelectActiveTrack = useCallback((trackId: string) => {
+    activeTrackIdRef.current = trackId;
+    setActiveTrackId(trackId);
+    playerRef.current?.setActiveTrackId(trackId);
+  }, []);
+
+  const handleAddTrack = useCallback(() => {
+    const session = editorSessionRef.current;
+    if (!session.present || isReadOnlyView) return;
+    let addedId: string | null = null;
+    const res = applyTrackMutationCommand(session, (sc) => {
+      const next = addTrackOnScore(sc);
+      if (!next) return null;
+      addedId = next.editor_tracks_v1?.tracks[next.editor_tracks_v1.tracks.length - 1]?.id ?? null;
+      return next;
+    });
+    if (res.changed) {
+      if (addedId) {
+        activeTrackIdRef.current = addedId;
+        setActiveTrackId(addedId);
+      }
+      syncSessionCommit(res.session);
+    } else {
+      setEditorNotice("每版最多支持 8 条音轨。");
     }
-  };
+  }, [isReadOnlyView, syncSessionCommit]);
+
+  const handleRenameTrack = useCallback(
+    (trackId: string, nextName: string) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView) return;
+      const res = applyTrackMutationCommand(session, (sc) => renameTrackOnScore(sc, trackId, nextName));
+      if (res.changed) {
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, syncSessionCommit]
+  );
+
+  const handleDeleteTrack = useCallback(
+    (trackId: string) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView) return;
+      const counts = getTrackNoteCounts(session.present.score);
+      if ((counts[trackId] ?? 0) > 0) {
+        setEditorNotice("该轨仍有音符，请先将音符移到其他轨再删除。");
+        return;
+      }
+      const res = applyTrackMutationCommand(session, (sc) => deleteTrackOnScore(sc, trackId));
+      if (res.changed) {
+        if (activeTrackIdRef.current === trackId) {
+          activeTrackIdRef.current = MELODY_TRACK_ID;
+          setActiveTrackId(MELODY_TRACK_ID);
+        }
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, syncSessionCommit]
+  );
+
+  const handleUpdateTrackSettings = useCallback(
+    (
+      trackId: string,
+      patch: Partial<Pick<EditorTrack, "timbre" | "volume" | "mute" | "solo">>
+    ) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView) return;
+      const res = applyTrackMutationCommand(session, (sc) =>
+        updateTrackSettingsOnScore(sc, trackId, patch)
+      );
+      if (res.changed) {
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, syncSessionCommit]
+  );
+
+  const handleMoveSelectionToTrack = useCallback(
+    (targetTrackId: string) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView || selectedIds.length === 0) return;
+      const res = applyTrackMutationCommand(session, (sc) =>
+        moveNotesToTrackOnScore(sc, selectedIds, targetTrackId)
+      );
+      if (res.changed) {
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, selectedIds, syncSessionCommit]
+  );
 
   const handleSourceAuditionScopeChange = (nextScope: "all" | "selected") => {
     userInteractedRef.current = true;
     sourceAuditionScopeRef.current = nextScope;
     setSourceAuditionScope(nextScope);
     if (activeViewRef.current === "source") {
-      void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, nextScope);
+      void applyAuditionFilterForSlot("source", nextScope);
     }
   };
 
@@ -2785,6 +2936,9 @@ export const App: React.FC = () => {
                     <strong>下载 MusicXML (.musicxml)</strong>
                     <span className="menu-item-desc">导出压缩/记谱规范 MusicXML 并独立回读校验</span>
                   </button>
+                  <div className="menu-popover-note">
+                    包含全部音轨（完整 30 音谱）；音轨音色/音量/静音/独听仅存工程用于试听
+                  </div>
                 </div>
               )}
             </div>
@@ -3539,6 +3693,22 @@ export const App: React.FC = () => {
               </div>
             )}
           </section>
+
+          {targetRevision && !isReadOnlyView && (
+            <TrackMixerPanel
+              tracks={activeTracks}
+              trackCounts={trackCounts}
+              activeTrackId={activeTrackId}
+              selectedCount={selectedIds.length}
+              isReadOnlyView={isReadOnlyView}
+              onSelectActiveTrack={handleSelectActiveTrack}
+              onAddTrack={handleAddTrack}
+              onRenameTrack={handleRenameTrack}
+              onDeleteTrack={handleDeleteTrack}
+              onUpdateTrackSettings={handleUpdateTrackSettings}
+              onMoveSelectedToTrack={handleMoveSelectionToTrack}
+            />
+          )}
         </aside>
 
         <main className="roll-stage" inert={isDrawerModalOpen}>
@@ -3624,21 +3794,6 @@ export const App: React.FC = () => {
                     >
                       <option value="all">全部原谱 ({sourceScore?.event_count ?? 0} 音)</option>
                       <option value="selected">仅所选主旋律 ({selectedSourceMatchCount} 音)</option>
-                    </select>
-                  </label>
-                )}
-
-                {displayedScore && (activeView === "sparse" || activeView === "flowing" || activeView === "custom_draft" || activeView === "target") && (
-                  <label className="snap-label" title="只过滤试听声部，校验与导出仍包含当前修订全部音符">
-                    <span>试听</span>
-                    <select
-                      data-testid="audition-role-select"
-                      value={targetAuditionRole}
-                      onChange={(e) => handleAuditionRoleChange(e.target.value as AuditionRoleFilter)}
-                    >
-                      <option value="all">合奏（全部）</option>
-                      <option value="melody">只听旋律</option>
-                      <option value="accompaniment">只听伴奏</option>
                     </select>
                   </label>
                 )}
@@ -3761,7 +3916,7 @@ export const App: React.FC = () => {
                               onClick={() => {
                                 const cellIdx = Math.max(0, Math.round(playheadQ * snapDen));
                                 const onsetStr = formatFraction(normalizeFraction(BigInt(cellIdx), BigInt(snapDen)));
-                                void playerRef.current?.previewNote(activePaletteMidi);
+                                void playerRef.current?.previewNote(activePaletteMidi, 0.85, activeTrackIdRef.current);
                                 handleInsertNoteAtCell(activePaletteMidi, onsetStr);
                               }}
                             >
@@ -3778,7 +3933,7 @@ export const App: React.FC = () => {
                               className={`pitch-chip ${activePaletteMidi === p ? "active" : ""}`}
                               onClick={() => {
                                 setActivePaletteMidi(p);
-                                void playerRef.current?.previewNote(p);
+                                void playerRef.current?.previewNote(p, 0.85, activeTrackIdRef.current);
                                 setScrollTrigger((prev) => ({
                                   q: playheadQ,
                                   midi: p,
@@ -3862,7 +4017,9 @@ export const App: React.FC = () => {
               onSelectNote={(id) => setSelectedIds(id ? [id] : [])}
               onSelectNotes={(ids) => setSelectedIds(ids)}
               onSeekQuarter={handleSeek}
-              onPreviewPitch={(midi) => void playerRef.current?.previewNote(midi)}
+              onPreviewPitch={(midi) =>
+                void playerRef.current?.previewNote(midi, 0.85, activeTrackIdRef.current)
+              }
               onCommitRollNotes={handleCommitRollNotes}
               onCommitNoteVelocities={handleCommitNoteVelocities}
               onInsertNoteAtCell={handleInsertNoteAtCell}
@@ -3942,6 +4099,9 @@ export const App: React.FC = () => {
               selectedCount={selectedIds.length}
               isReadOnlyView={isReadOnlyView}
               allowedPitches={profile.pitches}
+              tracks={activeTracks}
+              selectedTrackId={selectedTrackId}
+              onMoveSelectedToTrack={handleMoveSelectionToTrack}
               dragPreview={dragPreview}
               onsetDraft={onsetDraft}
               onChangeOnsetDraft={setOnsetDraft}

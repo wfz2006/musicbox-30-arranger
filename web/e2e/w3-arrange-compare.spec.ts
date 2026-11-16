@@ -278,19 +278,20 @@ test("W3-E2E-2: exact 4.8s A/B section & loop mapping across tempo changes, role
   await expect(page.getByTestId("loop-start-input")).toHaveValue("8");
   await expect(page.getByTestId("loop-end-input")).toHaveValue("16");
 
-  // Switch to melody-only audition and play -> scheduledRoles strictly ['melody']
+  // Switch to melody-only solo audition and play -> audibleTracks strictly ['melody']
   await page.getByTestId("loop-toggle-btn").click(); // play full non-loop
   await page.getByTestId("seek-slider").fill("0");
-  await page.getByTestId("audition-role-select").selectOption("melody");
+  await page.getByTestId("track-solo-melody").click();
   await page.getByTestId("play-pause-btn").click();
   await expect
-    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { scheduledRoles?: string[] } }).__musicboxAudioStats?.scheduledRoles ?? []))
+    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { audibleTracks?: string[] } }).__musicboxAudioStats?.audibleTracks ?? []))
     .toEqual(["melody"]);
 
-  // Rapidly switch to accompaniment-only -> scheduledRoles switches cleanly to ['accompaniment']
-  await page.getByTestId("audition-role-select").selectOption("accompaniment");
+  // Rapidly switch solo to accompaniment-only -> audibleTracks switches cleanly to ['accompaniment']
+  await page.getByTestId("track-solo-melody").click();
+  await page.getByTestId("track-solo-accompaniment").click();
   await expect
-    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { scheduledRoles?: string[] } }).__musicboxAudioStats?.scheduledRoles ?? []))
+    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { audibleTracks?: string[] } }).__musicboxAudioStats?.audibleTracks ?? []))
     .toEqual(["accompaniment"]);
   await page.getByTestId("stop-btn").click();
 
