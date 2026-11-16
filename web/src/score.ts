@@ -607,6 +607,28 @@ export function applyExportFailure(
   };
 }
 
+export function applyExportCancelled(
+  state: WorkbenchRevisionState,
+  format: "midi" | "musicxml",
+  revisionId: string,
+  prevFormatState?: FormatReadbackState | null
+): WorkbenchRevisionState {
+  if (!isCurrentRevision(state, revisionId)) {
+    return state;
+  }
+  const restored: FormatReadbackState =
+    prevFormatState && prevFormatState.status !== "exporting" && prevFormatState.revisionId === revisionId
+      ? prevFormatState
+      : { status: "idle", revisionId };
+  return {
+    ...state,
+    readback: {
+      ...state.readback,
+      [format]: restored,
+    },
+  };
+}
+
 export function sortNoteEvents(events: readonly NoteEventWire[]): NoteEventWire[] {
   return [...events].sort((a, b) => {
     const cmpOnset = cmpFraction(parseFraction(a.onset_q), parseFraction(b.onset_q));

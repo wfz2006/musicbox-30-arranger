@@ -141,6 +141,77 @@ export async function exportRevision(
   };
 }
 
+export type SaveFileKind = "project" | "midi" | "musicxml";
+
+export type SaveFileOutcome =
+  | { status: "saved"; filename: string }
+  | { status: "cancelled"; filename: string }
+  | { status: "error"; filename: string; error: string };
+
+export interface PyWebViewDesktopApi {
+  save_workbench_file?: (
+    kind: SaveFileKind,
+    suggestedFilename: string,
+    contentBase64: string
+  ) => Promise<{ status?: string; filename?: string; error?: string }>;
+  report_draft_state?: (
+    pending: boolean,
+    failed: boolean,
+    error?: string
+  ) => Promise<{ accepted?: boolean }>;
+  get_desktop_info?: () => Promise<Record<string, unknown>>;
+}
+
+declare global {
+  interface Window {
+    pywebview?: {
+      api?: PyWebViewDesktopApi;
+    };
+  }
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
+}
+
+async function getPyWebViewDesktopApi(): Promise<PyWebViewDesktopApi | null> {
+  if (typeof window === "undefined") return null;
+  if (window.pywebview?.api?.save_workbench_file) {
+    return window.pywebview.api;
+  }
+  if (!("pywebview" in window)) {
+    return null;
+  }
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener("pywebviewready", finish);
+      resolve();
+    };
+    window.addEventListener("pywebviewready", finish, { once: true });
+    window.setTimeout(finish, 800);
+  });
+  return window.pywebview?.api?.save_workbench_file ? window.pywebview.api : null;
+}
+
+export function reportDesktopDraftState(pending: boolean, failed: boolean, error = ""): void {
+  if (typeof window === "undefined") return;
+  const reporter = window.pywebview?.api?.report_draft_state;
+  if (!reporter) return;
+  void reporter(pending, failed, error).catch(() => {
+    // Ignore transient bridge errors during teardown
+  });
+}
+
 export function triggerBrowserDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -151,4 +222,37 @@ export function triggerBrowserDownload(blob: Blob, filename: string): void {
   anchor.click();
   document.body.removeChild(anchor);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function saveClientFile(
+  blob: Blob,
+  filename: string,
+  kind: SaveFileKind
+): Promise<SaveFileOutcome> {
+  const desktopApi = await getPyWebViewDesktopApi();
+  if (!desktopApi?.save_workbench_file) {
+    triggerBrowserDownload(blob, filename);
+    return { status: "saved", filename };
+  }
+  try {
+    const contentB64 = await blobToBase64(blob);
+    const res = await desktopApi.save_workbench_file(kind, filename, contentB64);
+    if (res?.status === "saved") {
+      return { status: "saved", filename: res.filename || filename };
+    }
+    if (res?.status === "cancelled") {
+      return { status: "cancelled", filename };
+    }
+    return {
+      status: "error",
+      filename,
+      error: res?.error || "桌面端文件保存失败。",
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      filename,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

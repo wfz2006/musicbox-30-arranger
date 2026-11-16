@@ -13,6 +13,8 @@ playwright-report/
 *.pid
 *.log
 outputs/
+dist/
+build/
 verification/
 baseline/
 *.local.md

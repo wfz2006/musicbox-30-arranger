@@ -5,7 +5,8 @@ import {
   exportRevision,
   fetchProfile,
   importScoreFile,
-  triggerBrowserDownload,
+  reportDesktopDraftState,
+  saveClientFile,
   validateRevision,
 } from "./api";
 import {
@@ -74,6 +75,7 @@ import {
 } from "./projectStore";
 import { countOffGridEvents, previewMidiQuantization, type QuantizationPreview } from "./quantize";
 import {
+  applyExportCancelled,
   applyExportFailure,
   applyExportPending,
   applyExportSuccess,
@@ -97,6 +99,7 @@ import {
   quarterToSeconds,
   summarizeSourceStreams,
   type ArrangeOwnershipToken,
+  type FormatReadbackState,
   type FractionVal,
   type IssueWire,
   type ProfileWire,
@@ -357,7 +360,13 @@ export const App: React.FC = () => {
     [sourceScore]
   );
 
+  const editMutationSeqRef = useRef<number>(0);
+  const saveBusyRef = useRef<boolean>(false);
+
   const updateHasUnsavedChanges = useCallback((next: boolean) => {
+    if (next) {
+      editMutationSeqRef.current += 1;
+    }
     hasUnsavedChangesRef.current = next;
     setHasUnsavedChanges(next);
   }, []);
@@ -549,16 +558,20 @@ export const App: React.FC = () => {
 
   const persistSnapshotToIdb = useCallback(async (snapshot: ProjectV1) => {
     const seq = ++autosaveSeqRef.current;
+    reportDesktopDraftState(true, false, "");
     try {
       await saveProject(snapshot);
       if (seq === autosaveSeqRef.current) {
         setAutosaveError(null);
+        reportDesktopDraftState(false, false, "");
       }
     } catch (err) {
       if (seq === autosaveSeqRef.current) {
+        const msg = err instanceof Error ? err.message : String(err);
         setAutosaveError(
-          `本地自动保存失败 (${err instanceof Error ? err.message : String(err)})。请立即下载 .musicbox.json 备份以免丢失修改。`
+          `本地自动保存失败 (${msg})。请立即下载 .musicbox.json 备份以免丢失修改。`
         );
+        reportDesktopDraftState(false, true, msg);
       }
     }
   }, []);
@@ -1440,16 +1453,38 @@ export const App: React.FC = () => {
     [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
-  const handleSaveProjectDownload = useCallback(() => {
+  const handleSaveProjectDownload = useCallback(async (): Promise<boolean> => {
+    if (saveBusyRef.current) return false;
     const snap = buildCurrentProjectSnapshot();
-    if (!snap) return;
+    if (!snap) return false;
+    const savedContextEpoch = ownershipRef.current.contextEpoch;
+    const savedMutationSeq = editMutationSeqRef.current;
     const jsonStr = serializeProjectFile(snap);
     const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
     const safeName = (snap.title || "musicbox_project").replace(/[<>:"/\\|?*]+/g, "_");
-    triggerBrowserDownload(blob, `${safeName}.musicbox.json`);
-    updateHasUnsavedChanges(false);
-    setEditorNotice(`已保存工程文件 ${safeName}.musicbox.json`);
-    void persistSnapshotToIdb(snap);
+    saveBusyRef.current = true;
+    try {
+      const outcome = await saveClientFile(blob, `${safeName}.musicbox.json`, "project");
+      if (ownershipRef.current.contextEpoch !== savedContextEpoch) {
+        return false;
+      }
+      if (outcome.status === "saved") {
+        if (editMutationSeqRef.current === savedMutationSeq) {
+          updateHasUnsavedChanges(false);
+        }
+        setEditorNotice(`已保存工程文件 ${outcome.filename}`);
+        void persistSnapshotToIdb(snap);
+        return true;
+      }
+      if (outcome.status === "cancelled") {
+        setEditorNotice("已取消保存工程文件，当前改动仍保留。");
+        return false;
+      }
+      setGlobalError(`保存工程失败: ${outcome.error}`);
+      return false;
+    } finally {
+      saveBusyRef.current = false;
+    }
   }, [buildCurrentProjectSnapshot, persistSnapshotToIdb, updateHasUnsavedChanges]);
 
   const handleRequestNewScore = () => {
@@ -1592,7 +1627,10 @@ export const App: React.FC = () => {
       return;
     }
     if (choice === "save") {
-      handleSaveProjectDownload();
+      const savedOk = await handleSaveProjectDownload();
+      if (!savedOk) {
+        return;
+      }
     }
     setPendingAction(null);
     if (action.type === "new") {
@@ -2062,6 +2100,7 @@ export const App: React.FC = () => {
   const handleExportFormat = async (fmt: "midi" | "musicxml") => {
     const rev = targetRevisionRef.current;
     if (!rev) return;
+    const prevFormatReadback: FormatReadbackState = rev.readback[fmt];
     const token: RevisionActionToken = {
       contextEpoch: ownershipRef.current.contextEpoch,
       revisionId: rev.revisionId,
@@ -2080,13 +2119,43 @@ export const App: React.FC = () => {
       if (!isCurrentRevision(latest, token.revisionId) || !isCurrentRevision(latest, result.revisionId)) {
         return;
       }
-      triggerBrowserDownload(result.blob, result.filename);
-      setEditorSession((curr) => {
-        if (!curr.present || !isCurrentRevision(curr.present, result.revisionId)) return curr;
-        const next = applyExportSuccess(curr.present, fmt, result.revisionId, result.filename);
-        targetRevisionRef.current = next;
-        return { ...curr, present: next };
-      });
+      const saveOutcome = await saveClientFile(result.blob, result.filename, fmt);
+      if (!isOwnedRevisionAction(ownershipRef.current, token)) {
+        return;
+      }
+      const postSaveLatest = targetRevisionRef.current;
+      if (!isCurrentRevision(postSaveLatest, token.revisionId) || !isCurrentRevision(postSaveLatest, result.revisionId)) {
+        return;
+      }
+      if (saveOutcome.status === "saved") {
+        setEditorSession((curr) => {
+          if (!curr.present || !isCurrentRevision(curr.present, result.revisionId)) return curr;
+          const next = applyExportSuccess(curr.present, fmt, result.revisionId, saveOutcome.filename);
+          targetRevisionRef.current = next;
+          return { ...curr, present: next };
+        });
+        setEditorNotice(`已导出 ${saveOutcome.filename}`);
+      } else if (saveOutcome.status === "cancelled") {
+        setEditorSession((curr) => {
+          if (!curr.present || !isCurrentRevision(curr.present, result.revisionId)) return curr;
+          const next = applyExportCancelled(curr.present, fmt, result.revisionId, prevFormatReadback);
+          targetRevisionRef.current = next;
+          return { ...curr, present: next };
+        });
+        setEditorNotice(`已取消导出 ${fmt === "midi" ? "MIDI" : "MusicXML"}`);
+      } else {
+        setGlobalError(`导出写入失败: ${saveOutcome.error}`);
+        setEditorSession((curr) => {
+          if (!curr.present || !isCurrentRevision(curr.present, result.revisionId)) return curr;
+          const next = applyExportFailure(curr.present, fmt, result.revisionId, {
+            code: "save_failed",
+            message: saveOutcome.error,
+            issues: [],
+          });
+          targetRevisionRef.current = next;
+          return { ...curr, present: next };
+        });
+      }
     } catch (err) {
       if (!isOwnedRevisionAction(ownershipRef.current, token)) {
         return;
@@ -2498,7 +2567,7 @@ export const App: React.FC = () => {
               data-testid="save-project-btn"
               disabled={!displayedScore}
               title="保存工程 (.musicbox.json)"
-              onClick={handleSaveProjectDownload}
+              onClick={() => void handleSaveProjectDownload()}
             >
               保存工程
             </button>
@@ -2816,7 +2885,7 @@ export const App: React.FC = () => {
                 type="button"
                 className="btn btn-small btn-primary"
                 data-testid="autosave-backup-btn"
-                onClick={handleSaveProjectDownload}
+                onClick={() => void handleSaveProjectDownload()}
               >
                 立即备份 .musicbox.json
               </button>
@@ -3754,8 +3823,11 @@ export const App: React.FC = () => {
           backupSaved={draftConflictBackupSaved}
           onOpenExisting={() => void handleOpenExistingCustomDraft()}
           onSaveProjectBackup={() => {
-            handleSaveProjectDownload();
-            setDraftConflictBackupSaved(true);
+            void handleSaveProjectDownload().then((savedOk) => {
+              if (savedOk) {
+                setDraftConflictBackupSaved(true);
+              }
+            });
           }}
           onConfirmRebuild={() => void handleCopySourceAsDraft({ allowOverwrite: true })}
           onCancel={() => {
