@@ -314,4 +314,38 @@ describe("WorkbenchPlayer pending ensureAudioReady cancellation", () => {
     expect(player.getStats().scheduledNotes).toBe(2);
     player.dispose();
   });
+
+  it("rapid audition role switches cancel pending schedules and schedule only the final role", async () => {
+    const gateMel = deferred<void>();
+    const gateAcc = deferred<void>();
+    mockState.resumeQueue.push(gateMel, gateAcc);
+
+    const mixedScore = makeScore("Mixed", 3);
+    mixedScore.events[0].role = "melody";
+    mixedScore.events[1].role = "accompaniment";
+    mixedScore.events[2].role = "accompaniment";
+
+    const player = new WorkbenchPlayer({
+      onPlayingChange: () => {},
+      onPositionQuarter: () => {},
+      onSignalStats: () => {},
+    });
+
+    await player.setAuditionFilter("melody");
+    const pFirst = player.playScoreFrom(mixedScore, 0);
+    await Promise.resolve();
+    const pSecond = player.setAuditionFilter("accompaniment");
+    await Promise.resolve();
+
+    gateMel.resolve();
+    await pFirst;
+    expect(mockState.transportStartCalls).toBe(0);
+
+    gateAcc.resolve();
+    await pSecond;
+    expect(mockState.transportStartCalls).toBe(1);
+    expect(player.getStats().scheduledRoles).toEqual(["accompaniment"]);
+    expect(player.getStats().scheduledEventIds).toEqual(["Mixed_n1", "Mixed_n2"]);
+    player.dispose();
+  });
 });

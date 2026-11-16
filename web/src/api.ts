@@ -56,9 +56,15 @@ export async function fetchProfile(): Promise<ProfileWire> {
   return (await res.json()) as ProfileWire;
 }
 
-export async function importScoreFile(file: File): Promise<{ score: ScoreWire }> {
+export async function importScoreFile(
+  file: File,
+  initialBpm?: string
+): Promise<{ score: ScoreWire }> {
   const form = new FormData();
   form.append("file", file);
+  if (initialBpm !== undefined && initialBpm.trim() !== "") {
+    form.append("initial_bpm", initialBpm.trim());
+  }
   const res = await fetch("/api/v1/import", {
     method: "POST",
     body: form,
@@ -67,9 +73,18 @@ export async function importScoreFile(file: File): Promise<{ score: ScoreWire }>
   return (await res.json()) as { score: ScoreWire };
 }
 
-export async function arrangeSparse(
+export interface ArrangeRequestOptions {
+  texture?: "sparse" | "flowing" | "both";
+  melody_part?: string;
+  melody_staff?: string;
+  melody_voice?: string;
+  transpose?: number;
+  time_scale?: string;
+}
+
+export async function arrangeScoreRequest(
   source: ScoreWire,
-  options: { texture?: "sparse" | "flowing"; melody_part?: string; transpose?: number; time_scale?: string }
+  options: ArrangeRequestOptions
 ): Promise<ArrangeResponseWire> {
   const res = await fetch("/api/v1/arrange", {
     method: "POST",
@@ -79,6 +94,8 @@ export async function arrangeSparse(
   if (!res.ok) throw await parseErrorResponse(res);
   return (await res.json()) as ArrangeResponseWire;
 }
+
+export const arrangeSparse = arrangeScoreRequest;
 
 export async function validateRevision(
   revisionId: string,

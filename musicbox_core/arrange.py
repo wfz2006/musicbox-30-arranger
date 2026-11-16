@@ -139,17 +139,85 @@ def _infer_chord_for_window(
     return best
 
 
+def _clean_optional_selector(raw: Any, field_name: str) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        raise UnsupportedScoreError(
+            f"Selector '{field_name}' cannot be empty when specified.",
+            issues=[{"code": f"invalid_{field_name}", "value": str(raw)}],
+        )
+    return val
+
+
+def _strike_source_refs(ev: NoteEvent) -> list[SourceRef]:
+    """Return actual attack SourceRefs for ev, excluding tie-continuation refs."""
+    if not ev.source_refs:
+        return [
+            SourceRef(
+                part=ev.part,
+                measure="1",
+                measure_index=0,
+                note_index=1,
+                onset_q=ev.onset_q,
+                duration_q=ev.duration_q,
+                voice=ev.voice,
+                staff=ev.staff,
+                midi=ev.midi,
+            )
+        ]
+    exact = [r for r in ev.source_refs if r.onset_q is None or r.onset_q == ev.onset_q]
+    if exact:
+        return exact
+    timed = [r for r in ev.source_refs if r.onset_q is not None]
+    if not timed:
+        return list(ev.source_refs)
+    earliest = min(r.onset_q for r in timed if r.onset_q is not None)
+    return [r for r in timed if r.onset_q == earliest]
+
+
+def _event_matches_melody_selection(
+    ev: NoteEvent,
+    melody_part: str,
+    melody_staff: str | None,
+    melody_voice: str | None,
+) -> bool:
+    for ref in _strike_source_refs(ev):
+        if ref.part != melody_part:
+            continue
+        if melody_staff is not None and ref.staff != melody_staff:
+            continue
+        if melody_voice is not None and ref.voice != melody_voice:
+            continue
+        return True
+    return False
+
+
 def _decompose_score(
     score: ScoreIR,
     melody_part: str | None = None,
+    melody_staff: str | None = None,
+    melody_voice: str | None = None,
 ) -> tuple[dict[str, Any], list[NoteEvent], list[NoteEvent], list[dict[str, Any]], str]:
     """Separate score into primary melody strikes, accompaniment source pool, and harmony windows."""
     if not score.parts:
         raise UnsupportedScoreError("Score has no parts.", issues=[{"code": "empty_parts"}])
 
+    melody_part = _clean_optional_selector(melody_part, "melody_part")
+    melody_staff = _clean_optional_selector(melody_staff, "melody_staff")
+    melody_voice = _clean_optional_selector(melody_voice, "melody_voice")
+
     events_by_part: dict[str, list[NoteEvent]] = defaultdict(list)
+    stream_events: dict[tuple[str, str, str], list[NoteEvent]] = defaultdict(list)
     for ev in score.events:
         events_by_part[ev.part].append(ev)
+        seen_streams_for_ev: set[tuple[str, str, str]] = set()
+        for ref in _strike_source_refs(ev):
+            key = (ref.part, ref.staff, ref.voice)
+            if key not in seen_streams_for_ev:
+                seen_streams_for_ev.add(key)
+                stream_events[key].append(ev)
 
     if melody_part is not None:
         if melody_part not in score.parts:
@@ -185,9 +253,56 @@ def _decompose_score(
             }
         )
 
+    part_order = {pid: idx for idx, pid in enumerate(score.parts)}
+    stream_stats: list[dict[str, Any]] = []
+    for (pid, stf, vc), s_events in sorted(
+        stream_events.items(),
+        key=lambda kv: (part_order.get(kv[0][0], 9999), kv[0][1], kv[0][2]),
+    ):
+        sorted_evs = sorted(s_events, key=lambda e: (e.onset_q, e.midi))
+        s_midis = sorted(e.midi for e in sorted_evs)
+        s_onsets = sorted({e.onset_q for e in sorted_evs})
+        s_med = s_midis[len(s_midis) // 2] if s_midis else None
+        s_mean = (sum(s_midis) / len(s_midis)) if s_midis else None
+        stream_stats.append(
+            {
+                "part": pid,
+                "part_name": score.part_names.get(pid, ""),
+                "staff": stf,
+                "voice": vc,
+                "strike_event_count": len(sorted_evs),
+                "distinct_onset_count": len(s_onsets),
+                "min_midi": s_midis[0] if s_midis else None,
+                "median_midi": s_med,
+                "max_midi": s_midis[-1] if s_midis else None,
+                "mean_midi": round(s_mean, 2) if s_mean is not None else None,
+                "pitch_range": [pitch_name(s_midis[0]), pitch_name(s_midis[-1])] if s_midis else None,
+            }
+        )
+
     if melody_part is not None:
         chosen_part = melody_part
-        selection_method = "user_specified"
+        selection_method = "user_specified_stream" if (melody_staff is not None or melody_voice is not None) else "user_specified"
+    elif melody_staff is not None or melody_voice is not None:
+        if len(score.parts) > 1:
+            raise UnsupportedScoreError(
+                "melody_part is required when melody_staff or melody_voice is specified on a multi-part score.",
+                issues=[
+                    {
+                        "code": "missing_melody_part",
+                        "melody_staff": melody_staff,
+                        "melody_voice": melody_voice,
+                        "available_parts": list(score.parts),
+                    }
+                ],
+            )
+        chosen_part = score.parts[0]
+        if not events_by_part.get(chosen_part):
+            raise UnsupportedScoreError(
+                f"Part '{chosen_part}' contains no pitched notes.",
+                issues=[{"code": "empty_melody_part", "part": chosen_part}],
+            )
+        selection_method = "user_specified_stream"
     else:
         non_empty = [ps for ps in part_stats if ps["median_midi"] is not None]
         if not non_empty:
@@ -199,14 +314,69 @@ def _decompose_score(
         chosen_part = str(winner["part"])
         selection_method = "highest_median_pitch_part"
 
-    # Extract highest pitch per distinct onset in the melody part; preserve lower simultaneous voices as accompaniment pool.
+    chosen_part_refs = [
+        ref
+        for ev in events_by_part.get(chosen_part, [])
+        for ref in _strike_source_refs(ev)
+        if ref.part == chosen_part
+    ]
+    available_staves = sorted({ref.staff for ref in chosen_part_refs})
+    if melody_staff is not None and melody_staff not in available_staves:
+        raise UnsupportedScoreError(
+            f"Requested melody staff '{melody_staff}' not found in part '{chosen_part}'. Available staves: {available_staves}.",
+            issues=[
+                {
+                    "code": "unknown_melody_staff",
+                    "part": chosen_part,
+                    "staff": melody_staff,
+                    "available_staves": available_staves,
+                }
+            ],
+        )
+
+    available_voices = sorted(
+        {
+            ref.voice
+            for ref in chosen_part_refs
+            if melody_staff is None or ref.staff == melody_staff
+        }
+    )
+    if melody_voice is not None and melody_voice not in available_voices:
+        raise UnsupportedScoreError(
+            f"Requested melody voice '{melody_voice}' not found in part '{chosen_part}'"
+            f"{f' staff {melody_staff}' if melody_staff else ''}. Available voices: {available_voices}.",
+            issues=[
+                {
+                    "code": "unknown_melody_voice",
+                    "part": chosen_part,
+                    "staff": melody_staff,
+                    "voice": melody_voice,
+                    "available_voices": available_voices,
+                }
+            ],
+        )
+
+    # Filter melody candidates by attack SourceRefs; unselected notes stay in accompaniment pool.
     melody_by_onset: dict[F, list[NoteEvent]] = defaultdict(list)
     accomp_pool: list[NoteEvent] = []
     for ev in sorted(score.events, key=lambda e: (e.onset_q, e.midi)):
-        if ev.part == chosen_part:
+        if _event_matches_melody_selection(ev, chosen_part, melody_staff, melody_voice):
             melody_by_onset[ev.onset_q].append(ev)
         else:
             accomp_pool.append(ev)
+
+    if not melody_by_onset:
+        raise UnsupportedScoreError(
+            f"No pitched note attacks matched selection part={chosen_part}, staff={melody_staff}, voice={melody_voice}.",
+            issues=[
+                {
+                    "code": "empty_melody_selection",
+                    "part": chosen_part,
+                    "staff": melody_staff,
+                    "voice": melody_voice,
+                }
+            ],
+        )
 
     melody_strikes: list[NoteEvent] = []
     for idx, onset_q in enumerate(sorted(melody_by_onset.keys()), start=1):
@@ -218,6 +388,8 @@ def _decompose_score(
         for e in top_events:
             merged_refs.extend(e.source_refs)
         max_dur = max(e.duration_q for e in top_events)
+        selected_staff = melody_staff if melody_staff is not None else top_events[0].staff
+        selected_voice = melody_voice if melody_voice is not None else top_events[0].voice
         melody_strikes.append(
             NoteEvent(
                 id=f"mel_src_{idx:05d}",
@@ -227,8 +399,8 @@ def _decompose_score(
                 role="melody",
                 source_refs=merged_refs,
                 part=chosen_part,
-                voice=top_events[0].voice,
-                staff=top_events[0].staff,
+                voice=selected_voice,
+                staff=selected_staff,
                 original_midi=top_midi,
             )
         )
@@ -305,14 +477,45 @@ def _decompose_score(
     )
 
     mel_midis = [e.midi for e in melody_strikes]
+    is_auto_part = melody_part is None and melody_staff is None and melody_voice is None
+    heuristics_list = [
+        (
+            "Melody auto-selection estimates primary melody using the part with highest median strike MIDI (override via melody_part/melody_staff/melody_voice)."
+            if is_auto_part
+            else f"Primary melody source explicitly filtered to part={chosen_part}"
+            + (f", staff={melody_staff}" if melody_staff else "")
+            + (f", voice={melody_voice}" if melody_voice else "")
+            + "."
+        ),
+        "At polyphonic onsets within the selected melody source, only the highest pitch is treated as primary melody (heuristic estimate); simultaneous lower notes join the accompaniment pool.",
+        "Harmony inference scores pitch-class triad/seventh templates over half-measure windows and explicitly avoids assuming lowest bass equals chord root.",
+    ]
+    if score.metadata.get("initial_bpm_assumption"):
+        heuristics_list.append(
+            f"Source XML omitted an initial tempo; user supplied {score.metadata['initial_bpm_assumption'].get('quarter_bpm')} BPM at 0q."
+        )
+    if score.metadata.get("quantized_from_raw"):
+        heuristics_list.append(
+            "Arranged from an explicit 1/4q-quantized input copy while preserving original source timestamps."
+        )
+
     analysis = {
         "source_path": score.source_path,
         "source_sha256": score.source_sha256,
         "total_q": score.total_q,
         "measure_count": len(score.measures),
         "part_stats": part_stats,
+        "stream_stats": stream_stats,
         "selected_melody_part": chosen_part,
+        "selected_melody_staff": melody_staff,
+        "selected_melody_voice": melody_voice,
         "melody_selection_method": selection_method,
+        "is_heuristic_selection": True,
+        "selection_scope": (
+            "explicit_staff_voice"
+            if (melody_staff or melody_voice)
+            else ("explicit_part" if melody_part else "auto_part")
+        ),
         "melody": {
             "strike_count": len(melody_strikes),
             "pitch_range": [pitch_name(min(mel_midis)), pitch_name(max(mel_midis))] if mel_midis else None,
@@ -349,18 +552,26 @@ def _decompose_score(
             ],
         },
         "warnings": list(score.warnings),
-        "heuristics_and_limitations": [
-            "Melody auto-selection chooses the part with highest median strike MIDI (override with --melody-part).",
-            "At polyphonic melody onsets, only the highest pitch is treated as primary melody; simultaneous lower notes join the accompaniment pool.",
-            "Harmony inference scores pitch-class triad/seventh templates over half-measure windows and explicitly avoids assuming lowest bass equals chord root.",
-        ],
+        "initial_bpm_assumption": score.metadata.get("initial_bpm_assumption"),
+        "quantization_summary": score.metadata.get("quantization_summary"),
+        "heuristics_and_limitations": heuristics_list,
     }
     return serialize_rationals(analysis), melody_strikes, accomp_pool, harmony_windows, chosen_part
 
 
-def analyze_score(score: ScoreIR, melody_part: str | None = None) -> dict[str, Any]:
-    """Analyze ScoreIR into part stats, melody strikes, tempo profile, and harmony windows."""
-    analysis, _, _, _, _ = _decompose_score(score, melody_part=melody_part)
+def analyze_score(
+    score: ScoreIR,
+    melody_part: str | None = None,
+    melody_staff: str | None = None,
+    melody_voice: str | None = None,
+) -> dict[str, Any]:
+    """Analyze ScoreIR into part/stream stats, melody strikes, tempo profile, and harmony windows."""
+    analysis, _, _, _, _ = _decompose_score(
+        score,
+        melody_part=melody_part,
+        melody_staff=melody_staff,
+        melody_voice=melody_voice,
+    )
     return analysis
 
 
@@ -1155,6 +1366,8 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
     """Search feasible (time_scale, transpose) candidates and synthesize sparse/flowing ScoreIR variants."""
     opts = options or {}
     melody_part = opts.get("melody_part")
+    melody_staff = opts.get("melody_staff")
+    melody_voice = opts.get("melody_voice")
     texture = str(opts.get("texture", "both")).lower()
     if texture not in ("sparse", "flowing", "both"):
         raise UnsupportedScoreError(
@@ -1172,7 +1385,10 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
     beam_width = max(1, int(opts.get("beam_width", 64)))
 
     analysis, melody_strikes, accomp_pool, harmony_windows, chosen_part = _decompose_score(
-        score, melody_part=melody_part
+        score,
+        melody_part=melody_part,
+        melody_staff=melody_staff,
+        melody_voice=melody_voice,
     )
 
     scales = (explicit_scale,) if explicit_scale is not None else DEFAULT_SCALES
@@ -1277,6 +1493,9 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
 
     candidates_summary = {
         "melody_part": chosen_part,
+        "melody_staff": analysis.get("selected_melody_staff"),
+        "melody_voice": analysis.get("selected_melody_voice"),
+        "melody_selection_method": analysis.get("melody_selection_method"),
         "searched_count": len(candidates),
         "feasible_count": sum(1 for c in candidates if c["feasible"]),
         "selected": best_payload["candidate"] if best_payload else None,

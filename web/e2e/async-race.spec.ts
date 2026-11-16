@@ -75,7 +75,7 @@ test("1) delayed arrange from A does not overwrite newly opened & edited B, clea
   await arrangeHeld;
 
   // Switch to valid MusicXML B while A's arrange is still pending
-  await page.getByTestId("score-file-input").setInputFiles(xmlB);
+  await page.getByTestId("open-box-draft-input").setInputFiles(xmlB);
   await expect(page.getByTestId("source-status")).toContainText("Box G");
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
   await expect(page.getByTestId("validate-btn")).toBeEnabled();
@@ -186,7 +186,7 @@ test("4) editing target score while arrange is pending on same source prevents o
   await page.goto("/");
   const xmlA = testInfo.outputPath("editable.musicxml");
   fs.writeFileSync(xmlA, makeThreeNoteMusicXml("C"));
-  await page.getByTestId("score-file-input").setInputFiles(xmlA);
+  await page.getByTestId("open-box-draft-input").setInputFiles(xmlA);
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
 
   let releaseArrange!: () => void;

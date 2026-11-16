@@ -1,13 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
-  arrangeSparse,
+  arrangeScoreRequest,
   exportRevision,
   fetchProfile,
   importScoreFile,
   triggerBrowserDownload,
   validateRevision,
 } from "./api";
+import {
+  buildUnverifiedDraftFromSource,
+  createRuntimeGroupFromArrangeResponse,
+  hydrateGroupsFromProject,
+  serializeGroupsForProject,
+  type ActiveViewSlot,
+  type InfeasibleArrangeInfo,
+  type RuntimeArrangementGroup,
+} from "./arrangementState";
+import { mapLoopRangeToSource, mapLoopRangeToTarget, mapSourcePosition, mapTargetToSourcePosition } from "./compare";
 import {
   addMeasureCommand,
   applyScoreMutationCommand,
@@ -30,6 +40,7 @@ import {
   computeLoopWindowSec,
   WorkbenchPlayer,
   type AudioSignalStats,
+  type AuditionRoleFilter,
   type AuditionTimbre,
 } from "./playback";
 import {
@@ -40,9 +51,11 @@ import {
   saveProject,
   serializeProjectFile,
   type PreviewSettingsV1,
+  type ProjectQuantizedSourceV1,
   type ProjectSourceV1,
   type ProjectV1,
 } from "./projectStore";
+import { countOffGridEvents, previewMidiQuantization, type QuantizationPreview } from "./quantize";
 import {
   addFraction,
   applyExportFailure,
@@ -53,6 +66,7 @@ import {
   applyValidationResponse,
   createInitialOwnership,
   createRevisionState,
+  filterSourceEventsForSelection,
   formatFraction,
   fractionToNumber,
   isCurrentRevision,
@@ -62,10 +76,12 @@ import {
   isSingleTempoScore,
   midiToName,
   normalizeFraction,
+  numberToFraction,
   parseFraction,
   quarterToSeconds,
   stepAllowedPitch,
   subFraction,
+  summarizeSourceStreams,
   type ArrangeOwnershipToken,
   type FractionVal,
   type IssueWire,
@@ -75,6 +91,7 @@ import {
   type WorkbenchRevisionState,
   type WorkspaceOwnership,
 } from "./score";
+import { ArrangeSummaryCard, InitialBpmPromptCard, QuantizePreviewModal } from "./W3Panels";
 
 const FALLBACK_ALLOWED_PITCHES = [
   53, 55, 60, 62, 64, 65, 67, 69, 70, 71,
@@ -157,14 +174,38 @@ export const App: React.FC = () => {
 
   const [editorSession, setEditorSession] = useState<EditorSession>(() => createEditorSession(null));
   const targetRevision = editorSession.present;
-  const [activeView, setActiveView] = useState<"target" | "source">("target");
+  const [activeView, setActiveView] = useState<ActiveViewSlot>("target");
 
   const [melodyPart, setMelodyPart] = useState<string>("");
+  const [melodyStaff, setMelodyStaff] = useState<string>("");
+  const [melodyVoice, setMelodyVoice] = useState<string>("");
+  const [explicitTranspose, setExplicitTranspose] = useState<string>("");
+  const [explicitTimeScale, setExplicitTimeScale] = useState<string>("");
+
+  const [arrangementGroups, setArrangementGroups] = useState<RuntimeArrangementGroup[]>([]);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [customDraftSession, setCustomDraftSession] = useState<EditorSession | null>(null);
+  const [quantizedSource, setQuantizedSource] = useState<ProjectQuantizedSourceV1 | null>(null);
+  const [quantizePreview, setQuantizePreview] = useState<QuantizationPreview | null>(null);
+  const [pendingInitialBpmPrompt, setPendingInitialBpmPrompt] = useState<{
+    file: File;
+    openMode: "auto_piano" | "box_draft";
+    locationMsg: string;
+    bpmDraft: string;
+    importSeq: number;
+  } | null>(null);
+  const [infeasibleInfo, setInfeasibleInfo] = useState<InfeasibleArrangeInfo | null>(null);
+
+  const [targetAuditionRole, setTargetAuditionRole] = useState<AuditionRoleFilter>("all");
+  const [sourceAuditionScope, setSourceAuditionScope] = useState<"all" | "selected">("all");
+
   const [arrangeStatusMsg, setArrangeStatusMsg] = useState<string | null>(null);
   const [arrangeSelection, setArrangeSelection] = useState<{
     transpose: number;
     timeScale: string;
     melodyPart: string;
+    melodyStaff?: string;
+    melodyVoice?: string;
   } | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [editorNotice, setEditorNotice] = useState<string | null>(null);
@@ -221,7 +262,46 @@ export const App: React.FC = () => {
   hasUnsavedChangesRef.current = hasUnsavedChanges;
   const sourceScoreRef = useRef<ScoreWire | null>(sourceScore);
   sourceScoreRef.current = sourceScore;
+  const activeViewRef = useRef<ActiveViewSlot>(activeView);
+  activeViewRef.current = activeView;
+  const arrangementGroupsRef = useRef<RuntimeArrangementGroup[]>(arrangementGroups);
+  arrangementGroupsRef.current = arrangementGroups;
+  const activeGroupIdRef = useRef<string | null>(activeGroupId);
+  activeGroupIdRef.current = activeGroupId;
+  const boxSessionRef = useRef<EditorSession | null>(null);
+  const customDraftSessionRef = useRef<EditorSession | null>(customDraftSession);
+  customDraftSessionRef.current = customDraftSession;
+  const quantizedSourceRef = useRef<ProjectQuantizedSourceV1 | null>(quantizedSource);
+  quantizedSourceRef.current = quantizedSource;
+  const sourceAnchorQRef = useRef<string>("0");
+  const sourceLoopRangeRef = useRef<{ startQ: string; endQ: string }>({ startQ: "0", endQ: "4" });
+  const activeViewScaleRef = useRef<string>("1");
+  const melodySelectionRef = useRef<{ part: string; staff: string; voice: string }>({
+    part: "",
+    staff: "",
+    voice: "",
+  });
+  melodySelectionRef.current = { part: melodyPart, staff: melodyStaff, voice: melodyVoice };
+  const targetAuditionRoleRef = useRef<AuditionRoleFilter>(targetAuditionRole);
+  targetAuditionRoleRef.current = targetAuditionRole;
+  const sourceAuditionScopeRef = useRef<"all" | "selected">(sourceAuditionScope);
+  sourceAuditionScopeRef.current = sourceAuditionScope;
   const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
+
+  const activeGroup = useMemo(
+    () => arrangementGroups.find((g) => g.groupId === activeGroupId) ?? null,
+    [arrangementGroups, activeGroupId]
+  );
+
+  const sourceStreamInfo = useMemo(
+    () => (sourceScore ? summarizeSourceStreams(sourceScore) : null),
+    [sourceScore]
+  );
+
+  const offGridSourceCount = useMemo(
+    () => (sourceScore ? countOffGridEvents(sourceScore, 4) : 0),
+    [sourceScore]
+  );
 
   const updateHasUnsavedChanges = useCallback((next: boolean) => {
     hasUnsavedChangesRef.current = next;
@@ -279,26 +359,107 @@ export const App: React.FC = () => {
     [timbre, volume, loopEnabled, loopStartQ, loopEndQ]
   );
 
+  const flushActiveSlotToRefs = useCallback(
+    (
+      slot: ActiveViewSlot = activeViewRef.current,
+      groupId: string | null = activeGroupIdRef.current,
+      sess: EditorSession = editorSessionRef.current
+    ): RuntimeArrangementGroup[] => {
+      const currGroups = arrangementGroupsRef.current;
+      if (slot === "target") {
+        boxSessionRef.current = sess;
+        return currGroups;
+      }
+      if (slot === "custom_draft") {
+        customDraftSessionRef.current = sess;
+        setCustomDraftSession(sess);
+        return currGroups;
+      }
+      if ((slot === "sparse" || slot === "flowing") && groupId) {
+        const nextGroups = currGroups.map((g) =>
+          g.groupId === groupId
+            ? {
+                ...g,
+                sessions: { ...g.sessions, [slot]: sess },
+                lastActiveVariant: slot,
+              }
+            : g
+        );
+        arrangementGroupsRef.current = nextGroups;
+        setArrangementGroups(nextGroups);
+        return nextGroups;
+      }
+      return currGroups;
+    },
+    []
+  );
+
   const buildCurrentProjectSnapshot = useCallback((): ProjectV1 | null => {
+    const groups = arrangementGroupsRef.current.map((g) => {
+      if (
+        (activeViewRef.current === "sparse" || activeViewRef.current === "flowing") &&
+        g.groupId === activeGroupIdRef.current &&
+        editorSessionRef.current.present
+      ) {
+        return {
+          ...g,
+          sessions: { ...g.sessions, [activeViewRef.current]: editorSessionRef.current },
+          lastActiveVariant: activeViewRef.current,
+        };
+      }
+      return g;
+    });
+    const customSess =
+      activeViewRef.current === "custom_draft" && editorSessionRef.current.present
+        ? editorSessionRef.current
+        : customDraftSessionRef.current;
+
     const activeRev = targetRevisionRef.current;
-    const scoreToSave = activeRev?.score ?? sourceScore;
+    const grp = groups.find((g) => g.groupId === activeGroupIdRef.current) ?? groups[groups.length - 1] ?? null;
+    const fallbackGroupScore =
+      grp?.sessions[grp.lastActiveVariant]?.present?.score ??
+      grp?.sessions.sparse?.present?.score ??
+      grp?.sessions.flowing?.present?.score ??
+      null;
+    const scoreToSave = activeRev?.score ?? fallbackGroupScore ?? sourceScoreRef.current;
     if (!scoreToSave) return null;
+
     const srcSnap: ProjectSourceV1 | null =
-      projectMode !== "manual" && sourceScore && sourceFilename && sourceKind
+      projectMode !== "manual" && sourceScoreRef.current && sourceFilename && sourceKind
         ? {
             filename: sourceFilename,
             kind: sourceKind,
-            score: sourceScore,
+            score: sourceScoreRef.current,
           }
         : null;
+
+    const activeVariantsRecord: Record<string, ScoreWire> = {};
+    if (grp) {
+      const sp = grp.sessions.sparse?.present?.score ?? grp.snapshots.sparse;
+      const fl = grp.sessions.flowing?.present?.score ?? grp.snapshots.flowing;
+      if (sp) activeVariantsRecord.sparse = sp;
+      if (fl) activeVariantsRecord.flowing = fl;
+    } else if (projectMode !== "manual") {
+      Object.assign(activeVariantsRecord, initialVariants);
+    }
+
+    const activeVarKey =
+      activeViewRef.current === "custom_draft"
+        ? "custom_draft"
+        : activeViewRef.current === "sparse" || activeViewRef.current === "flowing"
+          ? activeViewRef.current
+          : grp?.lastActiveVariant ?? null;
+
     return buildProjectSnapshot({
       projectId,
       title: projectTitle,
       mode: projectMode,
       source: srcSnap,
-      variants: projectMode === "manual" ? {} : initialVariants,
+      variants: projectMode === "manual" ? {} : activeVariantsRecord,
       activeScore: scoreToSave,
       melodyPart,
+      ...(melodyStaff ? { melodyStaff } : {}),
+      ...(melodyVoice ? { melodyVoice } : {}),
       arrangeSelection,
       previewSettings: {
         timbre,
@@ -307,16 +468,22 @@ export const App: React.FC = () => {
         loopStartQ,
         loopEndQ,
       },
+      arrangementGroups: projectMode === "manual" ? undefined : serializeGroupsForProject(groups),
+      activeGroupId: grp?.groupId ?? activeGroupIdRef.current,
+      activeVariantKey: activeVarKey,
+      customDraft: customSess?.present?.score ?? null,
+      quantizedSource: quantizedSourceRef.current,
     });
   }, [
     projectId,
     projectTitle,
     projectMode,
-    sourceScore,
     sourceFilename,
     sourceKind,
     initialVariants,
     melodyPart,
+    melodyStaff,
+    melodyVoice,
     arrangeSelection,
     timbre,
     volume,
@@ -410,6 +577,159 @@ export const App: React.FC = () => {
     []
   );
 
+  const applyAuditionFilterForSlot = useCallback(
+    async (
+      slot: ActiveViewSlot,
+      targetRole: AuditionRoleFilter = targetAuditionRoleRef.current,
+      sourceScope: "all" | "selected" = sourceAuditionScopeRef.current,
+      sel = melodySelectionRef.current,
+      srcScore = sourceScoreRef.current
+    ) => {
+      const player = playerRef.current;
+      if (!player) return;
+      if (slot === "source") {
+        if (sourceScope === "selected" && srcScore) {
+          const ids = filterSourceEventsForSelection(srcScore, {
+            part: sel.part || undefined,
+            staff: sel.staff || undefined,
+            voice: sel.voice || undefined,
+          });
+          await player.setAuditionFilter("all", ids);
+        } else {
+          await player.setAuditionFilter("all", null);
+        }
+        return;
+      }
+      if (slot === "sparse" || slot === "flowing") {
+        await player.setAuditionFilter(targetRole, null);
+        return;
+      }
+      await player.setAuditionFilter("all", null);
+    },
+    []
+  );
+
+  const switchViewSlot = useCallback(
+    async (
+      nextSlot: ActiveViewSlot,
+      options?: {
+        nextGroupId?: string | null;
+        overrideGroups?: RuntimeArrangementGroup[];
+        overrideCustomSession?: EditorSession | null;
+        skipFlush?: boolean;
+        resetAnchorToZero?: boolean;
+      }
+    ) => {
+      const wasPlaying = playerRef.current?.isPlayingOrPending() ?? false;
+      if (wasPlaying) {
+        playerRef.current?.pause();
+      }
+
+      const groupsAfterFlush = options?.skipFlush
+        ? (options.overrideGroups ?? arrangementGroupsRef.current)
+        : flushActiveSlotToRefs(activeViewRef.current, activeGroupIdRef.current, editorSessionRef.current);
+
+      const resolvedGroupId =
+        options?.nextGroupId !== undefined ? options.nextGroupId : activeGroupIdRef.current;
+      const targetGroup = groupsAfterFlush.find((g) => g.groupId === resolvedGroupId) ?? null;
+
+      let nextSession: EditorSession = createEditorSession(null);
+      if (nextSlot === "source") {
+        nextSession = createEditorSession(null);
+      } else if (nextSlot === "target") {
+        nextSession = boxSessionRef.current ?? createEditorSession(null);
+      } else if (nextSlot === "custom_draft") {
+        nextSession = options?.overrideCustomSession ?? customDraftSessionRef.current ?? createEditorSession(null);
+      } else if (nextSlot === "sparse" || nextSlot === "flowing") {
+        nextSession = targetGroup?.sessions[nextSlot] ?? createEditorSession(null);
+      }
+
+      const nextScale =
+        nextSlot === "sparse" || nextSlot === "flowing"
+          ? String(targetGroup?.selected?.time_scale ?? "1")
+          : "1";
+
+      activeViewRef.current = nextSlot;
+      setActiveView(nextSlot);
+      if (resolvedGroupId !== activeGroupIdRef.current) {
+        activeGroupIdRef.current = resolvedGroupId;
+        setActiveGroupId(resolvedGroupId);
+      }
+
+      if (nextSlot === "sparse" || nextSlot === "flowing") {
+        if (targetGroup && targetGroup.lastActiveVariant !== nextSlot) {
+          const updated = groupsAfterFlush.map((g) =>
+            g.groupId === targetGroup.groupId ? { ...g, lastActiveVariant: nextSlot } : g
+          );
+          arrangementGroupsRef.current = updated;
+          setArrangementGroups(updated);
+        }
+      }
+
+      const nextRev = nextSession.present;
+      ownershipRef.current = {
+        ...ownershipRef.current,
+        revisionId: nextRev?.revisionId ?? null,
+      };
+      editorSessionRef.current = nextSession;
+      targetRevisionRef.current = nextRev;
+      setEditorSession(nextSession);
+      setSelectedIds((prev) => {
+        const score = nextRev?.score ?? sourceScoreRef.current;
+        if (!score) return [];
+        const valid = prev.filter((id) => score.events.some((ev) => ev.id === id));
+        return valid.length > 0 ? valid : score.events[0] ? [score.events[0].id] : [];
+      });
+
+      const nextScore = nextRev?.score ?? sourceScoreRef.current;
+      activeViewScaleRef.current = nextScale;
+
+      if (options?.resetAnchorToZero) {
+        sourceAnchorQRef.current = "0";
+      }
+      const mappedQStr = mapSourcePosition(sourceAnchorQRef.current, nextScale);
+      const totalNum = nextScore ? Math.max(0, fractionToNumber(parseFraction(nextScore.total_q))) : 4;
+      const mappedQNum = Math.max(0, Math.min(totalNum, fractionToNumber(parseFraction(mappedQStr))));
+      const mappedSec = nextScore ? quarterToSeconds(mappedQNum, nextScore.tempos) : 0;
+
+      const mappedLoop = mapLoopRangeToTarget(
+        sourceLoopRangeRef.current.startQ,
+        sourceLoopRangeRef.current.endQ,
+        nextScale
+      );
+      const nextLoopStartNum = Math.max(0, fractionToNumber(parseFraction(mappedLoop.startQ)));
+      const nextLoopEndNum = Math.max(nextLoopStartNum, fractionToNumber(parseFraction(mappedLoop.endQ)));
+      setLoopStartQ(nextLoopStartNum);
+      setLoopEndQ(nextLoopEndNum);
+      playerRef.current?.setLoop(loopEnabled, nextLoopStartNum, nextLoopEndNum);
+
+      await applyAuditionFilterForSlot(
+        nextSlot,
+        targetAuditionRoleRef.current,
+        sourceAuditionScopeRef.current,
+        melodySelectionRef.current,
+        sourceScoreRef.current
+      );
+
+      playheadSource.set(mappedQNum);
+      setPlayheadQ(mappedQNum);
+      setPlayheadSec(mappedSec);
+      if (nextScore && playerRef.current) {
+        playerRef.current.updateScoreMetadata(nextScore);
+        if (wasPlaying) {
+          void playerRef.current.playScoreFrom(nextScore, mappedQNum);
+        } else {
+          playerRef.current.seekQuarter(nextScore, mappedQNum);
+        }
+      }
+
+      if (nextRev && (nextRev.validation.status === "idle" || nextRev.validation.status === "stale")) {
+        void validateRevisionOwned(nextRev, ownershipRef.current.contextEpoch);
+      }
+    },
+    [applyAuditionFilterForSlot, flushActiveSlotToRefs, loopEnabled, playheadSource, validateRevisionOwned]
+  );
+
   const activateProject = useCallback(
     (project: ProjectV1, markClean = true) => {
       const newEpoch = ownershipRef.current.contextEpoch + 1;
@@ -420,6 +740,9 @@ export const App: React.FC = () => {
       setGlobalError(null);
       setEditorNotice(null);
       setPendingAction(null);
+      setPendingInitialBpmPrompt(null);
+      setQuantizePreview(null);
+      setInfeasibleInfo(null);
       setImportingSeq(null);
       setArrangeBusy(null);
       setRevActionBusy(null);
@@ -431,6 +754,8 @@ export const App: React.FC = () => {
       setProjectTitle(project.title);
       setProjectMode(project.mode);
       setInitialVariants(project.variants ?? {});
+      setExplicitTranspose("");
+      setExplicitTimeScale("");
 
       if (project.source) {
         setSourceFilename(project.source.filename);
@@ -442,10 +767,80 @@ export const App: React.FC = () => {
         updateSourceScore(null);
       }
 
-      setMelodyPart(project.active_revision.melody_part ?? "");
+      const qs = project.quantized_source ?? null;
+      quantizedSourceRef.current = qs;
+      setQuantizedSource(qs);
+
+      const mPart = project.active_revision.melody_part ?? "";
+      const mStaff = project.active_revision.melody_staff ?? project.active_revision.arrange_selection?.melodyStaff ?? "";
+      const mVoice = project.active_revision.melody_voice ?? project.active_revision.arrange_selection?.melodyVoice ?? "";
+      setMelodyPart(mPart);
+      setMelodyStaff(mStaff);
+      setMelodyVoice(mVoice);
+      melodySelectionRef.current = { part: mPart, staff: mStaff, voice: mVoice };
       setArrangeSelection(project.active_revision.arrange_selection ?? null);
 
+      const groups = hydrateGroupsFromProject(
+        project.arrangement_groups,
+        project.variants,
+        project.active_revision.arrange_selection
+      );
+      if (!project.arrangement_groups?.length && project.mode === "arranged" && groups.length === 1) {
+        const legacyRev = createRevisionState(project.active_revision.score, "stale");
+        groups[0].sessions.sparse = createEditorSession(legacyRev);
+      }
+      arrangementGroupsRef.current = groups;
+      setArrangementGroups(groups);
+
+      const customSess = project.custom_draft
+        ? createEditorSession(createRevisionState(project.custom_draft, "stale"))
+        : null;
+      customDraftSessionRef.current = customSess;
+      setCustomDraftSession(customSess);
+
+      let initialSlot: ActiveViewSlot = "target";
+      let chosenGroupId: string | null = null;
+      let initialSess: EditorSession;
+      if (project.mode === "manual" || project.mode === "draft_import" || (groups.length === 0 && !customSess)) {
+        const freshRev = createRevisionState(project.active_revision.score, "stale");
+        initialSess = createEditorSession(freshRev);
+        boxSessionRef.current = initialSess;
+        initialSlot = "target";
+      } else if (project.active_variant_key === "custom_draft" && customSess) {
+        initialSess = customSess;
+        chosenGroupId = project.active_group_id ?? groups[groups.length - 1]?.groupId ?? null;
+        initialSlot = "custom_draft";
+      } else {
+        const targetGrp =
+          groups.find((g) => g.groupId === project.active_group_id) ?? groups[groups.length - 1] ?? null;
+        chosenGroupId = targetGrp?.groupId ?? null;
+        const preferFlowing =
+          project.active_variant_key === "flowing" || targetGrp?.lastActiveVariant === "flowing";
+        const chosenSlot = preferFlowing && targetGrp?.sessions.flowing ? "flowing" : "sparse";
+        initialSlot = chosenSlot;
+        initialSess = targetGrp?.sessions[chosenSlot] ?? createEditorSession(createRevisionState(project.active_revision.score, "stale"));
+        boxSessionRef.current = null;
+      }
+
+      activeGroupIdRef.current = chosenGroupId;
+      setActiveGroupId(chosenGroupId);
+      activeViewRef.current = initialSlot;
+      setActiveView(initialSlot);
+
+      const activeGrpObj = groups.find((g) => g.groupId === chosenGroupId) ?? null;
+      const initialScale =
+        initialSlot === "sparse" || initialSlot === "flowing"
+          ? String(activeGrpObj?.selected?.time_scale ?? "1")
+          : "1";
+      activeViewScaleRef.current = initialScale;
+      sourceAnchorQRef.current = "0";
+
       const ps = project.preview_settings;
+      sourceLoopRangeRef.current = mapLoopRangeToSource(
+        formatFraction(numberToFraction(ps.loopStartQ, 480)),
+        formatFraction(numberToFraction(ps.loopEndQ, 480)),
+        initialScale
+      );
       setTimbre(ps.timbre);
       setVolume(ps.volume);
       setLoopEnabled(ps.loopEnabled);
@@ -457,19 +852,16 @@ export const App: React.FC = () => {
         playerRef.current.setLoop(ps.loopEnabled, ps.loopStartQ, ps.loopEndQ);
       }
 
-      // Always mint fresh runtime revision ID and mark stale -> re-run rules on server
-      const freshRev = createRevisionState(project.active_revision.score, "stale");
-      const freshSession = createEditorSession(freshRev);
+      const freshRev = initialSess.present!;
       ownershipRef.current = {
         contextEpoch: newEpoch,
         importSeq: nextImportSeq,
         arrangeSeq: nextArrangeSeq,
         revisionId: freshRev.revisionId,
       };
-      editorSessionRef.current = freshSession;
+      editorSessionRef.current = initialSess;
       targetRevisionRef.current = freshRev;
-      setEditorSession(freshSession);
-      setActiveView("target");
+      setEditorSession(initialSess);
       setSelectedIds(freshRev.score.events[0] ? [freshRev.score.events[0].id] : []);
       setPlayheadQ(0);
       setPlayheadSec(0);
@@ -477,10 +869,10 @@ export const App: React.FC = () => {
       updateHasUnsavedChanges(!markClean);
       setBpmDraft(freshRev.score.tempos[0]?.quarter_bpm ?? "120");
       playerRef.current?.updateScoreMetadata(freshRev.score);
-
+      void applyAuditionFilterForSlot(initialSlot);
       void validateRevisionOwned(freshRev, newEpoch);
     },
-    [playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
+    [applyAuditionFilterForSlot, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
   useEffect(() => {
@@ -497,6 +889,14 @@ export const App: React.FC = () => {
         playheadSource.set(q);
         setPlayheadQ(q);
         setPlayheadSec(sec);
+        try {
+          sourceAnchorQRef.current = mapTargetToSourcePosition(
+            formatFraction(numberToFraction(q, 480)),
+            activeViewScaleRef.current
+          );
+        } catch {
+          // Ignore defensive mapping edge errors
+        }
       },
       onPlayingChange: (nextPlaying) => setPlaying(nextPlaying),
       onSignalStats: (stats) => setSignalStats(stats),
@@ -583,6 +983,26 @@ export const App: React.FC = () => {
       editorSessionRef.current = nextSession;
       targetRevisionRef.current = present;
       setEditorSession(nextSession);
+
+      // Keep corresponding W3 slot / custom draft synchronized in memory
+      if (
+        (activeViewRef.current === "sparse" || activeViewRef.current === "flowing") &&
+        activeGroupIdRef.current
+      ) {
+        const nextGroups = arrangementGroupsRef.current.map((g) =>
+          g.groupId === activeGroupIdRef.current
+            ? { ...g, sessions: { ...g.sessions, [activeViewRef.current]: nextSession } }
+            : g
+        );
+        arrangementGroupsRef.current = nextGroups;
+        setArrangementGroups(nextGroups);
+      } else if (activeViewRef.current === "custom_draft") {
+        customDraftSessionRef.current = nextSession;
+        setCustomDraftSession(nextSession);
+      } else if (activeViewRef.current === "target") {
+        boxSessionRef.current = nextSession;
+      }
+
       playerRef.current?.updateScoreMetadata(present.score);
       updateHasUnsavedChanges(true);
       setEditorNotice(null);
@@ -606,6 +1026,9 @@ export const App: React.FC = () => {
     setGlobalError(null);
     setEditorNotice("已创建空白 4/4（120 BPM）八音盒工程。");
     setPendingAction(null);
+    setPendingInitialBpmPrompt(null);
+    setQuantizePreview(null);
+    setInfeasibleInfo(null);
     setImportingSeq(null);
     setArrangeBusy(null);
     setRevActionBusy(null);
@@ -618,10 +1041,24 @@ export const App: React.FC = () => {
     setProjectTitle("未命名八音盒作品");
     setProjectMode("manual");
     setInitialVariants({});
+    arrangementGroupsRef.current = [];
+    setArrangementGroups([]);
+    activeGroupIdRef.current = null;
+    setActiveGroupId(null);
+    customDraftSessionRef.current = null;
+    setCustomDraftSession(null);
+    boxSessionRef.current = session;
+    quantizedSourceRef.current = null;
+    setQuantizedSource(null);
+
     setSourceFilename(null);
     setSourceKind(null);
     updateSourceScore(null);
     setMelodyPart("");
+    setMelodyStaff("");
+    setMelodyVoice("");
+    setExplicitTranspose("");
+    setExplicitTimeScale("");
 
     ownershipRef.current = {
       contextEpoch: newEpoch,
@@ -632,7 +1069,11 @@ export const App: React.FC = () => {
     editorSessionRef.current = session;
     targetRevisionRef.current = revState;
     setEditorSession(session);
+    activeViewRef.current = "target";
     setActiveView("target");
+    activeViewScaleRef.current = "1";
+    sourceAnchorQRef.current = "0";
+    sourceLoopRangeRef.current = { startQ: "0", endQ: "4" };
     setSelectedIds([]);
     setPlayheadQ(0);
     setPlayheadSec(0);
@@ -643,7 +1084,8 @@ export const App: React.FC = () => {
     setBpmDraft("120");
     updateHasUnsavedChanges(false);
     playerRef.current?.updateScoreMetadata(blank);
-  }, [loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore]);
+    void applyAuditionFilterForSlot("target");
+  }, [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore]);
 
   const commitImportedScore = useCallback(
     async (params: {
@@ -661,16 +1103,40 @@ export const App: React.FC = () => {
       playerRef.current?.stop();
       setGlobalError(null);
       setEditorNotice(null);
+      setPendingInitialBpmPrompt(null);
+      setQuantizePreview(null);
+      setInfeasibleInfo(null);
       setArrangeBusy(null);
       setRevActionBusy(null);
       setArrangeSelection(null);
       setProjectId(makeProjectId());
       setProjectTitle(cleanFilenameOnly(fileName, "未命名八音盒作品").replace(/\.[^.]+$/, "") || "未命名八音盒作品");
       setInitialVariants({});
+      arrangementGroupsRef.current = [];
+      setArrangementGroups([]);
+      activeGroupIdRef.current = null;
+      setActiveGroupId(null);
+      customDraftSessionRef.current = null;
+      setCustomDraftSession(null);
+      quantizedSourceRef.current = null;
+      setQuantizedSource(null);
+
       setSourceFilename(fileName);
       setSourceKind(kind);
       updateSourceScore(imported);
       setMelodyPart("");
+      setMelodyStaff("");
+      setMelodyVoice("");
+      setExplicitTranspose("");
+      setExplicitTimeScale("");
+      melodySelectionRef.current = { part: "", staff: "", voice: "" };
+      setTargetAuditionRole("all");
+      targetAuditionRoleRef.current = "all";
+      setSourceAuditionScope("all");
+      sourceAuditionScopeRef.current = "all";
+
+      activeViewScaleRef.current = "1";
+      sourceAnchorQRef.current = "0";
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
@@ -678,14 +1144,20 @@ export const App: React.FC = () => {
       updateHasUnsavedChanges(false);
 
       const defaultLoopEnd = Math.min(4, Math.max(1, fractionToNumber(parseFraction(imported.total_q))));
+      sourceLoopRangeRef.current = {
+        startQ: "0",
+        endQ: formatFraction(numberToFraction(defaultLoopEnd, 480)),
+      };
       setLoopStartQ(0);
       setLoopEndQ(defaultLoopEnd);
       playerRef.current?.setLoop(loopEnabled, 0, defaultLoopEnd);
 
-      const openDirectAsDraft = openMode === "box_draft" || kind === "musicxml";
+      // Strictly separate "打开盒谱" (box_draft -> direct editable draft) from "导入钢琴谱" (auto_piano -> read-only source)
+      const openDirectAsDraft = openMode === "box_draft";
       if (openDirectAsDraft) {
         const revState = createRevisionState(imported, "stale");
         const session = createEditorSession(revState);
+        boxSessionRef.current = session;
         ownershipRef.current = {
           contextEpoch: newEpoch,
           importSeq: myImportSeq,
@@ -696,16 +1168,17 @@ export const App: React.FC = () => {
         targetRevisionRef.current = revState;
         setProjectMode("draft_import");
         setEditorSession(session);
+        activeViewRef.current = "target";
         setActiveView("target");
         setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
         setArrangeStatusMsg(
-          openMode === "box_draft"
-            ? "已作为可编辑盒谱草稿打开（保留原音及越界音；导出前仍须通过机芯校验）。"
-            : null
+          "已作为可编辑盒谱草稿打开（保留原音及越界音；导出前仍须通过机芯校验）。"
         );
         playerRef.current?.updateScoreMetadata(imported);
+        await applyAuditionFilterForSlot("target");
         await validateRevisionOwned(revState, newEpoch);
       } else {
+        boxSessionRef.current = null;
         const emptySess = createEditorSession(null);
         ownershipRef.current = {
           contextEpoch: newEpoch,
@@ -717,14 +1190,17 @@ export const App: React.FC = () => {
         targetRevisionRef.current = null;
         setProjectMode("arranged");
         setEditorSession(emptySess);
+        activeViewRef.current = "source";
         setActiveView("source");
         setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
         setArrangeStatusMsg(
-          "已导入原始 MIDI（只读参考，不受 30 音机芯规则拦截）。请点击「生成简洁版」完成改编。"
+          "已作为只读钢琴源谱导入（可超 30 音和 100–220 BPM）。试听并选择主旋律来源后，点击「生成简洁 / 流动两版」。"
         );
+        playerRef.current?.updateScoreMetadata(imported);
+        await applyAuditionFilterForSlot("source", "all", "all", { part: "", staff: "", voice: "" }, imported);
       }
     },
-    [loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
+    [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
   const handleSaveProjectDownload = useCallback(() => {
@@ -747,27 +1223,22 @@ export const App: React.FC = () => {
     executeBlankNewScore();
   };
 
-  const handleUploadWithMode = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-    openMode: "auto_piano" | "box_draft"
+  const executeOwnedUpload = async (
+    file: File,
+    openMode: "auto_piano" | "box_draft",
+    myImportSeq: number,
+    initialBpm?: string
   ) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-
-    userInteractedRef.current = true;
-    const myImportSeq = claimImportOwnership();
-    setGlobalError(null);
-
     try {
       const lower = file.name.toLowerCase();
       const kind: "midi" | "musicxml" =
         lower.endsWith(".mid") || lower.endsWith(".midi") ? "midi" : "musicxml";
-      const res = await importScoreFile(file);
+      const res = await importScoreFile(file, initialBpm);
       if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
         return;
       }
 
+      setPendingInitialBpmPrompt(null);
       if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
         setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
         setPendingAction({
@@ -791,14 +1262,55 @@ export const App: React.FC = () => {
         return;
       }
       if (err instanceof ApiError) {
+        const missingTempoIssue = err.issues.find((iss) => iss.code === "missing_initial_tempo");
+        if (missingTempoIssue) {
+          const partTxt = missingTempoIssue.part ? `part=${String(missingTempoIssue.part)}` : "";
+          const measTxt = missingTempoIssue.measure ? `measure=${String(missingTempoIssue.measure)}` : "";
+          const locMsg = [partTxt, measTxt].filter(Boolean).join(", ") || "onset=0q";
+          setPendingInitialBpmPrompt({
+            file,
+            openMode,
+            locationMsg: locMsg,
+            bpmDraft: "120",
+            importSeq: myImportSeq,
+          });
+        } else {
+          setPendingInitialBpmPrompt(null);
+        }
         const detail = err.issues.length > 0 ? ` (${err.issues[0].message})` : "";
         setGlobalError(`导入失败 [${err.code}]: ${err.message}${detail}`);
       } else {
+        setPendingInitialBpmPrompt(null);
         setGlobalError(`导入失败: ${String(err)}`);
       }
     } finally {
       setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
     }
+  };
+
+  const handleUploadWithMode = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    openMode: "auto_piano" | "box_draft"
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    userInteractedRef.current = true;
+    const myImportSeq = claimImportOwnership();
+    setGlobalError(null);
+    setPendingInitialBpmPrompt(null);
+    await executeOwnedUpload(file, openMode, myImportSeq);
+  };
+
+  const handleRetryWithInitialBpm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const promptState = pendingInitialBpmPrompt;
+    if (!promptState) return;
+    userInteractedRef.current = true;
+    const myImportSeq = claimImportOwnership();
+    setGlobalError(null);
+    await executeOwnedUpload(promptState.file, promptState.openMode, myImportSeq, promptState.bpmDraft);
   };
 
   const handleOpenProjectFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -859,7 +1371,8 @@ export const App: React.FC = () => {
   const handleArrangeSparse = async () => {
     if (!sourceScore) return;
     userInteractedRef.current = true;
-    const requestedSource = sourceScore;
+    const usingQuantized = quantizedSourceRef.current !== null;
+    const requestedSource = quantizedSourceRef.current?.score ?? sourceScore;
     const myArrangeSeq = ownershipRef.current.arrangeSeq + 1;
     ownershipRef.current = {
       ...ownershipRef.current,
@@ -872,72 +1385,141 @@ export const App: React.FC = () => {
       targetRevisionId: ownershipRef.current.revisionId,
     };
 
-    playerRef.current?.stop();
+    const reqOptions: {
+      texture: "both";
+      melody_part?: string;
+      melody_staff?: string;
+      melody_voice?: string;
+      transpose?: number;
+      time_scale?: string;
+    } = { texture: "both" };
+    if (melodyPart) reqOptions.melody_part = melodyPart;
+    if (melodyStaff) reqOptions.melody_staff = melodyStaff;
+    if (melodyVoice) reqOptions.melody_voice = melodyVoice;
+    if (explicitTranspose !== "") reqOptions.transpose = Number(explicitTranspose);
+    if (explicitTimeScale !== "") reqOptions.time_scale = explicitTimeScale;
+
     setGlobalError(null);
+    setInfeasibleInfo(null);
     setArrangeBusy(token);
     try {
-      const options: { texture: "sparse"; melody_part?: string } = { texture: "sparse" };
-      if (melodyPart) options.melody_part = melodyPart;
-      const res = await arrangeSparse(requestedSource, options);
+      const res = await arrangeScoreRequest(requestedSource, reqOptions);
       if (!isOwnedArrange(ownershipRef.current, token)) {
         return;
       }
 
       const selectedCand = res.candidates?.selected;
-      if (res.status !== "ok" || !res.variants.sparse) {
-        setArrangeSelection(null);
-        const reason =
-          !Array.isArray(res.changes) && res.changes?.reason
-            ? ` (${String(res.changes.reason)})`
-            : "";
+      if (res.status !== "ok" || (!res.variants.sparse && !res.variants.flowing)) {
+        const changesObj = (!Array.isArray(res.changes) ? res.changes : {}) as Record<string, unknown>;
+        const reason = String(
+          changesObj.reason ?? "未找到同时满足 30 音音域、100–220 BPM 与同音 ≥1q 的可行方案。"
+        );
+        const conflictLocations = Array.isArray(changesObj.conflict_locations)
+          ? (changesObj.conflict_locations as Array<Record<string, unknown>>)
+          : [];
+        const conflicts = Array.isArray(changesObj.conflicts)
+          ? (changesObj.conflicts as Array<Record<string, unknown>>)
+          : [];
+        setInfeasibleInfo({
+          reason,
+          selection: { part: melodyPart, staff: melodyStaff, voice: melodyVoice },
+          conflictLocations,
+          conflicts,
+          sourceSnapshot: requestedSource,
+        });
         setArrangeStatusMsg(
-          `真实输入无可行改编解（未生成可导出目标谱）${reason}。可尝试切换主旋律声部或检查音域/速度。`
+          `真实输入无可行改编解（未生成合格目标谱；原有改稿已保留）：${reason}`
         );
         return;
       }
 
-      playerRef.current?.stop();
-      const sparseScore = res.variants.sparse;
+      const flushedGroups = flushActiveSlotToRefs(
+        activeViewRef.current,
+        activeGroupIdRef.current,
+        editorSessionRef.current
+      );
+      const newGroup = createRuntimeGroupFromArrangeResponse({
+        index: flushedGroups.length + 1,
+        res,
+        requestOptions: {
+          ...reqOptions,
+          used_quantized: usingQuantized,
+        },
+      });
+      const nextGroups = [...flushedGroups, newGroup];
+      arrangementGroupsRef.current = nextGroups;
+      setArrangementGroups(nextGroups);
+      activeGroupIdRef.current = newGroup.groupId;
+      setActiveGroupId(newGroup.groupId);
+
+      const primarySlot: ActiveViewSlot = newGroup.sessions.sparse ? "sparse" : "flowing";
+      const primaryScore = newGroup.snapshots.sparse ?? newGroup.snapshots.flowing!;
       const tr = Number(selectedCand?.transpose_semitones ?? 0);
       const scale = String(selectedCand?.time_scale ?? "1");
       const chosenPart = String(res.candidates?.melody_part ?? melodyPart ?? "");
-      setProjectMode("arranged");
-      setInitialVariants({ sparse: sparseScore });
-      setArrangeSelection({ transpose: tr, timeScale: scale, melodyPart: chosenPart });
 
-      const revState = createRevisionState(sparseScore, "stale");
-      const session = createEditorSession(revState);
-      ownershipRef.current = {
-        ...ownershipRef.current,
-        revisionId: revState.revisionId,
-      };
-      editorSessionRef.current = session;
-      targetRevisionRef.current = revState;
-      setEditorSession(session);
-      setActiveView("target");
-      setSelectedIds(sparseScore.events[0] ? [sparseScore.events[0].id] : []);
-      setPlayheadQ(0);
-      setPlayheadSec(0);
-      playheadSource.set(0);
+      setProjectMode("arranged");
+      setInitialVariants(res.variants);
+      setArrangeSelection({
+        transpose: tr,
+        timeScale: scale,
+        melodyPart: chosenPart,
+        ...(res.candidates?.melody_staff ? { melodyStaff: String(res.candidates.melody_staff) } : {}),
+        ...(res.candidates?.melody_voice ? { melodyVoice: String(res.candidates.melody_voice) } : {}),
+      });
       updateHasUnsavedChanges(true);
       setArrangeStatusMsg(
-        `已生成简洁版：主旋律=${chosenPart || "auto"}, transpose=${tr}, time_scale=${scale}, 击音=${sparseScore.event_count}`
+        `已生成简洁版 / 流动版（${newGroup.label}）：主旋律=${chosenPart || "auto"}, transpose=${tr}, time_scale=${scale}, 击音=${primaryScore.event_count}`
       );
       setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
 
-      await validateRevisionOwned(revState, token.contextEpoch);
+      await switchViewSlot(primarySlot, {
+        nextGroupId: newGroup.groupId,
+        overrideGroups: nextGroups,
+        skipFlush: true,
+        resetAnchorToZero: true,
+      });
     } catch (err) {
       if (!isOwnedArrange(ownershipRef.current, token)) {
         return;
       }
       if (err instanceof ApiError) {
-        setGlobalError(`改编失败 [${err.code}]: ${err.message}`);
+        const detail = err.issues.length > 0 ? ` (${err.issues[0].message ?? JSON.stringify(err.issues[0])})` : "";
+        setGlobalError(`改编失败 [${err.code}]: ${err.message}${detail}`);
       } else {
         setGlobalError(`改编失败: ${String(err)}`);
       }
     } finally {
       setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
     }
+  };
+
+  const handleCopySourceAsDraft = async () => {
+    if (!sourceScore) return;
+    userInteractedRef.current = true;
+    const baseSource = sourceScore;
+    const sel = infeasibleInfo?.selection ?? {
+      part: melodyPart,
+      staff: melodyStaff,
+      voice: melodyVoice,
+    };
+    const draftScore = buildUnverifiedDraftFromSource(baseSource, sel);
+    const revState = createRevisionState(draftScore, "stale");
+    const draftSession = createEditorSession(revState);
+
+    // Flush existing active slot so any earlier group edits remain untouched!
+    flushActiveSlotToRefs(activeViewRef.current, activeGroupIdRef.current, editorSessionRef.current);
+    customDraftSessionRef.current = draftSession;
+    setCustomDraftSession(draftSession);
+    setProjectMode("arranged");
+    updateHasUnsavedChanges(true);
+    setEditorNotice("已复制所选源声部为未校验草稿（保留原有改稿；可试听修改，成品导出将按机芯规则拦截）。");
+
+    await switchViewSlot("custom_draft", {
+      overrideCustomSession: draftSession,
+      skipFlush: true,
+      resetAnchorToZero: true,
+    });
   };
 
   const handleEditNote = useCallback(
@@ -1188,17 +1770,27 @@ export const App: React.FC = () => {
     if (playing) {
       playerRef.current.pause();
     } else {
+      await applyAuditionFilterForSlot(activeViewRef.current);
       await playerRef.current.playScoreFrom(displayedScore, playheadQ);
     }
   };
 
   const handleStop = () => {
+    sourceAnchorQRef.current = "0";
     playerRef.current?.stop();
   };
 
   const handleSeek = (q: number) => {
     if (!displayedScore) return;
     const clamped = Math.max(0, Math.min(totalQNum, q));
+    try {
+      sourceAnchorQRef.current = mapTargetToSourcePosition(
+        formatFraction(numberToFraction(clamped, 480)),
+        activeViewScaleRef.current
+      );
+    } catch {
+      // Ignore transient fraction edge
+    }
     playheadSource.set(clamped);
     setPlayheadQ(clamped);
     setPlayheadSec(quarterToSeconds(clamped, displayedScore.tempos));
@@ -1222,10 +1814,37 @@ export const App: React.FC = () => {
     userInteractedRef.current = true;
     const safeStart = Math.max(0, Number.isFinite(nextStartQ) ? nextStartQ : 0);
     const safeEnd = Math.max(safeStart, Number.isFinite(nextEndQ) ? nextEndQ : safeStart);
+    try {
+      sourceLoopRangeRef.current = mapLoopRangeToSource(
+        formatFraction(numberToFraction(safeStart, 480)),
+        formatFraction(numberToFraction(safeEnd, 480)),
+        activeViewScaleRef.current
+      );
+    } catch {
+      // Keep previous source loop range on invalid intermediate parse
+    }
     setLoopEnabled(nextEnabled);
     setLoopStartQ(safeStart);
     setLoopEndQ(safeEnd);
     playerRef.current?.setLoop(nextEnabled, safeStart, safeEnd);
+  };
+
+  const handleAuditionRoleChange = (nextRole: AuditionRoleFilter) => {
+    userInteractedRef.current = true;
+    targetAuditionRoleRef.current = nextRole;
+    setTargetAuditionRole(nextRole);
+    if (activeViewRef.current !== "source") {
+      void applyAuditionFilterForSlot(activeViewRef.current, nextRole, sourceAuditionScopeRef.current);
+    }
+  };
+
+  const handleSourceAuditionScopeChange = (nextScope: "all" | "selected") => {
+    userInteractedRef.current = true;
+    sourceAuditionScopeRef.current = nextScope;
+    setSourceAuditionScope(nextScope);
+    if (activeViewRef.current === "source") {
+      void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, nextScope);
+    }
   };
 
   const jumpToIssue = (issue: IssueWire) => {
@@ -1247,8 +1866,59 @@ export const App: React.FC = () => {
     setScrollTrigger((prev) => ({ q: onset, midi: ev.midi, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const jumpToSourceLocationOnset = (onsetQStr: string, midiVal?: number) => {
+    if (!displayedScore) return;
+    try {
+      const onsetNum = fractionToNumber(parseFraction(onsetQStr));
+      handleSeek(onsetNum);
+      setScrollTrigger((prev) => ({ q: onsetNum, midi: midiVal ?? null, seq: (prev?.seq ?? 0) + 1 }));
+    } catch {
+      // Ignore parse failures
+    }
+  };
+
   const currentIssues: IssueWire[] =
-    targetRevision && activeView === "target" ? targetRevision.validation.issues : [];
+    targetRevision && activeView !== "source" ? targetRevision.validation.issues : [];
+
+  const effectiveStreamPart = sourceScore
+    ? melodyPart || (sourceScore.parts.length === 1 ? sourceScore.parts[0] : (sourceStreamInfo?.estimatedPart ?? ""))
+    : "";
+  const streamsForPart = useMemo(() => {
+    if (!sourceStreamInfo || !effectiveStreamPart) return [];
+    return sourceStreamInfo.streams.filter((s) => s.part === effectiveStreamPart);
+  }, [sourceStreamInfo, effectiveStreamPart]);
+  const availableStavesForPart = useMemo(
+    () => Array.from(new Set(streamsForPart.map((s) => s.staff))).sort(),
+    [streamsForPart]
+  );
+  const availableVoicesForStaff = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          streamsForPart
+            .filter((s) => !melodyStaff || s.staff === melodyStaff)
+            .map((s) => s.voice)
+        )
+      ).sort(),
+    [streamsForPart, melodyStaff]
+  );
+  const selectedSourceMatchCount = useMemo(() => {
+    if (!sourceScore) return 0;
+    return filterSourceEventsForSelection(sourceScore, {
+      part: melodyPart || undefined,
+      staff: melodyStaff || undefined,
+      voice: melodyVoice || undefined,
+    }).size;
+  }, [sourceScore, melodyPart, melodyStaff, melodyVoice]);
+
+  const displayedAnchorInfo = useMemo(() => {
+    if (!sourceScore || !displayedScore) return null;
+    if (activeView === "sparse" || activeView === "flowing") {
+      const scale = String(activeGroup?.selected?.time_scale ?? "1");
+      return { sourceQ: sourceAnchorQRef.current, targetQ: playheadQ.toFixed(2), scale };
+    }
+    return null;
+  }, [sourceScore, displayedScore, activeView, activeGroup, playheadQ]);
 
   return (
     <div className="workbench-shell">
@@ -1256,7 +1926,7 @@ export const App: React.FC = () => {
         <div className="topbar-left">
           <div className="brand-title">
             <span className="brand-mark">30</span>
-            <span>八音盒工作台 · W2</span>
+            <span>八音盒工作台 · W3</span>
           </div>
 
           <button
@@ -1268,11 +1938,11 @@ export const App: React.FC = () => {
             新建
           </button>
 
-          <label className="btn upload-label" title="打开已有 MIDI 或 MusicXML 直接进入可编辑草稿">
+          <label className="btn upload-label" title="打开已有 MIDI / MusicXML / MXL 盒谱直接进入可编辑草稿">
             打开盒谱
             <input
               type="file"
-              accept=".mid,.midi,.musicxml,.xml"
+              accept=".mid,.midi,.musicxml,.xml,.mxl"
               data-testid="open-box-draft-input"
               onChange={(e) => void handleUploadWithMode(e, "box_draft")}
               className="sr-only"
@@ -1281,12 +1951,12 @@ export const App: React.FC = () => {
 
           <label
             className="btn upload-label"
-            title="打开钢琴 MIDI 生成简洁版改编，或打开 MusicXML"
+            title="作为只读源谱导入钢琴 MIDI / MusicXML / MXL，选主旋律后生成简洁与流动两版"
           >
-            导入钢琴 MIDI → 简洁版
+            导入钢琴谱
             <input
               type="file"
-              accept=".mid,.midi,.musicxml,.xml"
+              accept=".mid,.midi,.musicxml,.xml,.mxl"
               data-testid="score-file-input"
               onChange={(e) => void handleUploadWithMode(e, "auto_piano")}
               className="sr-only"
@@ -1507,6 +2177,20 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {pendingInitialBpmPrompt && (
+        <InitialBpmPromptCard
+          filename={pendingInitialBpmPrompt.file.name}
+          locationMsg={pendingInitialBpmPrompt.locationMsg}
+          bpmInput={pendingInitialBpmPrompt.bpmDraft}
+          busy={isImporting}
+          onChangeBpm={(val) =>
+            setPendingInitialBpmPrompt((curr) => (curr ? { ...curr, bpmDraft: val } : curr))
+          }
+          onRetry={(ev) => void handleRetryWithInitialBpm(ev)}
+          onDismiss={() => setPendingInitialBpmPrompt(null)}
+        />
+      )}
+
       {autosaveError && (
         <div
           className="global-banner global-banner--warn"
@@ -1537,7 +2221,7 @@ export const App: React.FC = () => {
             <h2>1. 工程与源谱状态</h2>
             {!sourceScore && !targetRevision && (
               <p className="muted-copy">
-                点击「新建」从空白开始创作，点击「打开盒谱」直接编辑现有盒谱草稿，或点击「导入钢琴 MIDI → 简洁版」运行改编。
+                点击「新建」从空白开始创作，点击「打开盒谱」直接编辑现有盒谱草稿，或点击「导入钢琴谱」导入 MIDI / MusicXML / MXL 生成两版改编。
               </p>
             )}
             {targetRevision && !sourceScore && (
@@ -1577,33 +2261,238 @@ export const App: React.FC = () => {
                   </div>
                 )}
 
+                {offGridSourceCount > 0 && !quantizedSource && (
+                  <div className="warning-box">
+                    检测到 <strong>{offGridSourceCount}</strong> 个偏离 1/4q 网格的演奏音符（原谱未暗改，可先预览量化）。
+                  </div>
+                )}
+
+                {sourceKind === "midi" && (
+                  <div className="quantize-controls">
+                    <button
+                      type="button"
+                      className="btn btn-small full-width"
+                      data-testid="quantize-preview-btn"
+                      onClick={() => setQuantizePreview(previewMidiQuantization(sourceScore, 4))}
+                    >
+                      1/4q 网格量化预览 ({offGridSourceCount} 音偏离网格)
+                    </button>
+                    {quantizedSource && (
+                      <div className="info-box" data-testid="quantized-input-badge">
+                        <div>
+                          已启用 <strong>1/4q 量化输入副本</strong>（修改 {quantizedSource.changed_count} 音，原谱保留原 tick）
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          data-testid="clear-quantized-input-btn"
+                          onClick={() => {
+                            quantizedSourceRef.current = null;
+                            setQuantizedSource(null);
+                          }}
+                        >
+                          改回未量化原谱
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <label className="field-row">
-                  <span>主旋律声部</span>
+                  <span>主旋律 part / 轨</span>
                   <select
                     data-testid="melody-part-select"
                     value={melodyPart}
-                    onChange={(e) => setMelodyPart(e.target.value)}
+                    onChange={(e) => {
+                      const nextPart = e.target.value;
+                      setMelodyPart(nextPart);
+                      setMelodyStaff("");
+                      setMelodyVoice("");
+                      melodySelectionRef.current = { part: nextPart, staff: "", voice: "" };
+                      if (activeViewRef.current === "source") {
+                        void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, sourceAuditionScopeRef.current, {
+                          part: nextPart,
+                          staff: "",
+                          voice: "",
+                        });
+                      }
+                    }}
                   >
-                    <option value="">自动选择</option>
+                    <option value="">
+                      自动估计 ({sourceStreamInfo?.estimatedPart || sourceScore.parts[0] || "auto"})
+                    </option>
                     {sourceScore.parts.map((p) => (
                       <option key={p} value={p}>
-                        {sourceScore.part_names[p] ? `${p} · ${sourceScore.part_names[p]}` : p}
+                        {sourceScore.part_names[p] ? `${p} · ${sourceScore.part_names[p]}` : p} (
+                        {sourceStreamInfo?.partEventCounts[p] ?? 0}音)
                       </option>
                     ))}
                   </select>
                 </label>
 
+                <div className="inline-form">
+                  <label className="field-row">
+                    <span>谱表 staff</span>
+                    <select
+                      data-testid="melody-staff-select"
+                      value={melodyStaff}
+                      onChange={(e) => {
+                        const nextStaff = e.target.value;
+                        const nextPart =
+                          nextStaff && !melodyPart && sourceScore.parts.length > 1
+                            ? effectiveStreamPart
+                            : melodyPart;
+                        if (nextPart !== melodyPart) setMelodyPart(nextPart);
+                        setMelodyStaff(nextStaff);
+                        setMelodyVoice("");
+                        melodySelectionRef.current = { part: nextPart, staff: nextStaff, voice: "" };
+                        if (activeViewRef.current === "source") {
+                          void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, sourceAuditionScopeRef.current, {
+                            part: nextPart,
+                            staff: nextStaff,
+                            voice: "",
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">全部谱表</option>
+                      {availableStavesForPart.map((stf) => {
+                        const cnt = streamsForPart
+                          .filter((s) => s.staff === stf)
+                          .reduce((acc, s) => acc + s.eventCount, 0);
+                        return (
+                          <option key={stf} value={stf}>
+                            Staff {stf} ({cnt}音)
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+
+                  <label className="field-row">
+                    <span>声部 voice</span>
+                    <select
+                      data-testid="melody-voice-select"
+                      value={melodyVoice}
+                      onChange={(e) => {
+                        const nextVoice = e.target.value;
+                        const nextPart =
+                          nextVoice && !melodyPart && sourceScore.parts.length > 1
+                            ? effectiveStreamPart
+                            : melodyPart;
+                        if (nextPart !== melodyPart) setMelodyPart(nextPart);
+                        setMelodyVoice(nextVoice);
+                        melodySelectionRef.current = { part: nextPart, staff: melodyStaff, voice: nextVoice };
+                        if (activeViewRef.current === "source") {
+                          void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, sourceAuditionScopeRef.current, {
+                            part: nextPart,
+                            staff: melodyStaff,
+                            voice: nextVoice,
+                          });
+                        }
+                      }}
+                    >
+                      <option value="">全部声部</option>
+                      {availableVoicesForStaff.map((vc) => {
+                        const cnt = streamsForPart
+                          .filter((s) => (!melodyStaff || s.staff === melodyStaff) && s.voice === vc)
+                          .reduce((acc, s) => acc + s.eventCount, 0);
+                        return (
+                          <option key={vc} value={vc}>
+                            Voice {vc} ({cnt}音)
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="muted-copy">
+                  {melodyPart || melodyStaff || melodyVoice
+                    ? `已指定来源 (${melodyPart || effectiveStreamPart}${melodyStaff ? ` / staff=${melodyStaff}` : ""}${melodyVoice ? ` / voice=${melodyVoice}` : ""}，${selectedSourceMatchCount} 音；同刻多音仍按最高音估计)`
+                    : `当前为自动选择估计（${effectiveStreamPart} · 中位音高最高，${selectedSourceMatchCount} 音；未选音保留至伴奏池）`}
+                </div>
+
+                <div className="inline-form">
+                  <label className="field-row">
+                    <span>移调</span>
+                    <select
+                      data-testid="arrange-transpose-select"
+                      value={explicitTranspose}
+                      onChange={(e) => setExplicitTranspose(e.target.value)}
+                    >
+                      <option value="">自动搜索 (-5..+6)</option>
+                      {Array.from({ length: 25 }, (_, i) => i - 12).map((sem) => (
+                        <option key={sem} value={String(sem)}>
+                          {sem >= 0 ? `+${sem}` : sem} 半音
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="field-row">
+                    <span>时值倍率</span>
+                    <select
+                      data-testid="arrange-timescale-select"
+                      value={explicitTimeScale}
+                      onChange={(e) => setExplicitTimeScale(e.target.value)}
+                    >
+                      <option value="">自动搜索 (1/2x, 1x, 2x)</option>
+                      <option value="1/2">1/2x</option>
+                      <option value="1">1x</option>
+                      <option value="2">2x</option>
+                    </select>
+                  </label>
+                </div>
+
                 <button
                   type="button"
                   className="btn btn-primary full-width"
                   data-testid="arrange-sparse-btn"
-                  disabled={controlsBusy}
+                  disabled={isImporting}
                   onClick={() => void handleArrangeSparse()}
                 >
-                  {isCurrentArrangeBusy ? "改编中…" : "生成简洁版 (sparse)"}
+                  {isCurrentArrangeBusy ? "正在生成简洁 / 流动两版…" : "生成简洁 / 流动两版"}
                 </button>
 
                 {arrangeStatusMsg && <div className="info-box">{arrangeStatusMsg}</div>}
+
+                {infeasibleInfo && (
+                  <div className="warning-box" data-testid="arrange-infeasible-box">
+                    <div>
+                      <strong>无可行改编解（未产生合格导出谱）：</strong>
+                      {infeasibleInfo.reason}
+                    </div>
+                    {infeasibleInfo.conflictLocations.length > 0 && (
+                      <div className="evidence-chips">
+                        {infeasibleInfo.conflictLocations.slice(0, 4).map((loc, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            className="btn btn-small issue-chip-btn"
+                            onClick={() => {
+                              void switchViewSlot("source").then(() => {
+                                if (loc.onset_q) {
+                                  jumpToSourceLocationOnset(String(loc.onset_q), loc.midi ? Number(loc.midi) : undefined);
+                                }
+                              });
+                            }}
+                          >
+                            冲突@{String(loc.onset_q ?? loc.measure ?? idx)}q
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-small full-width"
+                      data-testid="copy-source-as-draft-btn"
+                      onClick={() => void handleCopySourceAsDraft()}
+                    >
+                      复制所选源声部为未校验草稿
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1807,31 +2696,114 @@ export const App: React.FC = () => {
         <main className="roll-stage">
           <div className="stage-toolbar">
             <div className="view-tabs">
-              {targetRevision && (
-                <button
-                  type="button"
-                  className={`tab-btn ${activeView === "target" ? "active" : ""}`}
-                  onClick={() => {
-                    playerRef.current?.stop();
-                    setActiveView("target");
+              {arrangementGroups.length > 0 && (
+                <select
+                  className="group-select"
+                  data-testid="arrangement-group-select"
+                  aria-label="选择生成候选组"
+                  value={activeGroupId ?? ""}
+                  onChange={(e) => {
+                    const gid = e.target.value;
+                    const chosen = arrangementGroups.find((g) => g.groupId === gid);
+                    const nextSlot: ActiveViewSlot = chosen
+                      ? (chosen.sessions[chosen.lastActiveVariant] ? chosen.lastActiveVariant : chosen.sessions.sparse ? "sparse" : "flowing")
+                      : "source";
+                    void switchViewSlot(nextSlot, { nextGroupId: gid });
                   }}
                 >
-                  目标八音盒谱 ({targetRevision.score.event_count} 音 · 可编辑)
+                  {arrangementGroups.map((g) => (
+                    <option key={g.groupId} value={g.groupId}>
+                      {g.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {activeGroup && (activeGroup.sessions.sparse || activeGroup.snapshots.sparse) && (
+                <button
+                  type="button"
+                  data-testid="view-tab-sparse"
+                  className={`tab-btn ${activeView === "sparse" ? "active" : ""}`}
+                  onClick={() => void switchViewSlot("sparse")}
+                >
+                  简洁版 ({activeGroup.sessions.sparse?.present?.score.event_count ?? activeGroup.snapshots.sparse?.event_count ?? 0} 音)
+                </button>
+              )}
+              {activeGroup && (activeGroup.sessions.flowing || activeGroup.snapshots.flowing) && (
+                <button
+                  type="button"
+                  data-testid="view-tab-flowing"
+                  className={`tab-btn ${activeView === "flowing" ? "active" : ""}`}
+                  onClick={() => void switchViewSlot("flowing")}
+                >
+                  流动版 ({activeGroup.sessions.flowing?.present?.score.event_count ?? activeGroup.snapshots.flowing?.event_count ?? 0} 音)
+                </button>
+              )}
+              {customDraftSession?.present && (
+                <button
+                  type="button"
+                  data-testid="view-tab-custom-draft"
+                  className={`tab-btn ${activeView === "custom_draft" ? "active" : ""}`}
+                  onClick={() => void switchViewSlot("custom_draft")}
+                >
+                  未校验草稿 ({customDraftSession.present.score.event_count} 音)
+                </button>
+              )}
+              {(projectMode !== "arranged" || activeView === "target") && (boxSessionRef.current?.present || (activeView === "target" && targetRevision)) && (
+                <button
+                  type="button"
+                  data-testid="view-tab-target"
+                  className={`tab-btn ${activeView === "target" ? "active" : ""}`}
+                  onClick={() => void switchViewSlot("target")}
+                >
+                  目标八音盒谱 ({(activeView === "target" ? targetRevision?.score.event_count : boxSessionRef.current?.present?.score.event_count) ?? 0} 音 · 可编辑)
                 </button>
               )}
               {sourceScore && (
                 <button
                   type="button"
+                  data-testid="view-tab-source"
                   className={`tab-btn ${activeView === "source" ? "active" : ""}`}
-                  onClick={() => {
-                    playerRef.current?.stop();
-                    setActiveView("source");
-                  }}
+                  onClick={() => void switchViewSlot("source")}
                 >
                   原始源谱 ({sourceScore.event_count} 音 · 只读参照)
                 </button>
               )}
             </div>
+
+            {displayedScore && activeView === "source" && (
+              <label className="snap-label" title="只改变源谱预听范围，不改源谱内容">
+                <span>原谱试听</span>
+                <select
+                  data-testid="source-audition-scope-select"
+                  value={sourceAuditionScope}
+                  onChange={(e) => handleSourceAuditionScopeChange(e.target.value as "all" | "selected")}
+                >
+                  <option value="all">全部原谱 ({sourceScore?.event_count ?? 0} 音)</option>
+                  <option value="selected">仅所选主旋律 ({selectedSourceMatchCount} 音)</option>
+                </select>
+              </label>
+            )}
+
+            {displayedScore && (activeView === "sparse" || activeView === "flowing" || activeView === "custom_draft" || activeView === "target") && (
+              <label className="snap-label" title="只过滤试听声部，校验与导出仍包含当前修订全部音符">
+                <span>试听筛选</span>
+                <select
+                  data-testid="audition-role-select"
+                  value={targetAuditionRole}
+                  onChange={(e) => handleAuditionRoleChange(e.target.value as AuditionRoleFilter)}
+                >
+                  <option value="all">合奏（全部）</option>
+                  <option value="melody">只听旋律</option>
+                  <option value="accompaniment">只听伴奏</option>
+                </select>
+              </label>
+            )}
+
+            {displayedAnchorInfo && (
+              <span className="anchor-pill" data-testid="compare-anchor-pill">
+                源 {displayedAnchorInfo.sourceQ}q ↔ 目标 {displayedAnchorInfo.targetQ}q ({displayedAnchorInfo.scale}x)
+              </span>
+            )}
 
             {!isReadOnlyView && (
               <div className="editor-actions-bar">
@@ -1990,7 +2962,7 @@ export const App: React.FC = () => {
 
           {!displayedScore ? (
             <div className="empty-stage">
-              <p>请点击左上角「新建」「打开盒谱」或「导入钢琴 MIDI → 简洁版」开始。</p>
+              <p>请点击左上角「新建」「打开盒谱」或「导入钢琴谱」开始。</p>
             </div>
           ) : (
             <WorkbenchPianoRoll
@@ -2027,6 +2999,16 @@ export const App: React.FC = () => {
         </main>
 
         <aside className="sidebar-right">
+          {activeGroup && (activeView === "sparse" || activeView === "flowing") && (
+            <section className="panel-card">
+              <ArrangeSummaryCard
+                group={activeGroup}
+                activeVariant={activeView}
+                onJumpToOnset={jumpToSourceLocationOnset}
+              />
+            </section>
+          )}
+
           <section className="panel-card">
             <h2>3. 机芯规则与问题定位</h2>
             {!targetRevision ? (
@@ -2140,6 +3122,27 @@ export const App: React.FC = () => {
           </section>
         </aside>
       </div>
+
+      {quantizePreview && (
+        <QuantizePreviewModal
+          preview={quantizePreview}
+          onApply={() => {
+            const applied: ProjectQuantizedSourceV1 = {
+              grid_den: quantizePreview.gridDen,
+              changed_count: quantizePreview.changedCount,
+              score: quantizePreview.quantizedScore,
+            };
+            quantizedSourceRef.current = applied;
+            setQuantizedSource(applied);
+            setQuantizePreview(null);
+            updateHasUnsavedChanges(true);
+            setEditorNotice(
+              `已生成 1/${applied.grid_den}q 量化输入副本（调整 ${applied.changed_count} 音）；原始源谱仍保留原 tick。请点击「生成简洁 / 流动两版」。`
+            );
+          }}
+          onCancel={() => setQuantizePreview(null)}
+        />
+      )}
 
       {pendingAction && (
         <div

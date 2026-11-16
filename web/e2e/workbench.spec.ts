@@ -150,7 +150,7 @@ test("musicxml upload, web-audio signal audition, timbre switch, note edit, rule
   // Load valid 1-measure MusicXML
   const xmlPath = testInfo.outputPath("synthetic.musicxml");
   fs.writeFileSync(xmlPath, buildValidMusicXml({ withMidiOverlap: false }), "utf-8");
-  await page.getByTestId("score-file-input").setInputFiles(xmlPath);
+  await page.getByTestId("open-box-draft-input").setInputFiles(xmlPath);
 
   await expect(page.getByTestId("roll-note-src_00001")).toBeVisible();
   await expect(page.getByTestId("piano-key-54")).toHaveAttribute("data-unavailable", "true");
@@ -249,7 +249,7 @@ test("isolates midi_overlap failure from valid musicxml export on same revision"
   await page.goto("/");
   const overlapXmlPath = testInfo.outputPath("overlap.musicxml");
   fs.writeFileSync(overlapXmlPath, buildValidMusicXml({ withMidiOverlap: true }), "utf-8");
-  await page.getByTestId("score-file-input").setInputFiles(overlapXmlPath);
+  await page.getByTestId("open-box-draft-input").setInputFiles(overlapXmlPath);
 
   await page.getByTestId("validate-btn").click();
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");

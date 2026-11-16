@@ -6,6 +6,7 @@ from fractions import Fraction as F
 import hashlib
 import importlib.util
 from pathlib import Path
+import posixpath
 import sys
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -27,6 +28,19 @@ if str(TOOLS_DIR) not in sys.path:
 from inspect_notation_midi import inspect_notation_durations  # noqa: E402
 
 LEGACY_AUDITOR_PATH = TOOLS_DIR / "audit_musicxml.py"
+
+MXL_CONTAINER_PATH = "META-INF/container.xml"
+MXL_MAX_CONTAINER_BYTES = 256 * 1024  # 256 KiB container.xml cap
+MXL_MAX_ENTRIES = 256                 # max ZIP members cap
+MXL_MAX_ROOTFILE_BYTES = 32 * 1024 * 1024  # 32 MiB extracted MusicXML root cap
+_ALLOWED_MXL_MEDIA_TYPES = frozenset(
+    {
+        "application/vnd.recordare.musicxml+xml",
+        "application/vnd.recordare.musicxml",
+        "application/xml",
+        "text/xml",
+    }
+)
 
 # Target instrument rules do not constrain input piano scores; structural blockers DO.
 STRUCTURAL_BLOCKER_CODES = frozenset(
@@ -179,10 +193,170 @@ def _inspect_aux_xml_structure(
     return part_names, note_index_by_key, extra_blockers
 
 
-def load_score(path: Path | str) -> ScoreIR:
+def _validate_mxl_root_path(raw_path: str) -> str:
+    """Validate that MXL container rootfile full-path is a clean relative archive member path."""
+    if not raw_path or "\x00" in raw_path:
+        raise UnsupportedScoreError(
+            "MXL container rootfile full-path is empty or contains null bytes.",
+            issues=[{"code": "mxl_invalid_rootfile_path", "detail": "Empty or null rootfile path"}],
+        )
+    if raw_path.startswith("/") or raw_path.startswith("\\") or "\\" in raw_path:
+        raise UnsupportedScoreError(
+            f"MXL rootfile path '{raw_path}' must be a relative forward-slash archive path.",
+            issues=[{"code": "mxl_invalid_rootfile_path", "rootfile": raw_path}],
+        )
+    if ":" in raw_path or "%" in raw_path:
+        raise UnsupportedScoreError(
+            f"MXL rootfile path '{raw_path}' contains forbidden characters.",
+            issues=[{"code": "mxl_invalid_rootfile_path", "rootfile": raw_path}],
+        )
+    segments = raw_path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise UnsupportedScoreError(
+            f"MXL rootfile path '{raw_path}' traverses or contains invalid segments.",
+            issues=[{"code": "mxl_invalid_rootfile_path", "rootfile": raw_path}],
+        )
+    normed = posixpath.normpath(raw_path)
+    if normed != raw_path or normed.startswith(".."):
+        raise UnsupportedScoreError(
+            f"MXL rootfile path '{raw_path}' failed path normalization check.",
+            issues=[{"code": "mxl_invalid_rootfile_path", "rootfile": raw_path}],
+        )
+    return raw_path
+
+
+def _read_zip_entry_limited(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    max_bytes: int,
+    error_code: str,
+    label: str,
+) -> bytes:
+    """Read a single ZIP entry safely without exceeding max_bytes even if header size is spoofed."""
+    if info.file_size > max_bytes:
+        raise UnsupportedScoreError(
+            f"MXL entry '{label}' size ({info.file_size} bytes) exceeds limit ({max_bytes} bytes).",
+            issues=[{"code": error_code, "entry": label, "limit_bytes": max_bytes}],
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise UnsupportedScoreError(
+                    f"MXL entry '{label}' uncompressed stream exceeds {max_bytes} bytes limit.",
+                    issues=[{"code": error_code, "entry": label, "limit_bytes": max_bytes}],
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_musicxml_source_bytes(score_path: Path) -> bytes:
+    """Read raw MusicXML bytes or safely extract only the first container rootfile from .mxl."""
+    if score_path.suffix.lower() != ".mxl":
+        return score_path.read_bytes()
+
+    with zipfile.ZipFile(score_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MXL_MAX_ENTRIES:
+            raise UnsupportedScoreError(
+                f"MXL archive contains {len(infos)} entries, exceeding max {MXL_MAX_ENTRIES}.",
+                issues=[{"code": "mxl_too_many_entries", "count": len(infos), "limit": MXL_MAX_ENTRIES}],
+            )
+
+        container_matches = [info for info in infos if info.filename == MXL_CONTAINER_PATH]
+        if not container_matches:
+            raise UnsupportedScoreError(
+                f"MXL archive missing required '{MXL_CONTAINER_PATH}'.",
+                issues=[{"code": "mxl_missing_container"}],
+            )
+        if len(container_matches) > 1:
+            raise UnsupportedScoreError(
+                f"MXL archive contains duplicate '{MXL_CONTAINER_PATH}' entries.",
+                issues=[{"code": "mxl_duplicate_container"}],
+            )
+
+        container_bytes = _read_zip_entry_limited(
+            zf,
+            container_matches[0],
+            MXL_MAX_CONTAINER_BYTES,
+            "mxl_container_too_large",
+            MXL_CONTAINER_PATH,
+        )
+        container_root = ET.fromstring(container_bytes)
+        roots = [elem for elem in container_root.iter() if elem.tag.split("}")[-1] == "rootfile"]
+        if not roots:
+            raise UnsupportedScoreError(
+                "MXL META-INF/container.xml has no <rootfile> element.",
+                issues=[{"code": "mxl_missing_rootfile"}],
+            )
+
+        # Follow MusicXML container spec: only inspect the first <rootfile> entry.
+        first_root = roots[0]
+        media_type = (first_root.get("media-type") or "").strip().lower()
+        if media_type and media_type not in _ALLOWED_MXL_MEDIA_TYPES:
+            raise UnsupportedScoreError(
+                f"MXL first rootfile has unsupported media-type '{media_type}'.",
+                issues=[{"code": "mxl_unsupported_rootfile_type", "media_type": media_type}],
+            )
+        target_path = _validate_mxl_root_path((first_root.get("full-path") or "").strip())
+
+        target_matches = [info for info in infos if info.filename == target_path]
+        if not target_matches:
+            raise UnsupportedScoreError(
+                f"MXL selected rootfile '{target_path}' not found in archive.",
+                issues=[{"code": "mxl_missing_rootfile", "rootfile": target_path}],
+            )
+        if len(target_matches) > 1:
+            raise UnsupportedScoreError(
+                f"MXL selected rootfile '{target_path}' appears multiple times in archive.",
+                issues=[{"code": "mxl_duplicate_rootfile", "rootfile": target_path}],
+            )
+
+        return _read_zip_entry_limited(
+            zf,
+            target_matches[0],
+            MXL_MAX_ROOTFILE_BYTES,
+            "mxl_rootfile_too_large",
+            target_path,
+        )
+
+
+def _parse_optional_initial_bpm(raw: F | int | str | None) -> F | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return None
+        val: F | int | str = txt
+    else:
+        val = raw
+    try:
+        bpm = F(val)
+    except (ValueError, TypeError, ZeroDivisionError) as exc:
+        raise UnsupportedScoreError(
+            f"Invalid initial_bpm '{raw}': expected a positive number or fraction.",
+            issues=[{"code": "invalid_initial_bpm", "initial_bpm": str(raw)}],
+        ) from exc
+    if bpm <= 0:
+        raise UnsupportedScoreError(
+            f"Invalid initial_bpm '{raw}': must be strictly positive.",
+            issues=[{"code": "invalid_initial_bpm", "initial_bpm": str(raw)}],
+        )
+    return bpm
+
+
+def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> ScoreIR:
     """Parse a MusicXML (.musicxml/.xml/.mxl) file into an exact-rational ScoreIR.
 
-    Raises UnsupportedScoreError with part/measure locations on unsupported structures.
+    When initial_bpm is supplied and the XML has no initial tempo at or before onset 0,
+    that positive quarter-note BPM is inserted as a documented user assumption; existing
+    initial tempos and structural blockers remain authoritative.
     """
     score_path = Path(path)
     if not score_path.is_file():
@@ -191,13 +365,16 @@ def load_score(path: Path | str) -> ScoreIR:
             issues=[{"code": "file_not_found", "path": str(score_path)}],
         )
 
+    parsed_initial_bpm = _parse_optional_initial_bpm(initial_bpm)
     am = _load_legacy_auditor()
     try:
         file_bytes = score_path.read_bytes()
         sha256 = hashlib.sha256(file_bytes).hexdigest()
-        raw_xml = am.read_xml(score_path)
+        raw_xml = _read_musicxml_source_bytes(score_path)
         parsed = am.parse_text(raw_xml)
         part_names, note_index_by_key, extra_blockers = _inspect_aux_xml_structure(raw_xml)
+    except UnsupportedScoreError:
+        raise
     except (ET.ParseError, ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
         raise UnsupportedScoreError(
             f"Failed to parse MusicXML '{score_path}': {exc}",
@@ -331,8 +508,34 @@ def load_score(path: Path | str) -> ScoreIR:
             seen_tempo_keys.add((onset_q, qpm))
             tempo_events.append(TempoEvent(onset_q=onset_q, quarter_bpm=qpm, source=str(t.get("source", "score"))))
 
+    supplied_initial_tempo: F | None = None
     if not tempo_events or not any(onset <= 0 for onset in tempo_groups):
-        blockers.append({"code": "missing_initial_tempo", "detail": "No explicit initial tempo at or before onset 0"})
+        if parsed_initial_bpm is not None:
+            supplied_initial_tempo = parsed_initial_bpm
+            tempo_groups[F(0)].add(parsed_initial_bpm)
+            tempo_events.insert(
+                0,
+                TempoEvent(onset_q=F(0), quarter_bpm=parsed_initial_bpm, source="user_initial_bpm"),
+            )
+        else:
+            first_part = parsed["parts"][0] if parsed["parts"] else None
+            first_measure_num = next(
+                (str(m["measure"]) for m in parsed["measures"] if first_part is None or m.get("part") == first_part),
+                "1",
+            )
+            blockers.append(
+                {
+                    "code": "missing_initial_tempo",
+                    "part": first_part,
+                    "measure": first_measure_num,
+                    "measure_index": 0,
+                    "offset": F(0),
+                    "detail": (
+                        f"No explicit initial tempo at or before onset 0"
+                        f"{f' (part={first_part}, measure={first_measure_num})' if first_part else ''}"
+                    ),
+                }
+            )
     for onset_q, values in sorted(tempo_groups.items()):
         if len(values) > 1:
             blockers.append(
@@ -422,6 +625,18 @@ def load_score(path: Path | str) -> ScoreIR:
 
     # Graphic duration mismatches are non-blocking warnings for source import; record them explicitly.
     warnings: list[dict[str, Any]] = []
+    if supplied_initial_tempo is not None:
+        warnings.append(
+            {
+                "code": "user_supplied_initial_tempo",
+                "onset_q": "0",
+                "quarter_bpm": str(supplied_initial_tempo),
+                "source": "user_initial_bpm",
+                "message": (
+                    f"Source score had no explicit initial tempo at 0q; using user-supplied {supplied_initial_tempo} BPM."
+                ),
+            }
+        )
     notation_diag = inspect_notation_durations(raw_xml, input_id=score_path.name)
     if notation_diag.get("mismatch_count", 0) > 0:
         warnings.append(
@@ -444,6 +659,16 @@ def load_score(path: Path | str) -> ScoreIR:
     transpositions_recorded = [
         dict(a) for a in parsed["attributes"] if a.get("kind") == "transpose"
     ]
+    meta: dict[str, Any] = {
+        "source_transpositions": transpositions_recorded,
+        "raw_pitched_notehead_count": len(parsed["events"]),
+    }
+    if supplied_initial_tempo is not None:
+        meta["initial_bpm_assumption"] = {
+            "onset_q": "0",
+            "quarter_bpm": str(supplied_initial_tempo),
+            "source": "user_initial_bpm",
+        }
 
     return ScoreIR(
         parts=list(parsed["parts"]),
@@ -456,8 +681,5 @@ def load_score(path: Path | str) -> ScoreIR:
         source_sha256=sha256,
         warnings=warnings,
         unsupported_issues=[],
-        metadata={
-            "source_transpositions": transpositions_recorded,
-            "raw_pitched_notehead_count": len(parsed["events"]),
-        },
+        metadata=meta,
     )

@@ -10,6 +10,27 @@ import {
 } from "./score";
 
 export type AuditionTimbre = "music_box" | "piano" | "glockenspiel";
+export type AuditionRoleFilter = "all" | "melody" | "accompaniment";
+
+export function filterScoreEventsForAudition(
+  score: ScoreWire,
+  opts: { roleFilter?: AuditionRoleFilter; allowedEventIds?: ReadonlySet<string> | null } = {}
+): NoteEventWire[] {
+  const roleFilter = opts.roleFilter ?? "all";
+  const allowedIds = opts.allowedEventIds ?? null;
+  return score.events.filter((ev) => {
+    if (allowedIds && !allowedIds.has(ev.id)) {
+      return false;
+    }
+    if (roleFilter === "melody") {
+      return ev.role === "melody";
+    }
+    if (roleFilter === "accompaniment") {
+      return ev.role === "accompaniment";
+    }
+    return true;
+  });
+}
 
 export interface AudioSignalStats {
   timbre: AuditionTimbre;
@@ -23,6 +44,9 @@ export interface AudioSignalStats {
   loopEnabled?: boolean;
   loopStartQ?: number;
   loopEndQ?: number;
+  roleFilter?: AuditionRoleFilter;
+  scheduledRoles?: string[];
+  scheduledEventIds?: string[];
 }
 
 export interface LoopWindowSec {
@@ -36,6 +60,7 @@ export interface LoopWindowSec {
 export interface ScheduledNoteItem {
   id: string;
   midi: number;
+  role: string;
   onsetQ: number;
   offsetSec: number;
   durationSec: number;
@@ -109,6 +134,7 @@ export function collectLoopScheduledEvents(
     out.push({
       id: ev.id,
       midi: ev.midi,
+      role: ev.role,
       onsetQ,
       offsetSec: Math.max(0, noteStartSec - baseSec),
       durationSec: durSec,
@@ -139,6 +165,7 @@ export class WorkbenchPlayer {
   private playOriginSec = 0;
   private playStartQ = 0;
   private isPlaying = false;
+  private wantsPlaying = false;
   private playToken = 0;
   private activeSessionHandle: { cancelled: boolean } | null = null;
   private loopWindow: LoopWindowSec | null = null;
@@ -147,6 +174,10 @@ export class WorkbenchPlayer {
   private peakRms = 0;
   private nonZeroFrames = 0;
   private scheduledNotes = 0;
+  private roleFilter: AuditionRoleFilter = "all";
+  private allowedEventIds: ReadonlySet<string> | null = null;
+  private scheduledRoles: string[] = [];
+  private scheduledEventIds: string[] = [];
 
   constructor(callbacks: WorkbenchPlayerCallbacks) {
     this.callbacks = callbacks;
@@ -167,6 +198,9 @@ export class WorkbenchPlayer {
       loopEnabled: this.loopEnabled,
       loopStartQ: this.loopStartQ,
       loopEndQ: this.loopEndQ,
+      roleFilter: this.roleFilter,
+      scheduledRoles: [...this.scheduledRoles],
+      scheduledEventIds: [...this.scheduledEventIds],
     };
     if (typeof window !== "undefined") {
       (window as unknown as { __musicboxAudioStats?: AudioSignalStats }).__musicboxAudioStats =
@@ -339,6 +373,42 @@ export class WorkbenchPlayer {
       // Ignore release errors
     }
     this.scheduledNotes = 0;
+    this.scheduledRoles = [];
+    this.scheduledEventIds = [];
+  }
+
+  private buildTonePart(
+    items: readonly ScheduledNoteItem[],
+    token: number,
+    sessionHandle: { cancelled: boolean }
+  ): Tone.Part {
+    return new Tone.Part<{
+      time: number;
+      midi: number;
+      dur: number;
+      vel: number;
+    }>((time, value) => {
+      if (token !== this.playToken || sessionHandle.cancelled || !this.synthNodes) return;
+      const freq = Tone.Frequency(value.midi, "midi").toFrequency();
+      const dur =
+        this.timbre === "music_box"
+          ? Math.min(value.dur, 0.55)
+          : this.timbre === "glockenspiel"
+            ? Math.min(value.dur, 0.45)
+            : value.dur;
+      this.synthNodes.synth.triggerAttackRelease(freq, dur, time, value.vel);
+    }, items.map((it) => ({
+      time: it.offsetSec,
+      midi: it.midi,
+      dur: it.durationSec,
+      vel: it.velocity,
+    })));
+  }
+
+  private recordScheduledItems(items: readonly ScheduledNoteItem[]): void {
+    this.scheduledNotes = items.length;
+    this.scheduledEventIds = items.map((it) => it.id);
+    this.scheduledRoles = Array.from(new Set(items.map((it) => it.role))).sort();
   }
 
   async playScoreFrom(score: ScoreWire, fromQ: number): Promise<void> {
@@ -346,15 +416,20 @@ export class WorkbenchPlayer {
     const token = this.playToken;
     const sessionHandle = { cancelled: false };
     this.activeSessionHandle = sessionHandle;
+    this.currentScore = score;
+    this.wantsPlaying = true;
 
     await this.ensureAudioReady();
-    if (token !== this.playToken || sessionHandle.cancelled) {
+    if (token !== this.playToken || sessionHandle.cancelled || !this.wantsPlaying) {
       return;
     }
 
-    this.currentScore = score;
     const totalQNum = Math.max(0, fractionToNumber(parseFraction(score.total_q)));
     const clampedFromQ = Math.max(0, Math.min(totalQNum, fromQ));
+    const audibleEvents = filterScoreEventsForAudition(score, {
+      roleFilter: this.roleFilter,
+      allowedEventIds: this.allowedEventIds,
+    });
 
     const transport = Tone.getTransport();
     transport.cancel(0);
@@ -372,34 +447,14 @@ export class WorkbenchPlayer {
       this.playOriginSec = activeLoop.startSec;
 
       const items = collectLoopScheduledEvents(
-        score.events,
+        audibleEvents,
         score.tempos,
         activeLoop.startQ,
         activeLoop.endQ
       );
-      this.scheduledNotes = items.length;
+      this.recordScheduledItems(items);
 
-      const part = new Tone.Part<{
-        time: number;
-        midi: number;
-        dur: number;
-        vel: number;
-      }>((time, value) => {
-        if (token !== this.playToken || sessionHandle.cancelled || !this.synthNodes) return;
-        const freq = Tone.Frequency(value.midi, "midi").toFrequency();
-        const dur =
-          this.timbre === "music_box"
-            ? Math.min(value.dur, 0.55)
-            : this.timbre === "glockenspiel"
-              ? Math.min(value.dur, 0.45)
-              : value.dur;
-        this.synthNodes.synth.triggerAttackRelease(freq, dur, time, value.vel);
-      }, items.map((it) => ({
-        time: it.offsetSec,
-        midi: it.midi,
-        dur: it.durationSec,
-        vel: it.velocity,
-      })));
+      const part = this.buildTonePart(items, token, sessionHandle);
 
       transport.loop = true;
       transport.loopStart = 0;
@@ -437,36 +492,17 @@ export class WorkbenchPlayer {
     const totalEndSec = quarterToSeconds(totalQNum, score.tempos);
     const remainingSec = Math.max(0.25, totalEndSec - this.playOriginSec + 0.15);
 
-    const items = collectLoopScheduledEvents(score.events, score.tempos, clampedFromQ);
-    this.scheduledNotes = items.length;
+    const items = collectLoopScheduledEvents(audibleEvents, score.tempos, clampedFromQ);
+    this.recordScheduledItems(items);
 
-    const part = new Tone.Part<{
-      time: number;
-      midi: number;
-      dur: number;
-      vel: number;
-    }>((time, value) => {
-      if (token !== this.playToken || sessionHandle.cancelled || !this.synthNodes) return;
-      const freq = Tone.Frequency(value.midi, "midi").toFrequency();
-      const dur =
-        this.timbre === "music_box"
-          ? Math.min(value.dur, 0.55)
-          : this.timbre === "glockenspiel"
-            ? Math.min(value.dur, 0.45)
-            : value.dur;
-      this.synthNodes.synth.triggerAttackRelease(freq, dur, time, value.vel);
-    }, items.map((it) => ({
-      time: it.offsetSec,
-      midi: it.midi,
-      dur: it.durationSec,
-      vel: it.velocity,
-    })));
+    const part = this.buildTonePart(items, token, sessionHandle);
     part.start(0);
     this.part = part;
 
     this.stopEventId = transport.scheduleOnce(() => {
       if (token !== this.playToken || sessionHandle.cancelled) return;
       this.cancelAllScheduled();
+      this.wantsPlaying = false;
       this.isPlaying = false;
       this.lastRms = 0;
       this.callbacks.onPlayingChange(false);
@@ -484,6 +520,7 @@ export class WorkbenchPlayer {
   pause(): void {
     const score = this.currentScore;
     const savedQ = this.playStartQ;
+    this.wantsPlaying = false;
     this.cancelAllScheduled();
     this.isPlaying = false;
     this.lastRms = 0;
@@ -496,6 +533,7 @@ export class WorkbenchPlayer {
   }
 
   stop(): void {
+    this.wantsPlaying = false;
     this.cancelAllScheduled();
     this.isPlaying = false;
     this.lastRms = 0;
@@ -580,6 +618,10 @@ export class WorkbenchPlayer {
     this.currentScore = score;
   }
 
+  isPlayingOrPending(): boolean {
+    return this.isPlaying || this.wantsPlaying;
+  }
+
   async previewNote(midi: number): Promise<void> {
     const token = this.playToken;
     await this.ensureAudioReady();
@@ -604,6 +646,24 @@ export class WorkbenchPlayer {
     }, 30);
   }
 
+  async setAuditionFilter(
+    roleFilter: AuditionRoleFilter,
+    allowedEventIds: ReadonlySet<string> | null = null
+  ): Promise<void> {
+    this.roleFilter = roleFilter;
+    this.allowedEventIds = allowedEventIds;
+    if (this.wantsPlaying && this.currentScore) {
+      const score = this.currentScore;
+      const resumeQ = this.playStartQ;
+      this.cancelAllScheduled();
+      this.isPlaying = false;
+      this.callbacks.onPlayingChange(false);
+      await this.playScoreFrom(score, resumeQ);
+    } else {
+      this.emitStats();
+    }
+  }
+
   getStats(): AudioSignalStats {
     const contextState =
       typeof window !== "undefined" ? Tone.getContext().rawContext.state : "suspended";
@@ -619,10 +679,14 @@ export class WorkbenchPlayer {
       loopEnabled: this.loopEnabled,
       loopStartQ: this.loopStartQ,
       loopEndQ: this.loopEndQ,
+      roleFilter: this.roleFilter,
+      scheduledRoles: [...this.scheduledRoles],
+      scheduledEventIds: [...this.scheduledEventIds],
     };
   }
 
   dispose(): void {
+    this.wantsPlaying = false;
     this.cancelAllScheduled();
     if (this.previewProbeTimer !== null) {
       window.clearInterval(this.previewProbeTimer);

@@ -149,4 +149,107 @@ describe("ProjectV1 serialization, validation, and IndexedDB adapter", () => {
     await expect(saveProject(project, failingStorage)).rejects.toThrow("QuotaExceededError");
     await expect(loadRecentProject(failingStorage)).resolves.toBeNull();
   });
+
+  it("round-trips W3 multiple arrangement groups, edited sparse/flowing drafts, custom draft, and quantized source while keeping raw source untouched", () => {
+    const rawSource = newScore("Raw Performed MIDI");
+    rawSource.events = [
+      {
+        id: "src_1",
+        midi: 72,
+        onset_q: "13/48",
+        duration_q: "41/96",
+        role: "source",
+        part: "T1_C0",
+        voice: "1",
+        staff: "1",
+        source_refs: [],
+      },
+    ];
+    rawSource.event_count = 1;
+
+    const quantSource = newScore("Quantized Copy");
+    quantSource.events = [{ ...rawSource.events[0], onset_q: "1/4", duration_q: "1/2" }];
+    quantSource.event_count = 1;
+
+    const snapSparse = newScore("G1 Sparse");
+    const editedSparse = newScore("G1 Sparse Edited");
+    editedSparse.events.push({
+      id: "usr_00001",
+      midi: 74,
+      onset_q: "0",
+      duration_q: "1",
+      role: "melody",
+      part: "P1",
+      voice: "1",
+      staff: "1",
+      source_refs: [],
+    });
+    editedSparse.event_count = 1;
+
+    const snapFlowing = newScore("G1 Flowing");
+    const editedFlowing = newScore("G1 Flowing Edited");
+    editedFlowing.events.push({
+      id: "usr_00002",
+      midi: 76,
+      onset_q: "1",
+      duration_q: "1",
+      role: "melody",
+      part: "P1",
+      voice: "1",
+      staff: "1",
+      source_refs: [],
+    });
+    editedFlowing.event_count = 1;
+
+    const customDraft = newScore("Unverified Source Copy");
+    customDraft.tempos = [{ onset_q: "0", quarter_bpm: "40", source: "score" }];
+
+    const project = buildProjectSnapshot({
+      projectId: "proj-w3",
+      title: "W3 Piano Project",
+      mode: "arranged",
+      source: { filename: "demo.mid", kind: "midi", score: rawSource },
+      variants: { sparse: editedSparse, flowing: editedFlowing },
+      activeScore: editedFlowing,
+      melodyPart: "T1_C0",
+      arrangeSelection: { transpose: 0, timeScale: "2", melodyPart: "T1_C0" },
+      previewSettings: {
+        timbre: "piano",
+        volume: 0.8,
+        loopEnabled: true,
+        loopStartQ: 4,
+        loopEndQ: 8,
+      },
+      arrangementGroups: [
+        {
+          group_id: "grp_1",
+          label: "#1 T1_C0 · tr 0 · 2x",
+          created_at: "2026-11-16T02:00:00Z",
+          options: { melody_part: "T1_C0", used_quantized: true },
+          selected: { transpose_semitones: 0, time_scale: "2" },
+          analysis: {},
+          changes: {},
+          snapshots: { sparse: snapSparse, flowing: snapFlowing },
+          edited_variants: { sparse: editedSparse, flowing: editedFlowing },
+          active_variant: "flowing",
+        },
+      ],
+      activeGroupId: "grp_1",
+      activeVariantKey: "flowing",
+      customDraft,
+      quantizedSource: { grid_den: 4, changed_count: 1, score: quantSource },
+    });
+
+    const json = serializeProjectFile(project);
+    const loaded = parseProjectFile(json);
+
+    expect(loaded.source?.score.events[0].onset_q).toBe("13/48");
+    expect(loaded.quantized_source?.score.events[0].onset_q).toBe("1/4");
+    expect(loaded.arrangement_groups).toHaveLength(1);
+    expect(loaded.arrangement_groups?.[0].edited_variants.sparse?.events[0].midi).toBe(74);
+    expect(loaded.arrangement_groups?.[0].edited_variants.flowing?.events[0].midi).toBe(76);
+    expect(loaded.custom_draft?.tempos[0].quarter_bpm).toBe("40");
+    expect(loaded.active_group_id).toBe("grp_1");
+    expect(loaded.active_variant_key).toBe("flowing");
+  });
 });

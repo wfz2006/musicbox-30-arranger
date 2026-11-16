@@ -1,0 +1,299 @@
+import React from "react";
+import type { RuntimeArrangementGroup } from "./arrangementState";
+import type { QuantizationPreview } from "./quantize";
+
+interface ArrangeSummaryCardProps {
+  group: RuntimeArrangementGroup;
+  activeVariant: "sparse" | "flowing";
+  onJumpToOnset: (onsetQ: string, midi?: number) => void;
+}
+
+export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
+  group,
+  activeVariant,
+  onJumpToOnset,
+}) => {
+  const sel = group.selected as Record<string, unknown> | null;
+  const analysis = group.analysis as Record<string, unknown>;
+  const melodySummary = (analysis.melody ?? {}) as Record<string, unknown>;
+  const variantsChanges = (group.changes?.variants ?? {}) as Record<string, Record<string, unknown>>;
+  const activeVarChanges = variantsChanges[activeVariant] ?? {};
+
+  const sparseScore = group.sessions.sparse?.present?.score ?? group.snapshots.sparse;
+  const flowingScore = group.sessions.flowing?.present?.score ?? group.snapshots.flowing;
+  const sparseMelCount = sparseScore ? sparseScore.events.filter((e) => e.role === "melody").length : 0;
+  const sparseAccCount = sparseScore ? sparseScore.events.filter((e) => e.role !== "melody").length : 0;
+  const flowingMelCount = flowingScore ? flowingScore.events.filter((e) => e.role === "melody").length : 0;
+  const flowingAccCount = flowingScore ? flowingScore.events.filter((e) => e.role !== "melody").length : 0;
+
+  const chosenPart = String(analysis.selected_melody_part ?? group.options.resolved_part ?? "auto");
+  const chosenStaff = analysis.selected_melody_staff ?? group.options.resolved_staff;
+  const chosenVoice = analysis.selected_melody_voice ?? group.options.resolved_voice;
+  const selScope = String(analysis.selection_scope ?? "auto_part");
+
+  const octAdjustments = Array.isArray(activeVarChanges.melody_octave_adjustments)
+    ? (activeVarChanges.melody_octave_adjustments as Array<Record<string, unknown>>)
+    : [];
+  const durationClamps = Array.isArray(activeVarChanges.duration_clamps_sample)
+    ? (activeVarChanges.duration_clamps_sample as Array<Record<string, unknown>>)
+    : [];
+  const dedupMerged = Number(activeVarChanges.simultaneous_same_pitch_merged ?? 0);
+  const accStats = (activeVarChanges.accompaniment_stats ?? {}) as Record<string, unknown>;
+  const harmonySum = (activeVarChanges.harmony_window_summary ?? {}) as Record<string, unknown>;
+  const initBpmAssumption = analysis.initial_bpm_assumption as Record<string, unknown> | null | undefined;
+  const quantSummary = analysis.quantization_summary as Record<string, unknown> | null | undefined;
+  const scaledBpmRange = Array.isArray(sel?.scaled_bpm_range)
+    ? (sel?.scaled_bpm_range as string[]).join("–")
+    : undefined;
+
+  return (
+    <div className="summary-card" data-testid="arrangement-summary-card">
+      <div className="summary-header">
+        <strong>改编来源与变动摘要 ({activeVariant === "flowing" ? "流动版" : "简洁版"})</strong>
+        <span className="summary-subtag">
+          {selScope === "auto_part"
+            ? "自动估计来源 · 同刻多音取最高"
+            : "已指定来源 · 同刻多音取最高"}
+        </span>
+      </div>
+
+      <div className="meta-list">
+        <div>
+          <strong>主旋律来源:</strong> part={chosenPart}
+          {chosenStaff ? ` · staff=${String(chosenStaff)}` : ""}
+          {chosenVoice ? ` · voice=${String(chosenVoice)}` : ""}
+          {melodySummary.strike_count !== undefined
+            ? ` · 主旋律 ${String(melodySummary.strike_count)} 次起音`
+            : ""}
+          {analysis.accompaniment_pool_count !== undefined
+            ? ` · 伴奏源池 ${String(analysis.accompaniment_pool_count)} 音`
+            : ""}
+        </div>
+
+        <div>
+          <strong>移调与速度:</strong> 移调 {String(sel?.transpose_semitones ?? 0)} 半音 · 时值倍率{" "}
+          {String(sel?.time_scale ?? "1")}x
+          {scaledBpmRange ? ` · 目标 ${scaledBpmRange} BPM` : ""}
+        </div>
+
+        <div>
+          <strong>两版对照:</strong>{" "}
+          {sparseScore
+            ? `简洁 ${sparseScore.event_count} 音 (${sparseMelCount}主+${sparseAccCount}伴)`
+            : "无简洁版"}
+          {" / "}
+          {flowingScore
+            ? `流动 ${flowingScore.event_count} 音 (${flowingMelCount}主+${flowingAccCount}伴)`
+            : "无流动版"}
+        </div>
+
+        {initBpmAssumption && (
+          <div className="assumption-pill">
+            <strong>初速前提:</strong> 用户补录 {String(initBpmAssumption.quarter_bpm)} BPM @ 0q
+          </div>
+        )}
+        {quantSummary && (
+          <div className="assumption-pill">
+            <strong>量化副本:</strong> 使用 {String(quantSummary.grid_den ? `1/${quantSummary.grid_den}q` : "1/4q")} 量化输入（调整{" "}
+            {String(quantSummary.changed_count ?? 0)} 音，原谱保留原 tick）
+          </div>
+        )}
+
+        {(octAdjustments.length > 0 || durationClamps.length > 0 || dedupMerged > 0) && (
+          <div className="evidence-changes-block">
+            <div>
+              <strong>已记录改编取舍:</strong>{" "}
+              {octAdjustments.length > 0 ? `八度折返 ${octAdjustments.length} 处` : ""}
+              {octAdjustments.length > 0 && durationClamps.length > 0 ? " · " : ""}
+              {durationClamps.length > 0 ? `同音重击缩时值 ${durationClamps.length} 处` : ""}
+              {dedupMerged > 0 ? ` · 同刻同音合并 ${dedupMerged} 处` : ""}
+            </div>
+            <div className="evidence-chips">
+              {octAdjustments.slice(0, 4).map((adj, idx) => (
+                <button
+                  key={`oct-${idx}`}
+                  type="button"
+                  className="btn btn-small issue-chip-btn"
+                  onClick={() =>
+                    onJumpToOnset(
+                      String(adj.onset_q ?? "0"),
+                      adj.assigned_midi !== undefined ? Number(adj.assigned_midi) : undefined
+                    )
+                  }
+                >
+                  八度@{String(adj.onset_q)}q: {String(adj.source_transposed_pitch ?? adj.source_midi)} →{" "}
+                  {String(adj.assigned_pitch ?? adj.assigned_midi)}
+                </button>
+              ))}
+              {durationClamps.slice(0, 4).map((cl, idx) => (
+                <button
+                  key={`cl-${idx}`}
+                  type="button"
+                  className="btn btn-small issue-chip-btn"
+                  onClick={() =>
+                    onJumpToOnset(
+                      String(cl.onset_q ?? "0"),
+                      cl.midi !== undefined ? Number(cl.midi) : undefined
+                    )
+                  }
+                >
+                  缩时@{String(cl.onset_q)}q {String(cl.pitch ?? "")}: {String(cl.clamped_from_q)}→
+                  {String(cl.clamped_to_q)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {(harmonySum.total_windows !== undefined || accStats.windows_written !== undefined) && (
+          <div className="muted-copy">
+            和声半小节窗口: {String(harmonySum.total_windows ?? accStats.windows_total ?? "-")}
+            {accStats.drops_for_repeat_or_slot !== undefined
+              ? ` · 因机械间隔/档位避让略过候选 ${String(accStats.drops_for_repeat_or_slot)} 次`
+              : ""}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+interface QuantizePreviewModalProps {
+  preview: QuantizationPreview;
+  onApply: () => void;
+  onCancel: () => void;
+}
+
+export const QuantizePreviewModal: React.FC<QuantizePreviewModalProps> = ({
+  preview,
+  onApply,
+  onCancel,
+}) => {
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      data-testid="quantize-preview-modal"
+    >
+      <div className="modal-card modal-card--wide">
+        <h3>1/{preview.gridDen}q 演奏网格量化预览</h3>
+        <p className="muted-copy">
+          总音符 {preview.totalEvents} · 起止发生变动 {preview.changedCount} 音 · 特殊网格决策{" "}
+          {preview.decisionCount} 项。应用后仅用于生成新改编输入副本，<strong>原始源谱保留原 tick 不动</strong>；所有零时值/越尾音均保留，绝不丢音。
+        </p>
+
+        {preview.rows.length === 0 ? (
+          <div className="info-box">所有音符均已精确对齐 {preview.gridLabel} 网格，无需改写。</div>
+        ) : (
+          <div className="quantize-table-wrap">
+            <table className="quantize-table">
+              <thead>
+                <tr>
+                  <th>音符</th>
+                  <th>原起音 → 量化</th>
+                  <th>原结束 → 量化</th>
+                  <th>网格处理决定</th>
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.slice(0, 60).map((row) => (
+                  <tr key={row.id}>
+                    <td>
+                      <code>{row.id}</code> {row.pitchName}
+                    </td>
+                    <td>
+                      {row.origOnsetQ}q → <strong>{row.qOnsetQ}q</strong>
+                    </td>
+                    <td>
+                      {row.origEndQ}q → <strong>{row.qEndQ}q</strong>
+                    </td>
+                    <td>
+                      {row.decisionMessages.length > 0
+                        ? row.decisionMessages.join("；")
+                        : "按最近 1/4q 网格对齐"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {preview.rows.length > 60 && (
+              <div className="muted-copy">（共 {preview.rows.length} 条变化，表内展示前 60 条）</div>
+            )}
+          </div>
+        )}
+
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="quantize-apply-btn"
+            onClick={onApply}
+          >
+            应用为改编输入副本（原谱不动）
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="quantize-cancel-btn"
+            onClick={onCancel}
+          >
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface InitialBpmPromptCardProps {
+  filename: string;
+  locationMsg: string;
+  bpmInput: string;
+  busy: boolean;
+  onChangeBpm: (val: string) => void;
+  onRetry: (e: React.FormEvent) => void;
+  onDismiss: () => void;
+}
+
+export const InitialBpmPromptCard: React.FC<InitialBpmPromptCardProps> = ({
+  filename,
+  locationMsg,
+  bpmInput,
+  busy,
+  onChangeBpm,
+  onRetry,
+  onDismiss,
+}) => {
+  return (
+    <div className="global-banner global-banner--warn" data-testid="initial-bpm-prompt">
+      <div className="initial-bpm-row">
+        <div>
+          <strong>MusicXML 缺少初始速度（0q）：</strong>「{filename}」({locationMsg})
+          。请输入明确的正数四分 BPM 后重试导入（不改动其他反复/跳转阻断判定）。
+        </div>
+        <form className="inline-form" onSubmit={onRetry}>
+          <input
+            type="text"
+            value={bpmInput}
+            data-testid="initial-bpm-input"
+            aria-label="初始四分 BPM"
+            placeholder="例如 120"
+            onChange={(e) => onChangeBpm(e.target.value)}
+          />
+          <button
+            type="submit"
+            className="btn btn-small btn-primary"
+            data-testid="retry-initial-bpm-btn"
+            disabled={busy}
+          >
+            补录初速并重试
+          </button>
+          <button type="button" className="btn btn-small" onClick={onDismiss}>
+            取消
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};

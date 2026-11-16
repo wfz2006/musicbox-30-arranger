@@ -15,6 +15,33 @@ export interface ProjectSourceV1 {
   score: ScoreWire;
 }
 
+export type ProjectVariantKey = "sparse" | "flowing" | "custom_draft";
+
+export interface ProjectArrangementGroupV1 {
+  group_id: string;
+  label: string;
+  created_at: string;
+  options: Record<string, unknown>;
+  selected: Record<string, unknown> | null;
+  analysis: Record<string, unknown>;
+  changes: Record<string, unknown>;
+  snapshots: {
+    sparse?: ScoreWire;
+    flowing?: ScoreWire;
+  };
+  edited_variants: {
+    sparse?: ScoreWire;
+    flowing?: ScoreWire;
+  };
+  active_variant: "sparse" | "flowing";
+}
+
+export interface ProjectQuantizedSourceV1 {
+  grid_den: number;
+  changed_count: number;
+  score: ScoreWire;
+}
+
 export interface ProjectV1 {
   schema_version: 1;
   project_id: string;
@@ -26,13 +53,22 @@ export interface ProjectV1 {
   active_revision: {
     score: ScoreWire;
     melody_part?: string;
+    melody_staff?: string;
+    melody_voice?: string;
     arrange_selection?: {
       transpose: number;
       timeScale: string;
       melodyPart: string;
+      melodyStaff?: string;
+      melodyVoice?: string;
     } | null;
   };
   preview_settings: PreviewSettingsV1;
+  arrangement_groups?: ProjectArrangementGroupV1[];
+  active_group_id?: string | null;
+  active_variant_key?: ProjectVariantKey | null;
+  custom_draft?: ScoreWire | null;
+  quantized_source?: ProjectQuantizedSourceV1 | null;
 }
 
 export interface ProjectStorageAdapter {
@@ -247,8 +283,106 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
           transpose: Number((rawSel as Record<string, unknown>).transpose ?? 0),
           timeScale: String((rawSel as Record<string, unknown>).timeScale ?? "1"),
           melodyPart: String((rawSel as Record<string, unknown>).melodyPart ?? ""),
+          ...(typeof (rawSel as Record<string, unknown>).melodyStaff === "string"
+            ? { melodyStaff: String((rawSel as Record<string, unknown>).melodyStaff) }
+            : {}),
+          ...(typeof (rawSel as Record<string, unknown>).melodyVoice === "string"
+            ? { melodyVoice: String((rawSel as Record<string, unknown>).melodyVoice) }
+            : {}),
         }
       : null;
+
+  let arrangementGroups: ProjectArrangementGroupV1[] | undefined;
+  if (Array.isArray(obj.arrangement_groups)) {
+    arrangementGroups = obj.arrangement_groups.map((rawGrp, idx) => {
+      if (!rawGrp || typeof rawGrp !== "object" || Array.isArray(rawGrp)) {
+        throw new ProjectFormatError(`工程文件 arrangement_groups[${idx}] 格式无效。`);
+      }
+      const g = rawGrp as Record<string, unknown>;
+      const groupId =
+        typeof g.group_id === "string" && g.group_id.trim() ? g.group_id.trim() : `grp_${idx + 1}`;
+      const snapsObj = (g.snapshots && typeof g.snapshots === "object" ? g.snapshots : {}) as Record<
+        string,
+        unknown
+      >;
+      const editedObj = (
+        g.edited_variants && typeof g.edited_variants === "object" ? g.edited_variants : {}
+      ) as Record<string, unknown>;
+
+      const snapshots: ProjectArrangementGroupV1["snapshots"] = {};
+      if (snapsObj.sparse) snapshots.sparse = assertValidScoreWire(snapsObj.sparse, `${groupId}.snapshots.sparse`);
+      if (snapsObj.flowing) snapshots.flowing = assertValidScoreWire(snapsObj.flowing, `${groupId}.snapshots.flowing`);
+
+      const editedVariants: ProjectArrangementGroupV1["edited_variants"] = {};
+      if (editedObj.sparse) {
+        editedVariants.sparse = assertValidScoreWire(editedObj.sparse, `${groupId}.edited_variants.sparse`);
+      }
+      if (editedObj.flowing) {
+        editedVariants.flowing = assertValidScoreWire(editedObj.flowing, `${groupId}.edited_variants.flowing`);
+      }
+
+      return {
+        group_id: groupId,
+        label: cleanFilenameOnly(typeof g.label === "string" ? g.label : groupId, groupId),
+        created_at: typeof g.created_at === "string" ? g.created_at : new Date().toISOString(),
+        options: stripPathsDeep(
+          (g.options && typeof g.options === "object" && !Array.isArray(g.options) ? g.options : {}) as Record<
+            string,
+            unknown
+          >
+        ),
+        selected: stripPathsDeep(
+          (g.selected && typeof g.selected === "object" && !Array.isArray(g.selected)
+            ? g.selected
+            : null) as Record<string, unknown> | null
+        ),
+        analysis: stripPathsDeep(
+          (g.analysis && typeof g.analysis === "object" && !Array.isArray(g.analysis)
+            ? g.analysis
+            : {}) as Record<string, unknown>
+        ),
+        changes: stripPathsDeep(
+          (g.changes && typeof g.changes === "object" && !Array.isArray(g.changes) ? g.changes : {}) as Record<
+            string,
+            unknown
+          >
+        ),
+        snapshots,
+        edited_variants: editedVariants,
+        active_variant: g.active_variant === "flowing" ? "flowing" : "sparse",
+      };
+    });
+  }
+
+  let customDraft: ScoreWire | null | undefined;
+  if (obj.custom_draft !== undefined) {
+    customDraft = obj.custom_draft === null ? null : assertValidScoreWire(obj.custom_draft, "custom_draft");
+  }
+
+  let quantizedSource: ProjectQuantizedSourceV1 | null | undefined;
+  if (obj.quantized_source !== undefined) {
+    if (obj.quantized_source === null) {
+      quantizedSource = null;
+    } else if (typeof obj.quantized_source === "object" && !Array.isArray(obj.quantized_source)) {
+      const qs = obj.quantized_source as Record<string, unknown>;
+      quantizedSource = {
+        grid_den: Math.max(1, Number(qs.grid_den ?? 4)),
+        changed_count: Math.max(0, Number(qs.changed_count ?? 0)),
+        score: assertValidScoreWire(qs.score, "quantized_source.score"),
+      };
+    } else {
+      throw new ProjectFormatError("工程文件 quantized_source 格式无效。");
+    }
+  }
+
+  const activeVariantKey: ProjectVariantKey | null | undefined =
+    obj.active_variant_key === "sparse" ||
+    obj.active_variant_key === "flowing" ||
+    obj.active_variant_key === "custom_draft"
+      ? obj.active_variant_key
+      : obj.active_variant_key === null
+        ? null
+        : undefined;
 
   return {
     schema_version: 1,
@@ -271,9 +405,18 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
       score: activeScore,
       melody_part:
         typeof activeObj.melody_part === "string" ? activeObj.melody_part : undefined,
+      ...(typeof activeObj.melody_staff === "string" ? { melody_staff: activeObj.melody_staff } : {}),
+      ...(typeof activeObj.melody_voice === "string" ? { melody_voice: activeObj.melody_voice } : {}),
       arrange_selection: arrangeSelection,
     },
     preview_settings: normalizePreviewSettings(obj.preview_settings),
+    ...(arrangementGroups !== undefined ? { arrangement_groups: arrangementGroups } : {}),
+    ...(obj.active_group_id !== undefined
+      ? { active_group_id: typeof obj.active_group_id === "string" ? obj.active_group_id : null }
+      : {}),
+    ...(activeVariantKey !== undefined ? { active_variant_key: activeVariantKey } : {}),
+    ...(customDraft !== undefined ? { custom_draft: customDraft } : {}),
+    ...(quantizedSource !== undefined ? { quantized_source: quantizedSource } : {}),
   };
 }
 
@@ -285,8 +428,15 @@ export function buildProjectSnapshot(params: {
   variants: Record<string, ScoreWire>;
   activeScore: ScoreWire;
   melodyPart?: string;
+  melodyStaff?: string;
+  melodyVoice?: string;
   arrangeSelection?: ProjectV1["active_revision"]["arrange_selection"];
   previewSettings: PreviewSettingsV1;
+  arrangementGroups?: ProjectArrangementGroupV1[];
+  activeGroupId?: string | null;
+  activeVariantKey?: ProjectVariantKey | null;
+  customDraft?: ScoreWire | null;
+  quantizedSource?: ProjectQuantizedSourceV1 | null;
 }): ProjectV1 {
   const isManual = params.mode === "manual";
   return validateAndSanitizeProject({
@@ -300,9 +450,20 @@ export function buildProjectSnapshot(params: {
     active_revision: {
       score: params.activeScore,
       melody_part: params.melodyPart,
+      ...(params.melodyStaff !== undefined ? { melody_staff: params.melodyStaff } : {}),
+      ...(params.melodyVoice !== undefined ? { melody_voice: params.melodyVoice } : {}),
       arrange_selection: params.arrangeSelection ?? null,
     },
     preview_settings: params.previewSettings,
+    ...(params.arrangementGroups && params.arrangementGroups.length > 0 && !isManual
+      ? { arrangement_groups: params.arrangementGroups }
+      : {}),
+    ...(params.activeGroupId !== undefined && !isManual ? { active_group_id: params.activeGroupId } : {}),
+    ...(params.activeVariantKey !== undefined && !isManual
+      ? { active_variant_key: params.activeVariantKey }
+      : {}),
+    ...(params.customDraft && !isManual ? { custom_draft: params.customDraft } : {}),
+    ...(params.quantizedSource && !isManual ? { quantized_source: params.quantizedSource } : {}),
   });
 }
 

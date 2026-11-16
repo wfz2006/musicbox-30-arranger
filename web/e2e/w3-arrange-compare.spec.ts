@@ -1,0 +1,387 @@
+import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+import zlib from "node:zlib";
+
+function makeDualStaffXml(options?: { initialBpm?: string | null; withRepeat?: boolean }): string {
+  const bpm = options?.initialBpm === undefined ? "120" : options.initialBpm;
+  const tempoEl = bpm ? `<direction placement="above"><sound tempo="${bpm}"/></direction>` : "";
+  const repeatEl = options?.withRepeat ? `<barline location="right"><repeat direction="backward"/></barline>` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+      ${tempoEl}
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><rest/><duration>2</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>2</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <note><rest/><duration>2</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <backup><duration>8</duration></backup>
+      <note><rest/><duration>2</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>2</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>5</voice><type>quarter</type><staff>2</staff></note>
+      ${repeatEl}
+    </measure>
+  </part>
+</score-partwise>
+`;
+}
+
+function makeTempoRampXml(): string {
+  // 3 bars of 4/4 (12q): q=0 BPM=100, q=8 (m3) BPM=105
+  // P1 Melody: C5@0, D5@4, E5@8; P2 Bass/Accomp: C4@0, G4@8
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Melody</part-name></score-part>
+    <score-part id="P2"><part-name>Accomp</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction placement="above"><sound tempo="100"/></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="3">
+      <direction placement="above"><sound tempo="105"/></direction>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+    <measure number="2">
+      <note><rest/><duration>8</duration><voice>1</voice><type>whole</type></note>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      <note><rest/><duration>4</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>
+`;
+}
+
+function makePerformedOffsetMidi480(): Buffer {
+  // SMF Type 1, 480 PPQ, 120 BPM, single note C5 from tick 130 to tick 335 (len=205)
+  const header = Buffer.from([
+    0x4d, 0x54, 0x68, 0x64,
+    0x00, 0x00, 0x00, 0x06,
+    0x00, 0x01,
+    0x00, 0x02,
+    0x01, 0xe0, // 480 PPQ
+  ]);
+  const wrap = (ev: Buffer) => {
+    const h = Buffer.alloc(8);
+    h.write("MTrk", 0, "ascii");
+    h.writeUInt32BE(ev.length, 4);
+    return Buffer.concat([h, ev]);
+  };
+  const vlq = (n: number): number[] => {
+    const bytes = [n & 0x7f];
+    let v = n >> 7;
+    while (v > 0) {
+      bytes.unshift((v & 0x7f) | 0x80);
+      v >>= 7;
+    }
+    return bytes;
+  };
+  const t0 = Buffer.from([
+    0x00, 0xff, 0x58, 0x04, 0x04, 0x02, 0x18, 0x08,
+    0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,
+    ...vlq(1920), 0xff, 0x2f, 0x00,
+  ]);
+  const t1 = Buffer.from([
+    0x00, 0xff, 0x03, 0x04, 0x4c, 0x65, 0x61, 0x64,
+    ...vlq(130), 0x90, 0x3d, 0x58, // t=130 C#4(61) on (out of 30-note box in raw form; octave shifts cleanly to C#5 when arranged!)
+    ...vlq(205), 0x80, 0x3d, 0x00, // t=335 C#4 off
+    ...vlq(1585), 0xff, 0x2f, 0x00, // t=1920 EOT
+  ]);
+  return Buffer.concat([header, wrap(t0), wrap(t1)]);
+}
+
+function makeUncompressedOrDeflatedZip(entries: Array<{ name: string; content: Buffer }>): Buffer {
+  // Simple stored ZIP writer (STORE method 0) with valid CRC32 so zipfile.ZipFile reads cleanly
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let j = 0; j < 8; j += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[i] = c >>> 0;
+  }
+  const crc32 = (buf: Buffer) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+
+  for (const { name, content } of entries) {
+    const nameBuf = Buffer.from(name, "utf-8");
+    const comp = zlib.deflateRawSync(content);
+    const crc = crc32(content);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8); // deflate
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(content.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10); // deflate
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(comp.length, 20);
+    central.writeUInt32LE(content.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    locals.push(local, comp);
+    centrals.push(central);
+    offset += local.length + comp.length;
+  }
+
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...locals, centralBuf, eocd]);
+}
+
+test("W3-E2E-1: piano MusicXML read-only import, staff selection, dual-variant edits across groups & project reload", async ({ page, browser }, testInfo) => {
+  await page.goto("/");
+  const xmlPath = testInfo.outputPath("dual_staff.musicxml");
+  fs.writeFileSync(xmlPath, makeDualStaffXml(), "utf-8");
+
+  // 导入钢琴谱 -> read-only source view (not editable draft!)
+  await page.getByTestId("score-file-input").setInputFiles(xmlPath);
+  await expect(page.getByTestId("source-status")).toContainText("5");
+  await expect(page.getByTestId("export-midi-btn")).toHaveCount(0);
+
+  // Select RH staff=1 explicitly and verify arrangement keeps only the 2 RH strikes
+  await page.getByTestId("melody-part-select").selectOption("P1");
+  await page.getByTestId("melody-staff-select").selectOption("1");
+
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrangement-summary-card")).toContainText("staff=1");
+  await expect(page.getByTestId("arrangement-summary-card")).toContainText("主旋律 2");
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
+
+  // Edit sparse first note -> A6 (93)
+  await page.getByTestId("roll-note-sparse_00001").click();
+  await page.getByTestId("selected-pitch-select").selectOption("93");
+  await expect(page.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-pitch", "93");
+
+  // Switch to flowing and edit its first note -> F3 (53)
+  await page.getByTestId("view-tab-flowing").click();
+  await page.getByTestId("roll-note-flowing_00001").click();
+  await page.getByTestId("selected-pitch-select").selectOption("53");
+  await expect(page.getByTestId("roll-note-flowing_00001")).toHaveAttribute("data-pitch", "53");
+
+  // Switch back to sparse -> edit preserved
+  await page.getByTestId("view-tab-sparse").click();
+  await expect(page.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-pitch", "93");
+
+  // Regenerate a second group with transpose=+2 -> group #1 edits stay preserved!
+  await page.getByTestId("arrange-transpose-select").selectOption("2");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrangement-group-select").locator("option")).toHaveCount(2);
+
+  // Switch back to group #1 and confirm both edited sparse and flowing drafts survived
+  const firstGroupId = await page.getByTestId("arrangement-group-select").locator("option").first().getAttribute("value");
+  await page.getByTestId("arrangement-group-select").selectOption(firstGroupId!);
+  await expect(page.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-pitch", "93");
+  await page.getByTestId("view-tab-flowing").click();
+  await expect(page.getByTestId("roll-note-flowing_00001")).toHaveAttribute("data-pitch", "53");
+
+  // Save .musicbox.json and re-open in fresh context
+  const [projDl] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("save-project-btn").click(),
+  ]);
+  const projPath = testInfo.outputPath("w3_groups.musicbox.json");
+  await projDl.saveAs(projPath);
+
+  const ctx2 = await browser.newContext();
+  const page2 = await ctx2.newPage();
+  await page2.goto("/");
+  await page2.getByTestId("open-project-input").setInputFiles(projPath);
+  await expect(page2.getByTestId("roll-note-flowing_00001")).toHaveAttribute("data-pitch", "53");
+  await expect(page2.getByTestId("arrangement-group-select").locator("option")).toHaveCount(2);
+  await page2.getByTestId("view-tab-sparse").click();
+  await expect(page2.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-pitch", "93");
+  await ctx2.close();
+});
+
+test("W3-E2E-2: exact 4.8s A/B section & loop mapping across tempo changes, role-only audition, and full export", async ({ page }, testInfo) => {
+  await page.goto("/");
+  const xmlPath = testInfo.outputPath("tempo_ramp.musicxml");
+  fs.writeFileSync(xmlPath, makeTempoRampXml(), "utf-8");
+
+  await page.getByTestId("score-file-input").setInputFiles(xmlPath);
+  await page.getByTestId("melody-part-select").selectOption("P1");
+  await page.getByTestId("arrange-timescale-select").selectOption("2");
+  await page.getByTestId("arrange-transpose-select").selectOption("0");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
+
+  // Switch to source, enable loop [4, 8] and seek to 8q -> 00:04.8
+  await page.getByTestId("view-tab-source").click();
+  await page.getByTestId("loop-start-input").fill("4");
+  await page.getByTestId("loop-end-input").fill("8");
+  await page.getByTestId("loop-toggle-btn").click();
+  await page.getByTestId("seek-slider").fill("8");
+  await expect(page.getByTestId("playhead-readout")).toHaveText("8.00q · 00:04.8");
+
+  // Switch to sparse (2x) -> playhead maps to 16.00q · 00:04.8 and loop maps to [8, 16]!
+  await page.getByTestId("view-tab-sparse").click();
+  await expect(page.getByTestId("playhead-readout")).toHaveText("16.00q · 00:04.8");
+  await expect(page.getByTestId("loop-start-input")).toHaveValue("8");
+  await expect(page.getByTestId("loop-end-input")).toHaveValue("16");
+
+  // Switch to melody-only audition and play -> scheduledRoles strictly ['melody']
+  await page.getByTestId("loop-toggle-btn").click(); // play full non-loop
+  await page.getByTestId("seek-slider").fill("0");
+  await page.getByTestId("audition-role-select").selectOption("melody");
+  await page.getByTestId("play-pause-btn").click();
+  await expect
+    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { scheduledRoles?: string[] } }).__musicboxAudioStats?.scheduledRoles ?? []))
+    .toEqual(["melody"]);
+
+  // Rapidly switch to accompaniment-only -> scheduledRoles switches cleanly to ['accompaniment']
+  await page.getByTestId("audition-role-select").selectOption("accompaniment");
+  await expect
+    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { scheduledRoles?: string[] } }).__musicboxAudioStats?.scheduledRoles ?? []))
+    .toEqual(["accompaniment"]);
+  await page.getByTestId("stop-btn").click();
+
+  // Export MIDI & MusicXML from sparse even while monitor filter is 'accompaniment' -> exports ALL notes (melody + accomp)!
+  const [xmlDl] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("export-musicxml-btn").click(),
+  ]);
+  const xmlOut = testInfo.outputPath("full_export.musicxml");
+  await xmlDl.saveAs(xmlOut);
+  const xmlText = fs.readFileSync(xmlOut, "utf-8");
+  expect(xmlText).toContain("<part-name>Melody</part-name>");
+  expect(xmlText).toContain("<part-name>Accompaniment</part-name>");
+});
+
+test("W3-E2E-3: 1/4q quantization preview cancel/apply, 40 BPM infeasible draft isolation, initial_bpm retry & MXL import", async ({ page }, testInfo) => {
+  await page.goto("/");
+
+  // 1) 480 PPQ offset MIDI (ticks 130..335 => 13/48q..67/96q -> preview 1/4q..3/4q)
+  const offsetMidPath = testInfo.outputPath("performed_offset.mid");
+  fs.writeFileSync(offsetMidPath, makePerformedOffsetMidi480());
+  await page.getByTestId("score-file-input").setInputFiles(offsetMidPath);
+  await page.getByTestId("quantize-preview-btn").click();
+  await expect(page.getByTestId("quantize-preview-modal")).toContainText("13/48");
+  await expect(page.getByTestId("quantize-preview-modal")).toContainText("67/96");
+  await expect(page.getByTestId("quantize-preview-modal")).toContainText("1/4");
+  await expect(page.getByTestId("quantize-preview-modal")).toContainText("3/4");
+
+  // Cancel leaves source untouched
+  await page.getByTestId("quantize-cancel-btn").click();
+  await expect(page.getByTestId("quantized-input-badge")).toHaveCount(0);
+
+  // Reopen & apply -> arranges quantized copy while raw source stays 13/48q
+  await page.getByTestId("quantize-preview-btn").click();
+  await page.getByTestId("quantize-apply-btn").click();
+  await expect(page.getByTestId("quantized-input-badge")).toBeVisible();
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
+  await expect(page.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-onset-q", "1/4");
+
+  // Trigger an infeasible arrange on the SAME source using explicit time_scale=1/2 (60 BPM < 100), then copy unverified draft while preserving group #1
+  await page.getByTestId("roll-note-sparse_00001").click();
+  await page.getByTestId("selected-pitch-select").selectOption("93");
+  await page.getByTestId("arrange-timescale-select").selectOption("1/2");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await page.getByTestId("copy-source-as-draft-btn").click();
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("export-midi-btn").click();
+  await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "fail");
+
+  // Original edited sparse from group #1 stays preserved!
+  await page.getByTestId("view-tab-sparse").click();
+  await expect(page.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-pitch", "93");
+
+  // 2) True 40 BPM linear score -> discard unsaved changes on previous score, confirm default auto search is no_feasible_candidate -> draft keeps 40 BPM, plays, yet blocks export
+  const xml40Path = testInfo.outputPath("slow_40.musicxml");
+  fs.writeFileSync(xml40Path, makeDualStaffXml({ initialBpm: "40" }), "utf-8");
+  await page.getByTestId("score-file-input").setInputFiles(xml40Path);
+  await page.getByTestId("unsaved-discard-btn").click();
+  await page.getByTestId("arrange-timescale-select").selectOption("");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await page.getByTestId("copy-source-as-draft-btn").click();
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("play-pause-btn").click();
+  await expect
+    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { playing: boolean; scheduledNotes: number } }).__musicboxAudioStats?.scheduledNotes ?? 0))
+    .toBeGreaterThan(0);
+  await page.getByTestId("stop-btn").click();
+  await page.getByTestId("export-musicxml-btn").click();
+  await expect(page.getByTestId("musicxml-readback-status")).toHaveAttribute("data-status", "fail");
+
+  // 3) Missing initial_bpm -> prompt, retry with 120; plus repeated+no-tempo still blocked after retry, and valid .mxl import
+  const noTempoRepeatPath = testInfo.outputPath("no_tempo_repeat.musicxml");
+  fs.writeFileSync(noTempoRepeatPath, makeDualStaffXml({ initialBpm: null, withRepeat: true }), "utf-8");
+  await page.getByTestId("score-file-input").setInputFiles(noTempoRepeatPath);
+  await expect(page.getByTestId("initial-bpm-prompt")).toBeVisible();
+  await page.getByTestId("initial-bpm-input").fill("120");
+  await page.getByTestId("retry-initial-bpm-btn").click();
+  await expect(page.getByTestId("global-error")).toContainText("unexpanded_navigation");
+
+  const noTempoPath = testInfo.outputPath("no_tempo.musicxml");
+  fs.writeFileSync(noTempoPath, makeDualStaffXml({ initialBpm: null }), "utf-8");
+  await page.getByTestId("score-file-input").setInputFiles(noTempoPath);
+  await expect(page.getByTestId("initial-bpm-prompt")).toBeVisible();
+  await page.getByTestId("initial-bpm-input").fill("120");
+  await page.getByTestId("retry-initial-bpm-btn").click();
+  await page.getByTestId("unsaved-discard-btn").click();
+  await expect(page.getByTestId("source-status")).toContainText("@0q=120BPM");
+
+  const mxlPath = testInfo.outputPath("piano.mxl");
+  const mxlBytes = makeUncompressedOrDeflatedZip([
+    {
+      name: "META-INF/container.xml",
+      content: Buffer.from('<container><rootfiles><rootfile full-path="score.musicxml" media-type="application/vnd.recordare.musicxml+xml"/></rootfiles></container>', "utf-8"),
+    },
+    { name: "score.musicxml", content: Buffer.from(makeDualStaffXml({ initialBpm: "120" }), "utf-8") },
+  ]);
+  fs.writeFileSync(mxlPath, mxlBytes);
+  await page.getByTestId("score-file-input").setInputFiles(mxlPath);
+  await expect(page.getByTestId("source-status")).toContainText("源谱音符: 5");
+});

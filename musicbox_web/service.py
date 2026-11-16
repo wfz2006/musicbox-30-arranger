@@ -66,8 +66,12 @@ class ValidationFailedError(ServiceError):
     status_code = 422
 
 
-def import_uploaded_score(filename: str, content: bytes) -> dict[str, Any]:
-    """Parse an uploaded .mid/.midi/.musicxml/.xml file into a sanitized ScoreWire dict."""
+def import_uploaded_score(
+    filename: str,
+    content: bytes,
+    initial_bpm: str | None = None,
+) -> dict[str, Any]:
+    """Parse an uploaded .mid/.midi/.musicxml/.xml/.mxl file into a sanitized ScoreWire dict."""
     if not content:
         raise BadRequestError("empty_upload", "Uploaded file is empty.")
     if len(content) > MAX_UPLOAD_BYTES:
@@ -78,10 +82,10 @@ def import_uploaded_score(filename: str, content: bytes) -> dict[str, Any]:
 
     safe_name = Path(filename or "upload").name
     ext = Path(safe_name).suffix.lower()
-    if ext not in (".mid", ".midi", ".musicxml", ".xml"):
+    if ext not in (".mid", ".midi", ".musicxml", ".xml", ".mxl"):
         raise ValidationFailedError(
             "unsupported_input",
-            f"Unsupported file extension '{ext}'. W1 accepts .mid, .midi, .musicxml, and .xml.",
+            f"Unsupported file extension '{ext}'. Accepted formats: .mid, .midi, .musicxml, .xml, and .mxl.",
             issues=[{"code": "unsupported_input", "subcode": "unsupported_extension", "extension": ext, "event_ids": []}],
         )
 
@@ -89,7 +93,11 @@ def import_uploaded_score(filename: str, content: bytes) -> dict[str, Any]:
         tmp_path = Path(tmp_dir) / f"input{ext}"
         tmp_path.write_bytes(content)
         try:
-            score = load_midi(tmp_path) if ext in (".mid", ".midi") else load_score(tmp_path)
+            score = (
+                load_midi(tmp_path)
+                if ext in (".mid", ".midi")
+                else load_score(tmp_path, initial_bpm=initial_bpm)
+            )
         except UnsupportedScoreError as exc:
             sanitized_issues = _strip_local_paths(
                 [
@@ -123,10 +131,18 @@ def arrange_wire_score(source_wire: dict[str, Any], options: dict[str, Any] | No
     allowed_opts: dict[str, Any] = {}
     if "texture" in opts and opts["texture"] is not None:
         allowed_opts["texture"] = str(opts["texture"])
-    if "melody_part" in opts and opts["melody_part"]:
-        allowed_opts["melody_part"] = str(opts["melody_part"])
+    for selector_key in ("melody_part", "melody_staff", "melody_voice"):
+        if selector_key in opts and opts[selector_key] is not None:
+            allowed_opts[selector_key] = str(opts[selector_key])
     if "transpose" in opts and opts["transpose"] is not None:
-        allowed_opts["transpose"] = int(opts["transpose"])
+        try:
+            allowed_opts["transpose"] = int(opts["transpose"])
+        except (TypeError, ValueError) as exc:
+            raise ValidationFailedError(
+                "unsupported_input",
+                f"Invalid transpose option: {opts['transpose']!r}",
+                issues=[{"code": "invalid_transpose", "value": opts["transpose"]}],
+            ) from exc
     if "time_scale" in opts and opts["time_scale"] is not None:
         allowed_opts["time_scale"] = opts["time_scale"]
 

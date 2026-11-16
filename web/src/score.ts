@@ -99,6 +99,9 @@ export interface ArrangeResponseWire {
   analysis: Record<string, unknown>;
   candidates: {
     melody_part?: string;
+    melody_staff?: string | null;
+    melody_voice?: string | null;
+    melody_selection_method?: string | null;
     selected?: {
       time_scale?: string;
       transpose_semitones?: number;
@@ -110,6 +113,151 @@ export interface ArrangeResponseWire {
   };
   variants: Record<string, ScoreWire>;
   changes: Record<string, unknown> | Array<Record<string, unknown>>;
+}
+
+export interface SourceStreamSummary {
+  part: string;
+  partName: string;
+  staff: string;
+  voice: string;
+  eventCount: number;
+  distinctOnsetCount: number;
+  medianMidi: number;
+  minMidi: number;
+  maxMidi: number;
+  isEstimatedTopPart: boolean;
+}
+
+function getAttackSourceRefs(ev: NoteEventWire): SourceRefWire[] {
+  if (!ev.source_refs || ev.source_refs.length === 0) {
+    return [
+      {
+        part: ev.part,
+        measure: "1",
+        measure_index: 0,
+        note_index: 1,
+        onset_q: ev.onset_q,
+        duration_q: ev.duration_q,
+        voice: ev.voice,
+        staff: ev.staff,
+        midi: ev.midi,
+        pitch: null,
+      },
+    ];
+  }
+  const exact = ev.source_refs.filter((r) => r.onset_q === null || r.onset_q === ev.onset_q);
+  if (exact.length > 0) return exact;
+  return ev.source_refs;
+}
+
+export function eventMatchesSourceSelection(
+  ev: NoteEventWire,
+  selection: { part?: string; staff?: string; voice?: string }
+): boolean {
+  const part = selection.part?.trim() || undefined;
+  const staff = selection.staff?.trim() || undefined;
+  const voice = selection.voice?.trim() || undefined;
+  for (const ref of getAttackSourceRefs(ev)) {
+    if (part !== undefined && ref.part !== part) continue;
+    if (staff !== undefined && ref.staff !== staff) continue;
+    if (voice !== undefined && ref.voice !== voice) continue;
+    return true;
+  }
+  return false;
+}
+
+export function summarizeSourceStreams(score: ScoreWire): {
+  streams: SourceStreamSummary[];
+  estimatedPart: string | null;
+  partEventCounts: Record<string, number>;
+} {
+  const partEvents = new Map<string, number[]>();
+  const streamEvents = new Map<string, { part: string; staff: string; voice: string; events: NoteEventWire[] }>();
+  for (const ev of score.events) {
+    const pArr = partEvents.get(ev.part) ?? [];
+    pArr.push(ev.midi);
+    partEvents.set(ev.part, pArr);
+
+    const seenForEv = new Set<string>();
+    for (const ref of getAttackSourceRefs(ev)) {
+      const k = `${ref.part}\u0000${ref.staff}\u0000${ref.voice}`;
+      if (seenForEv.has(k)) continue;
+      seenForEv.add(k);
+      let entry = streamEvents.get(k);
+      if (!entry) {
+        entry = { part: ref.part, staff: ref.staff, voice: ref.voice, events: [] };
+        streamEvents.set(k, entry);
+      }
+      entry.events.push(ev);
+    }
+  }
+
+  let estimatedPart: string | null = null;
+  let bestKey: [number, number, number] | null = null;
+  const partEventCounts: Record<string, number> = {};
+  score.parts.forEach((pid, idx) => {
+    const midis = [...(partEvents.get(pid) ?? [])].sort((a, b) => a - b);
+    partEventCounts[pid] = midis.length;
+    if (midis.length === 0) return;
+    const median = midis[Math.floor(midis.length / 2)];
+    const mean = midis.reduce((s, m) => s + m, 0) / midis.length;
+    if (
+      !bestKey ||
+      median > bestKey[0] ||
+      (median === bestKey[0] && (mean > bestKey[1] || (mean === bestKey[1] && -idx > bestKey[2])))
+    ) {
+      bestKey = [median, mean, -idx];
+      estimatedPart = pid;
+    }
+  });
+
+  const partOrder = new Map(score.parts.map((pid, idx) => [pid, idx]));
+  const streams: SourceStreamSummary[] = [...streamEvents.values()]
+    .map((entry) => {
+      const sortedMidis = entry.events.map((e) => e.midi).sort((a, b) => a - b);
+      const distinctOnsets = new Set(entry.events.map((e) => e.onset_q)).size;
+      return {
+        part: entry.part,
+        partName: score.part_names[entry.part] ?? entry.part,
+        staff: entry.staff,
+        voice: entry.voice,
+        eventCount: entry.events.length,
+        distinctOnsetCount: distinctOnsets,
+        medianMidi: sortedMidis[Math.floor(sortedMidis.length / 2)] ?? 0,
+        minMidi: sortedMidis[0] ?? 0,
+        maxMidi: sortedMidis[sortedMidis.length - 1] ?? 0,
+        isEstimatedTopPart: entry.part === estimatedPart,
+      };
+    })
+    .sort((a, b) => {
+      const pa = partOrder.get(a.part) ?? 9999;
+      const pb = partOrder.get(b.part) ?? 9999;
+      if (pa !== pb) return pa - pb;
+      if (a.staff !== b.staff) return a.staff.localeCompare(b.staff);
+      return a.voice.localeCompare(b.voice);
+    });
+
+  return { streams, estimatedPart, partEventCounts };
+}
+
+export function filterSourceEventsForSelection(
+  score: ScoreWire,
+  selection: { part?: string; staff?: string; voice?: string }
+): Set<string> {
+  const { estimatedPart } = summarizeSourceStreams(score);
+  const effectivePart = selection.part?.trim() || estimatedPart || undefined;
+  const effSelection = {
+    part: effectivePart,
+    staff: selection.staff?.trim() || undefined,
+    voice: selection.voice?.trim() || undefined,
+  };
+  const ids = new Set<string>();
+  for (const ev of score.events) {
+    if (eventMatchesSourceSelection(ev, effSelection)) {
+      ids.add(ev.id);
+    }
+  }
+  return ids;
 }
 
 export interface RevisionValidationState {

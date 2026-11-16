@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -64,7 +64,10 @@ def create_app(dist_dir: Path | None = None) -> FastAPI:
         return get_profile()
 
     @app.post("/api/v1/import")
-    async def api_import(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def api_import(
+        file: UploadFile = File(...),
+        initial_bpm: str | None = Form(default=None),
+    ) -> dict[str, Any]:
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -79,7 +82,7 @@ def create_app(dist_dir: Path | None = None) -> FastAPI:
                 )
             chunks.append(chunk)
         content = b"".join(chunks)
-        return import_uploaded_score(file.filename or "upload", content)
+        return import_uploaded_score(file.filename or "upload", content, initial_bpm=initial_bpm)
 
     @app.post("/api/v1/arrange")
     async def api_arrange(payload: ArrangeRequest) -> dict[str, Any]:
