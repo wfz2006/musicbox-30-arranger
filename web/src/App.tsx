@@ -38,7 +38,15 @@ import {
   type EditorSession,
   type NoteClipboardItem,
 } from "./editorCommands";
-import { createPlayheadSource, WorkbenchPianoRoll, type CommitRollMeta } from "./pianoRoll";
+import {
+  createPlayheadSource,
+  WorkbenchPianoRoll,
+  type CommitRollMeta,
+  type HistoricalMarker,
+} from "./pianoRoll";
+import { NoteInspectorPanel } from "./NoteInspectorPanel";
+import { RuleAndExportPanel } from "./RuleAndExportPanel";
+import { type DragPreviewSummary, type ResolvedChangeTarget } from "./workbenchHelpers";
 import {
   clampVolume,
   computeLoopWindowSec,
@@ -61,7 +69,6 @@ import {
 } from "./projectStore";
 import { countOffGridEvents, previewMidiQuantization, type QuantizationPreview } from "./quantize";
 import {
-  addFraction,
   applyExportFailure,
   applyExportPending,
   applyExportSuccess,
@@ -83,8 +90,6 @@ import {
   numberToFraction,
   parseFraction,
   quarterToSeconds,
-  stepAllowedPitch,
-  subFraction,
   summarizeSourceStreams,
   type ArrangeOwnershipToken,
   type FractionVal,
@@ -236,6 +241,32 @@ export const App: React.FC = () => {
     midi?: number | null;
     seq: number;
   } | null>(null);
+  const [followPlayhead, setFollowPlayhead] = useState<boolean>(true);
+  const [jumpToPlayheadSeq, setJumpToPlayheadSeq] = useState<number>(0);
+  const [dragPreview, setDragPreview] = useState<DragPreviewSummary | null>(null);
+  const [historicalMarker, setHistoricalMarker] = useState<HistoricalMarker | null>(null);
+
+  const [importMenuOpen, setImportMenuOpen] = useState<boolean>(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [isNarrowDesktop, setIsNarrowDesktop] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 1220 : false
+  );
+  const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(false);
+
+  const importMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const importButtonRef = useRef<HTMLButtonElement | null>(null);
+  const exportMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement | null>(null);
+  const paletteMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const paletteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const scoreFileInputRef = useRef<HTMLInputElement | null>(null);
+  const boxDraftInputRef = useRef<HTMLInputElement | null>(null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const rightAsideRef = useRef<HTMLElement | null>(null);
+  const rightDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const rightDrawerCloseRef = useRef<HTMLButtonElement | null>(null);
 
   const [timbre, setTimbre] = useState<AuditionTimbre>("music_box");
   const [volume, setVolume] = useState<number>(0.75);
@@ -722,6 +753,8 @@ export const App: React.FC = () => {
       playheadSource.set(mappedQNum);
       setPlayheadQ(mappedQNum);
       setPlayheadSec(mappedSec);
+      setHistoricalMarker(null);
+      setDragPreview(null);
       if (nextScore && playerRef.current) {
         playerRef.current.updateScoreMetadata(nextScore);
         if (wasPlaying) {
@@ -748,6 +781,11 @@ export const App: React.FC = () => {
       playerRef.current?.stop();
       setGlobalError(null);
       setEditorNotice(null);
+      setHistoricalMarker(null);
+      setDragPreview(null);
+      setImportMenuOpen(false);
+      setExportMenuOpen(false);
+      setPaletteOpen(false);
       setPendingAction(null);
       setPendingInitialBpmPrompt(null);
       setQuantizePreview(null);
@@ -902,6 +940,66 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncViewportMode = () => {
+      const narrow = window.innerWidth < 1220;
+      setIsNarrowDesktop(narrow);
+      if (!narrow) {
+        setRightDrawerOpen(false);
+      }
+    };
+    syncViewportMode();
+    window.addEventListener("resize", syncViewportMode);
+    return () => window.removeEventListener("resize", syncViewportMode);
+  }, []);
+
+  useEffect(() => {
+    const handlePointerDownOutside = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (importMenuOpen && importMenuWrapRef.current && !importMenuWrapRef.current.contains(t)) {
+        setImportMenuOpen(false);
+      }
+      if (exportMenuOpen && exportMenuWrapRef.current && !exportMenuWrapRef.current.contains(t)) {
+        setExportMenuOpen(false);
+      }
+      if (paletteOpen && paletteMenuWrapRef.current && !paletteMenuWrapRef.current.contains(t)) {
+        setPaletteOpen(false);
+      }
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (importMenuOpen) {
+        setImportMenuOpen(false);
+        importButtonRef.current?.focus();
+      } else if (exportMenuOpen) {
+        setExportMenuOpen(false);
+        exportButtonRef.current?.focus();
+      } else if (paletteOpen) {
+        setPaletteOpen(false);
+        paletteButtonRef.current?.focus();
+      } else if (isNarrowDesktop && rightDrawerOpen) {
+        setRightDrawerOpen(false);
+        rightDrawerTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDownOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDownOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [importMenuOpen, exportMenuOpen, paletteOpen, isNarrowDesktop, rightDrawerOpen]);
+
+  useEffect(() => {
+    if (isNarrowDesktop && rightDrawerOpen) {
+      window.requestAnimationFrame(() => {
+        rightDrawerCloseRef.current?.focus();
+      });
+    }
+  }, [isNarrowDesktop, rightDrawerOpen]);
+
+  useEffect(() => {
     const player = new WorkbenchPlayer({
       onPositionQuarter: (q, sec) => {
         playheadSource.set(q);
@@ -1024,6 +1122,8 @@ export const App: React.FC = () => {
       playerRef.current?.updateScoreMetadata(present.score);
       updateHasUnsavedChanges(true);
       setEditorNotice(null);
+      setHistoricalMarker(null);
+      setDragPreview(null);
       if (nextSelectedIds !== undefined) {
         setSelectedIds(nextSelectedIds);
       }
@@ -1044,6 +1144,11 @@ export const App: React.FC = () => {
     playerRef.current?.stop();
     setGlobalError(null);
     setEditorNotice("已创建空白 4/4（120 BPM）八音盒工程。");
+    setHistoricalMarker(null);
+    setDragPreview(null);
+    setImportMenuOpen(false);
+    setExportMenuOpen(false);
+    setPaletteOpen(false);
     setPendingAction(null);
     setPendingInitialBpmPrompt(null);
     setQuantizePreview(null);
@@ -1127,6 +1232,11 @@ export const App: React.FC = () => {
       playerRef.current?.stop();
       setGlobalError(null);
       setEditorNotice(null);
+      setHistoricalMarker(null);
+      setDragPreview(null);
+      setImportMenuOpen(false);
+      setExportMenuOpen(false);
+      setPaletteOpen(false);
       setPendingInitialBpmPrompt(null);
       setQuantizePreview(null);
       setInfeasibleInfo(null);
@@ -2006,6 +2116,7 @@ export const App: React.FC = () => {
     const onset = issue.onset_q ? fractionToNumber(parseFraction(issue.onset_q)) : 0;
     const ev = displayedScore?.events.find((e) => e.id === firstId);
     const midi = issue.midi ?? ev?.midi ?? null;
+    setHistoricalMarker(null);
     handleSeek(onset);
     setScrollTrigger((prev) => ({ q: onset, midi, seq: (prev?.seq ?? 0) + 1 }));
   };
@@ -2014,6 +2125,7 @@ export const App: React.FC = () => {
     const ev = displayedScore?.events.find((e) => e.id === evId);
     if (!ev) return;
     const onset = fractionToNumber(parseFraction(ev.onset_q));
+    setHistoricalMarker(null);
     setSelectedIds([ev.id]);
     handleSeek(onset);
     setScrollTrigger((prev) => ({ q: onset, midi: ev.midi, seq: (prev?.seq ?? 0) + 1 }));
@@ -2023,12 +2135,48 @@ export const App: React.FC = () => {
     if (!displayedScore) return;
     try {
       const onsetNum = fractionToNumber(parseFraction(onsetQStr));
+      setHistoricalMarker(null);
       handleSeek(onsetNum);
       setScrollTrigger((prev) => ({ q: onsetNum, midi: midiVal ?? null, seq: (prev?.seq ?? 0) + 1 }));
     } catch {
       // Ignore parse failures
     }
   };
+
+  const handleJumpToResolvedChangeTarget = (
+    resolved: Extract<ResolvedChangeTarget, { status: "matched" | "historical" }>
+  ) => {
+    if (!displayedScore) return;
+    const onsetNum = resolved.targetOnsetNum;
+    const midiVal = resolved.assignedMidi ?? null;
+    handleSeek(onsetNum);
+    setScrollTrigger((prev) => ({ q: onsetNum, midi: midiVal, seq: (prev?.seq ?? 0) + 1 }));
+
+    if (resolved.status === "matched") {
+      setHistoricalMarker(null);
+      setSelectedIds([resolved.matchedEventId]);
+      setEditorNotice(null);
+      return;
+    }
+
+    setSelectedIds([]);
+    setHistoricalMarker((prev) => ({
+      q: onsetNum,
+      midi: midiVal,
+      label: `原落点 ${resolved.targetOnsetQ}q · ${resolved.assignedPitchLabel}`,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    setEditorNotice(
+      `已定位历史改编落点 ${resolved.targetOnsetQ}q · ${resolved.assignedPitchLabel}（对应音符已移动或删除）。`
+    );
+  };
+
+  const closeRightDrawer = useCallback(() => {
+    setRightDrawerOpen(false);
+    window.requestAnimationFrame(() => {
+      rightDrawerTriggerRef.current?.focus();
+    });
+  }, []);
 
   const currentIssues: IssueWire[] =
     targetRevision && activeView !== "source" ? targetRevision.validation.issues : [];
@@ -2093,254 +2241,447 @@ export const App: React.FC = () => {
     return null;
   }, [sourceScore, displayedScore, activeView, activeGroup, playheadQ]);
 
+  const currentMeasureLabel = useMemo(() => {
+    if (!displayedScore || displayedScore.measures.length === 0) return "1";
+    for (let i = displayedScore.measures.length - 1; i >= 0; i -= 1) {
+      const m = displayedScore.measures[i];
+      const start = fractionToNumber(parseFraction(m.start_q));
+      if (playheadQ + 1e-6 >= start) {
+        return m.measure;
+      }
+    }
+    return displayedScore.measures[0].measure;
+  }, [displayedScore, playheadQ]);
+
+  const anyModalOpen = Boolean(pendingAction || quantizePreview || draftConflictOpen);
+
   return (
     <div className="workbench-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <div className="brand-title">
-            <span className="brand-mark">30</span>
-            <span>八音盒工作台 · W3</span>
+      <header className="topbar" data-testid="workbench-topbar">
+        <div className="topbar-row file-bar" data-testid="file-bar">
+          <div className="file-bar-left">
+            <div className="brand-title">
+              <span className="brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="14" height="14" fill="currentColor">
+                  <rect x="2" y="7" width="2" height="7" rx="1" />
+                  <rect x="6" y="4" width="2" height="10" rx="1" />
+                  <rect x="10" y="6" width="2" height="8" rx="1" />
+                  <rect x="14" y="3" width="2" height="11" rx="1" />
+                </svg>
+              </span>
+              <span>八音盒工作台</span>
+            </div>
+
+            {(targetRevision || sourceFilename) && (
+              <div className="project-badge-group">
+                <span className="file-pill" data-testid="project-title-pill" title={projectTitle}>
+                  {projectTitle}
+                  {hasUnsavedChanges ? " *" : ""}
+                </span>
+                {hasUnsavedChanges && (
+                  <span className="dirty-tag" aria-label="有未保存改动">
+                    未保存
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="new-score-btn"
-            onClick={handleRequestNewScore}
-          >
-            新建
-          </button>
+          <div className="file-bar-status">
+            {editorNotice && (
+              <div
+                className="inline-notice-pill"
+                data-testid="editor-notice"
+                role="status"
+                title={editorNotice}
+              >
+                {editorNotice}
+              </div>
+            )}
+          </div>
 
-          <label className="btn upload-label" title="打开已有 MIDI / MusicXML / MXL 盒谱直接进入可编辑草稿">
-            打开盒谱
-            <input
-              type="file"
-              accept=".mid,.midi,.musicxml,.xml,.mxl"
-              data-testid="open-box-draft-input"
-              onChange={(e) => void handleUploadWithMode(e, "box_draft")}
-              className="sr-only"
-            />
-          </label>
+          <div className="file-bar-actions">
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="new-score-btn"
+              onClick={handleRequestNewScore}
+            >
+              新建
+            </button>
 
-          <label
-            className="btn upload-label"
-            title="作为只读源谱导入钢琴 MIDI / MusicXML / MXL，选主旋律后生成简洁与流动两版"
-          >
-            导入钢琴谱
+            {/* Hidden native file inputs stay mounted for programmatic & E2E triggering */}
             <input
+              ref={scoreFileInputRef}
               type="file"
               accept=".mid,.midi,.musicxml,.xml,.mxl"
               data-testid="score-file-input"
               onChange={(e) => void handleUploadWithMode(e, "auto_piano")}
               className="sr-only"
+              tabIndex={-1}
             />
-          </label>
-
-          <label className="btn upload-label" title="打开 .musicbox.json 工程文件">
-            打开工程
             <input
+              ref={boxDraftInputRef}
+              type="file"
+              accept=".mid,.midi,.musicxml,.xml,.mxl"
+              data-testid="open-box-draft-input"
+              onChange={(e) => void handleUploadWithMode(e, "box_draft")}
+              className="sr-only"
+              tabIndex={-1}
+            />
+            <input
+              ref={projectFileInputRef}
               type="file"
               accept=".json,.musicbox.json"
               data-testid="open-project-input"
               onChange={(e) => void handleOpenProjectFile(e)}
               className="sr-only"
+              tabIndex={-1}
             />
-          </label>
 
-          <button
-            type="button"
-            className="btn"
-            data-testid="save-project-btn"
-            disabled={!displayedScore}
-            onClick={handleSaveProjectDownload}
-          >
-            保存工程 (.musicbox.json)
-          </button>
+            <div className="menu-anchor" ref={importMenuWrapRef}>
+              <button
+                ref={importButtonRef}
+                type="button"
+                className="btn btn-compact"
+                data-testid="import-menu-btn"
+                aria-haspopup="menu"
+                aria-expanded={importMenuOpen}
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  setImportMenuOpen((v) => !v);
+                }}
+              >
+                导入 ▾
+              </button>
+              {importMenuOpen && (
+                <div className="popover-menu" role="menu" data-testid="import-menu-popover">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item-btn"
+                    data-testid="menu-import-piano-btn"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      scoreFileInputRef.current?.click();
+                    }}
+                  >
+                    <strong>导入钢琴谱</strong>
+                    <span className="menu-item-desc">作为只读源谱导入，选主旋律自动改编 (MIDI / MusicXML / MXL)</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item-btn"
+                    data-testid="menu-open-box-draft-btn"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      boxDraftInputRef.current?.click();
+                    }}
+                  >
+                    <strong>打开盒谱</strong>
+                    <span className="menu-item-desc">打开已有八音盒 MIDI / MusicXML / MXL 直接编辑</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item-btn"
+                    data-testid="menu-open-project-btn"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      projectFileInputRef.current?.click();
+                    }}
+                  >
+                    <strong>打开工程</strong>
+                    <span className="menu-item-desc">载入 .musicbox.json 工程存档与历史改稿</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
-          {(targetRevision || sourceFilename) && (
-            <span className="file-pill" data-testid="project-title-pill" title={projectTitle}>
-              {projectTitle}
-              {hasUnsavedChanges ? " *" : ""}
-            </span>
-          )}
-        </div>
-
-        <div className="topbar-center">
-          <button
-            type="button"
-            className="btn"
-            data-testid="play-pause-btn"
-            disabled={!displayedScore}
-            onClick={() => void handlePlayPause()}
-          >
-            {playing ? "暂停" : "播放"}
-          </button>
-          <button
-            type="button"
-            className="btn"
-            data-testid="stop-btn"
-            disabled={!displayedScore}
-            onClick={handleStop}
-          >
-            停止
-          </button>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(1, totalQNum)}
-            step={0.25}
-            value={Math.min(playheadQ, Math.max(1, totalQNum))}
-            disabled={!displayedScore}
-            data-testid="seek-slider"
-            className="seek-slider"
-            aria-label="播放位置"
-            onChange={(e) => handleSeek(Number(e.target.value))}
-          />
-          <span className="clock-readout" data-testid="playhead-readout">
-            {playheadQ.toFixed(2)}q · {formatTimeSec(playheadSec)}
-          </span>
-          <label className="timbre-wrap">
-            <span>试听音色</span>
-            <select
-              value={timbre}
-              data-testid="timbre-select"
-              onChange={(e) => void handleTimbreChange(e.target.value as AuditionTimbre)}
-            >
-              <option value="music_box">八音盒 (本地合成)</option>
-              <option value="piano">柔和钢琴 (本地合成)</option>
-              <option value="glockenspiel">钟琴 (本地合成)</option>
-            </select>
-          </label>
-          <label className="timbre-wrap" title="试听总音量 (0–100%)">
-            <span>音量</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={volume}
-              data-testid="volume-slider"
-              className="volume-slider"
-              aria-label="试听音量"
-              onChange={(e) => handleVolumeChange(Number(e.target.value))}
-            />
-            <span className="volume-pct" data-testid="volume-readout">
-              {Math.round(volume * 100)}%
-            </span>
-          </label>
-          <div className="loop-controls" data-testid="loop-controls">
             <button
               type="button"
-              className={`btn btn-small ${loopEnabled ? "btn-primary" : ""}`}
-              data-testid="loop-toggle-btn"
-              data-enabled={loopEnabled ? "true" : "false"}
-              onClick={() => handleLoopChange(!loopEnabled, loopStartQ, loopEndQ)}
+              className="btn btn-compact"
+              data-testid="save-project-btn"
+              disabled={!displayedScore}
+              title="保存工程 (.musicbox.json)"
+              onClick={handleSaveProjectDownload}
             >
-              循环
+              保存工程
             </button>
-            <input
-              type="number"
-              min={0}
-              step={0.25}
-              value={loopStartQ}
-              data-testid="loop-start-input"
-              className="loop-input"
-              aria-label="循环起点拍"
-              onChange={(e) => handleLoopChange(loopEnabled, Number(e.target.value), loopEndQ)}
-            />
-            <span>–</span>
-            <input
-              type="number"
-              min={0.25}
-              step={0.25}
-              value={loopEndQ}
-              data-testid="loop-end-input"
-              className="loop-input"
-              aria-label="循环终点拍"
-              onChange={(e) => handleLoopChange(loopEnabled, loopStartQ, Number(e.target.value))}
-            />
-            <span className="loop-sec-readout" data-testid="loop-duration-readout">
-              ({loopDurationSec.toFixed(2)}s)
-            </span>
-          </div>
-          <div
-            className="audio-meter"
-            data-testid="audio-meter"
-            data-rms={signalStats.lastRms.toFixed(6)}
-            data-peak-rms={signalStats.peakRms.toFixed(6)}
-            title="Web Audio Analyser 实时信号电平"
-          >
-            <div
-              className="audio-meter-bar"
-              style={{ width: `${Math.min(100, Math.round(signalStats.lastRms * 500))}%` }}
-            />
-            <span className="audio-meter-label">
-              RMS {signalStats.lastRms.toFixed(3)} (峰值 {signalStats.peakRms.toFixed(3)})
-            </span>
+
+            <div className="menu-anchor" ref={exportMenuWrapRef}>
+              <button
+                ref={exportButtonRef}
+                type="button"
+                className="btn btn-compact btn-primary"
+                data-testid="export-menu-btn"
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                disabled={!targetRevision || controlsBusy}
+                onClick={() => {
+                  setImportMenuOpen(false);
+                  setExportMenuOpen((v) => !v);
+                }}
+              >
+                导出乐谱 ▾
+              </button>
+              {exportMenuOpen && targetRevision && (
+                <div className="popover-menu popover-menu--right" role="menu" data-testid="export-menu-popover">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item-btn"
+                    data-testid="export-midi-btn"
+                    disabled={controlsBusy}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportFormat("midi");
+                    }}
+                  >
+                    <strong>下载 MIDI (.mid)</strong>
+                    <span className="menu-item-desc">导出 Program 10 八音盒标准 MIDI 并独立回读校验</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item-btn"
+                    data-testid="export-musicxml-btn"
+                    disabled={controlsBusy}
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      void handleExportFormat("musicxml");
+                    }}
+                  >
+                    <strong>下载 MusicXML (.musicxml)</strong>
+                    <span className="menu-item-desc">导出压缩/记谱规范 MusicXML 并独立回读校验</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        <div className="topbar-right">
-          <span
-            className={`busy-badge busy-${busyKind}`}
-            data-testid="busy-indicator"
-            data-busy-kind={busyKind}
-          >
-            {busyKind === "importing"
-              ? "正在导入…"
-              : busyKind === "arranging"
-                ? "正在改编…"
-                : busyKind === "checking"
-                  ? "处理中…"
-                  : "就绪"}
-          </span>
-          {targetRevision && (
-            <>
-              <span className="rev-badge" data-testid="revision-badge">
-                {targetRevision.revisionId}
+        <div className="topbar-row transport-bar" data-testid="transport-bar">
+          <div className="transport-left">
+            <div className="transport-buttons">
+              <button
+                type="button"
+                className={`btn btn-compact btn-transport ${playing ? "btn-primary" : ""}`}
+                data-testid="play-pause-btn"
+                disabled={!displayedScore}
+                onClick={() => void handlePlayPause()}
+              >
+                <svg viewBox="0 0 12 12" width="10" height="10" fill="currentColor" aria-hidden="true">
+                  {playing ? (
+                    <>
+                      <rect x="2" y="2" width="3" height="8" rx="0.5" />
+                      <rect x="7" y="2" width="3" height="8" rx="0.5" />
+                    </>
+                  ) : (
+                    <polygon points="2,1 11,6 2,11" />
+                  )}
+                </svg>
+                <span>{playing ? "暂停" : "播放"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact btn-transport"
+                data-testid="stop-btn"
+                disabled={!displayedScore}
+                onClick={handleStop}
+              >
+                <svg viewBox="0 0 12 12" width="10" height="10" fill="currentColor" aria-hidden="true">
+                  <rect x="2" y="2" width="8" height="8" rx="1" />
+                </svg>
+                <span>停止</span>
+              </button>
+            </div>
+
+            <div className="transport-clock-cluster">
+              <input
+                type="range"
+                min={0}
+                max={Math.max(1, totalQNum)}
+                step={0.25}
+                value={Math.min(playheadQ, Math.max(1, totalQNum))}
+                disabled={!displayedScore}
+                data-testid="seek-slider"
+                className="seek-slider"
+                aria-label="播放位置"
+                onChange={(e) => handleSeek(Number(e.target.value))}
+              />
+              <span className="clock-readout" data-testid="playhead-readout">
+                {playheadQ.toFixed(2)}q · {formatTimeSec(playheadSec)}
               </span>
-              <span
-                className={`status-badge status-${targetRevision.validation.status}`}
-                data-testid="rule-status-badge"
-                data-status={targetRevision.validation.status}
-              >
-                {targetRevision.validation.status === "pass"
-                  ? "规则通过"
-                  : targetRevision.validation.status === "fail"
-                    ? `规则错误 (${targetRevision.validation.issues.length})`
-                    : targetRevision.validation.status === "checking"
-                      ? "校验中…"
-                      : "校验已过期"}
+              <span className="bar-readout tabular-num" data-testid="playhead-bar-readout">
+                第 {currentMeasureLabel} 小节
               </span>
+            </div>
+
+            <div className="loop-controls" data-testid="loop-controls">
               <button
                 type="button"
-                className="btn"
-                data-testid="validate-btn"
-                disabled={controlsBusy}
-                onClick={() => void handleValidateCurrent()}
+                className={`btn btn-small ${loopEnabled ? "btn-soft-active" : ""}`}
+                data-testid="loop-toggle-btn"
+                data-enabled={loopEnabled ? "true" : "false"}
+                onClick={() => handleLoopChange(!loopEnabled, loopStartQ, loopEndQ)}
               >
-                校验规则
+                循环
+              </button>
+              <input
+                type="number"
+                min={0}
+                step={0.25}
+                value={loopStartQ}
+                data-testid="loop-start-input"
+                className="loop-input"
+                aria-label="循环起点拍"
+                onChange={(e) => handleLoopChange(loopEnabled, Number(e.target.value), loopEndQ)}
+              />
+              <span className="loop-sep">–</span>
+              <input
+                type="number"
+                min={0.25}
+                step={0.25}
+                value={loopEndQ}
+                data-testid="loop-end-input"
+                className="loop-input"
+                aria-label="循环终点拍"
+                onChange={(e) => handleLoopChange(loopEnabled, loopStartQ, Number(e.target.value))}
+              />
+              <span className="loop-sec-readout" data-testid="loop-duration-readout">
+                ({loopDurationSec.toFixed(2)}s)
+              </span>
+            </div>
+
+            <div className="timbre-volume-cluster">
+              <label className="timbre-wrap">
+                <span className="sr-only">试听音色</span>
+                <select
+                  value={timbre}
+                  data-testid="timbre-select"
+                  aria-label="试听音色"
+                  onChange={(e) => void handleTimbreChange(e.target.value as AuditionTimbre)}
+                >
+                  <option value="music_box">八音盒音色</option>
+                  <option value="piano">柔和钢琴</option>
+                  <option value="glockenspiel">钟琴</option>
+                </select>
+              </label>
+              <label className="timbre-wrap" title="试听总音量 (0–100%)">
+                <span className="sr-only">试听音量</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={volume}
+                  data-testid="volume-slider"
+                  className="volume-slider"
+                  aria-label="试听音量"
+                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                />
+                <span className="volume-pct" data-testid="volume-readout">
+                  {Math.round(volume * 100)}%
+                </span>
+              </label>
+            </div>
+
+            <div className="follow-cluster">
+              <button
+                type="button"
+                className={`btn btn-small ${followPlayhead ? "btn-soft-active" : ""}`}
+                data-testid="follow-playhead-btn"
+                aria-pressed={followPlayhead}
+                data-following={followPlayhead ? "true" : "false"}
+                disabled={!displayedScore}
+                onClick={() => setFollowPlayhead((v) => !v)}
+              >
+                跟随播放
               </button>
               <button
                 type="button"
-                className="btn btn-export"
-                data-testid="export-midi-btn"
-                disabled={controlsBusy}
-                onClick={() => void handleExportFormat("midi")}
+                className="btn btn-small"
+                data-testid="jump-to-playhead-btn"
+                disabled={!displayedScore}
+                onClick={() => setJumpToPlayheadSeq((n) => n + 1)}
               >
-                下载 MIDI
+                回到播放头
               </button>
+            </div>
+          </div>
+
+          <div className="transport-right">
+            {/* Hidden diagnostic meters preserved for Web Audio automation & concurrency guards */}
+            <div
+              className="audio-meter sr-only"
+              data-testid="audio-meter"
+              data-rms={signalStats.lastRms.toFixed(6)}
+              data-peak-rms={signalStats.peakRms.toFixed(6)}
+            >
+              <span>
+                RMS {signalStats.lastRms.toFixed(3)} (峰值 {signalStats.peakRms.toFixed(3)})
+              </span>
+            </div>
+            <span
+              className={`busy-badge busy-${busyKind} ${busyKind === "idle" ? "sr-only" : ""}`}
+              data-testid="busy-indicator"
+              data-busy-kind={busyKind}
+            >
+              {busyKind === "importing"
+                ? "正在导入…"
+                : busyKind === "arranging"
+                  ? "正在改编…"
+                  : busyKind === "checking"
+                    ? "处理中…"
+                    : "就绪"}
+            </span>
+
+            {targetRevision && (
+              <>
+                <span className="rev-badge sr-only" data-testid="revision-badge">
+                  {targetRevision.revisionId}
+                </span>
+                <span
+                  className={`status-badge status-${targetRevision.validation.status}`}
+                  data-testid="rule-status-badge"
+                  data-status={targetRevision.validation.status}
+                >
+                  {targetRevision.validation.status === "pass"
+                    ? "规则通过"
+                    : targetRevision.validation.status === "fail"
+                      ? `规则错误 (${targetRevision.validation.issues.length})`
+                      : targetRevision.validation.status === "checking"
+                        ? "校验中…"
+                        : "待校验"}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  data-testid="validate-btn"
+                  disabled={controlsBusy}
+                  onClick={() => void handleValidateCurrent()}
+                >
+                  校验规则
+                </button>
+              </>
+            )}
+
+            {isNarrowDesktop && (
               <button
+                ref={rightDrawerTriggerRef}
                 type="button"
-                className="btn btn-export"
-                data-testid="export-musicxml-btn"
-                disabled={controlsBusy}
-                onClick={() => void handleExportFormat("musicxml")}
+                className={`btn btn-compact ${rightDrawerOpen ? "btn-primary" : ""}`}
+                data-testid="toggle-right-drawer-btn"
+                aria-expanded={rightDrawerOpen}
+                aria-controls="workbench-right-inspector"
+                onClick={() => setRightDrawerOpen((v) => !v)}
               >
-                下载 MusicXML
+                属性与校验
               </button>
-            </>
-          )}
+            )}
+          </div>
         </div>
       </header>
 
@@ -2382,66 +2723,99 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {editorNotice && (
-        <div className="global-banner global-banner--info" data-testid="editor-notice">
-          {editorNotice}
-        </div>
-      )}
-
-      <div className="workspace-grid">
-        <aside className="sidebar-left">
-          <section className="panel-card" data-testid="source-status">
-            <h2>1. 工程与源谱状态</h2>
+      <div className={`workspace-grid ${isNarrowDesktop ? "workspace-grid--narrow" : ""}`}>
+        <aside className="sidebar-left" aria-label="曲谱与方案">
+          <section className="panel-card sidebar-section" data-testid="source-status">
+            <h2>曲谱与方案</h2>
             {!sourceScore && !targetRevision && (
               <p className="muted-copy">
-                点击「新建」从空白开始创作，点击「打开盒谱」直接编辑现有盒谱草稿，或点击「导入钢琴谱」导入 MIDI / MusicXML / MXL 生成两版改编。
+                点击「新建」从空白开始，或点「导入 → 导入钢琴谱 / 打开盒谱 / 打开工程」开始。
               </p>
             )}
+
             {targetRevision && !sourceScore && (
               <div className="meta-list">
-                <div>
-                  <strong>创作模式:</strong> 空白手工编谱（无外部源谱）
-                </div>
+                <div className="muted-copy">手工编谱模式 · 无外部源谱</div>
                 <div>
                   <strong>音符:</strong> {targetRevision.score.event_count} ·{" "}
                   <strong>总拍:</strong> {targetRevision.score.total_q}q ·{" "}
                   <strong>小节:</strong> {targetRevision.score.measure_count}
                 </div>
+                <div className="tempo-panel">
+                  <div className="tempo-panel-row">
+                    <span>小节数: {targetRevision.score.measure_count} ({targetRevision.score.total_q}q)</span>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      data-testid="add-measure-btn"
+                      onClick={handleAddMeasure}
+                    >
+                      +1 小节
+                    </button>
+                  </div>
+                  {isSingleTempoScore(targetRevision.score) ? (
+                    <form className="inline-form" onSubmit={handleApplyBpm}>
+                      <input
+                        type="text"
+                        value={bpmDraft}
+                        data-testid="score-bpm-input"
+                        aria-label="曲谱 BPM"
+                        onChange={(e) => setBpmDraft(e.target.value)}
+                      />
+                      <button type="submit" className="btn btn-small" data-testid="apply-bpm-btn">
+                        改 BPM
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="muted-copy" data-testid="tempo-map-readonly">
+                      <strong>多速映射保留 (只读):</strong>{" "}
+                      {targetRevision.score.tempos
+                        .map((t) => `@${t.onset_q}q=${t.quarter_bpm}`)
+                        .join(" · ")}
+                    </div>
+                  )}
+                </div>
+                <div className="entry-hint-box">
+                  提示：如需改编钢琴 MIDI / MusicXML / MXL，可点顶部「导入 → 导入钢琴谱」。
+                </div>
               </div>
             )}
+
             {sourceScore && (
               <div className="meta-list">
-                <div>
-                  <strong>音轨/声部:</strong> {sourceScore.parts.length}（
-                  {sourceScore.parts.map((p) => sourceScore.part_names[p] || p).join(", ")}）
+                <div className="source-summary-compact">
+                  <div>
+                    <strong>钢琴源谱</strong> · {sourceScore.parts.length} 轨（
+                    {sourceScore.parts.map((p) => sourceScore.part_names[p] || p).join(", ")}）
+                  </div>
+                  <div className="tabular-num muted-copy">
+                    源谱音符: {sourceScore.event_count} · 总拍: {sourceScore.total_q}q · 小节:{" "}
+                    {sourceScore.measure_count}
+                  </div>
+                  <div className="tabular-num muted-copy">
+                    速度:{" "}
+                    {sourceScore.tempos.map((t) => `@${t.onset_q}q=${t.quarter_bpm}BPM`).join(" → ")}
+                  </div>
                 </div>
-                <div>
-                  <strong>源谱音符:</strong> {sourceScore.event_count} · <strong>总拍数:</strong>{" "}
-                  {sourceScore.total_q}q · <strong>小节:</strong> {sourceScore.measure_count}
-                </div>
-                <div>
-                  <strong>速度:</strong>{" "}
-                  {sourceScore.tempos.map((t) => `@${t.onset_q}q=${t.quarter_bpm}BPM`).join(" → ")}
-                </div>
+
                 {sourceScore.warnings.length > 0 && (
                   <div className="warning-box">
                     <strong>源谱提醒 ({sourceScore.warnings.length}):</strong>
                     <ul>
-                      {sourceScore.warnings.slice(0, 4).map((w, idx) => (
+                      {sourceScore.warnings.slice(0, 3).map((w, idx) => (
                         <li key={idx}>{String(w.message ?? w.code ?? JSON.stringify(w))}</li>
                       ))}
                     </ul>
                   </div>
                 )}
 
-                {offGridSourceCount > 0 && !quantizedSource && (
-                  <div className="warning-box">
-                    检测到 <strong>{offGridSourceCount}</strong> 个偏离 1/4q 网格的演奏音符（原谱未暗改，可先预览量化）。
-                  </div>
-                )}
-
                 {sourceKind === "midi" && (
                   <div className="quantize-controls">
+                    {offGridSourceCount > 0 && !quantizedSource && (
+                      <div className="warning-box">
+                        检测到 <strong>{offGridSourceCount}</strong> 个偏离 1/4q 网格的演奏音符。
+                      </div>
+                    )}
                     <button
                       type="button"
                       className="btn btn-small full-width"
@@ -2453,7 +2827,7 @@ export const App: React.FC = () => {
                     {quantizedSource && (
                       <div className="info-box" data-testid="quantized-input-badge">
                         <div>
-                          已启用 <strong>1/4q 量化输入副本</strong>（修改 {quantizedSource.changed_count} 音，原谱保留原 tick）
+                          已启用 <strong>1/4q 量化输入副本</strong>（调整 {quantizedSource.changed_count} 音，原谱保留原 tick）
                         </div>
                         <button
                           type="button"
@@ -2477,7 +2851,7 @@ export const App: React.FC = () => {
                 )}
 
                 <label className="field-row">
-                  <span>主旋律 part / 轨</span>
+                  <span>主旋律来源 · part / 轨</span>
                   <select
                     data-testid="melody-part-select"
                     value={melodyPart}
@@ -2569,54 +2943,8 @@ export const App: React.FC = () => {
 
                 <div className="muted-copy">
                   {melodyPart || melodyStaff || melodyVoice
-                    ? `已指定来源 (${melodyPart || effectiveStreamPart}${melodyStaff ? ` / staff=${melodyStaff}` : ""}${melodyVoice ? ` / voice=${melodyVoice}` : ""}，${selectedSourceMatchCount} 音；同刻多音仍按最高音估计)`
-                    : `当前为自动选择估计（${effectiveStreamPart} · 中位音高最高，${selectedSourceMatchCount} 音；未选音保留至伴奏池）`}
-                </div>
-
-                <div className="inline-form">
-                  <label className="field-row">
-                    <span>移调</span>
-                    <select
-                      data-testid="arrange-transpose-select"
-                      value={explicitTranspose}
-                      onChange={(e) => {
-                        setExplicitTranspose(e.target.value);
-                        if (infeasibleInfo !== null) {
-                          invalidateStaleArrangeState(
-                            "移调设置已调整，先前的失败诊断已失效；请重新点击「生成简洁 / 流动两版」。"
-                          );
-                        }
-                      }}
-                    >
-                      <option value="">自动搜索 (-5..+6)</option>
-                      {Array.from({ length: 25 }, (_, i) => i - 12).map((sem) => (
-                        <option key={sem} value={String(sem)}>
-                          {sem >= 0 ? `+${sem}` : sem} 半音
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="field-row">
-                    <span>时值倍率</span>
-                    <select
-                      data-testid="arrange-timescale-select"
-                      value={explicitTimeScale}
-                      onChange={(e) => {
-                        setExplicitTimeScale(e.target.value);
-                        if (infeasibleInfo !== null) {
-                          invalidateStaleArrangeState(
-                            "时值倍率已调整，先前的失败诊断已失效；请重新点击「生成简洁 / 流动两版」。"
-                          );
-                        }
-                      }}
-                    >
-                      <option value="">自动搜索 (1/2x, 1x, 2x)</option>
-                      <option value="1/2">1/2x</option>
-                      <option value="1">1x</option>
-                      <option value="2">2x</option>
-                    </select>
-                  </label>
+                    ? `已选 ${melodyPart || effectiveStreamPart}${melodyStaff ? ` / staff=${melodyStaff}` : ""}${melodyVoice ? ` / voice=${melodyVoice}` : ""} (${selectedSourceMatchCount} 音)`
+                    : `自动估计 ${effectiveStreamPart} (${selectedSourceMatchCount} 音)`}
                 </div>
 
                 <button
@@ -2626,11 +2954,37 @@ export const App: React.FC = () => {
                   disabled={isImporting}
                   onClick={() => void handleArrangeSparse()}
                 >
-                  {isCurrentArrangeBusy ? "正在生成简洁 / 流动两版…" : "生成简洁 / 流动两版"}
+                  {isCurrentArrangeBusy ? "正在生成简洁 / 流动两版…" : "生成简洁版和流动版"}
                 </button>
 
+                {arrangementGroups.length > 0 && (
+                  <label className="field-row">
+                    <span>改编方案</span>
+                    <select
+                      className="group-select full-width"
+                      data-testid="arrangement-group-select"
+                      aria-label="选择生成候选组"
+                      value={activeGroupId ?? ""}
+                      onChange={(e) => {
+                        const gid = e.target.value;
+                        const chosen = arrangementGroups.find((g) => g.groupId === gid);
+                        const nextSlot: ActiveViewSlot = chosen
+                          ? (chosen.sessions[chosen.lastActiveVariant] ? chosen.lastActiveVariant : chosen.sessions.sparse ? "sparse" : "flowing")
+                          : "source";
+                        void switchViewSlot(nextSlot, { nextGroupId: gid });
+                      }}
+                    >
+                      {arrangementGroups.map((g) => (
+                        <option key={g.groupId} value={g.groupId}>
+                          {g.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
                 {arrangeStatusMsg && (
-                  <div className="info-box" data-testid="arrange-status-msg">
+                  <div className="info-box compact-status-msg" data-testid="arrange-status-msg">
                     {arrangeStatusMsg}
                   </div>
                 )}
@@ -2639,7 +2993,7 @@ export const App: React.FC = () => {
                   <div className="warning-box" data-testid="arrange-infeasible-box">
                     <div>
                       <strong>
-                        无可行改编解（来源：{formatMelodySelectionLabel(infeasibleInfo.selection, effectiveStreamPart)}；未产生合格导出谱）：
+                        无可行改编解（来源：{formatMelodySelectionLabel(infeasibleInfo.selection, effectiveStreamPart)}）：
                       </strong>
                       {infeasibleInfo.reason}
                     </div>
@@ -2700,200 +3054,142 @@ export const App: React.FC = () => {
                     )}
                   </div>
                 )}
-              </div>
-            )}
 
-            {targetRevision && !isReadOnlyView && (
-              <div className="tempo-panel">
-                <div className="tempo-panel-row">
-                  <span>小节数: {targetRevision.score.measure_count} ({targetRevision.score.total_q}q)</span>
+                <div className="disclosure-block">
                   <button
                     type="button"
-                    className="btn btn-small"
-                    data-testid="add-measure-btn"
-                    onClick={handleAddMeasure}
+                    className="disclosure-toggle"
+                    data-testid="advanced-arrange-toggle"
+                    aria-expanded={advancedOpen}
+                    aria-controls="advanced-arrange-panel"
+                    onClick={() => setAdvancedOpen((v) => !v)}
                   >
-                    +1 小节
+                    <span>移调、速度与声部设置</span>
+                    <span aria-hidden="true">{advancedOpen ? "▴" : "▾"}</span>
                   </button>
+                  {advancedOpen && (
+                    <div id="advanced-arrange-panel" className="disclosure-body" data-testid="advanced-arrange-panel">
+                      <div className="inline-form">
+                        <label className="field-row">
+                          <span>移调</span>
+                          <select
+                            data-testid="arrange-transpose-select"
+                            value={explicitTranspose}
+                            onChange={(e) => {
+                              setExplicitTranspose(e.target.value);
+                              if (infeasibleInfo !== null) {
+                                invalidateStaleArrangeState(
+                                  "移调设置已调整，先前的失败诊断已失效；请重新点击「生成简洁 / 流动两版」。"
+                                );
+                              }
+                            }}
+                          >
+                            <option value="">自动搜索 (-5..+6)</option>
+                            {Array.from({ length: 25 }, (_, i) => i - 12).map((sem) => (
+                              <option key={sem} value={String(sem)}>
+                                {sem >= 0 ? `+${sem}` : sem} 半音
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+
+                        <label className="field-row">
+                          <span>时值倍率</span>
+                          <select
+                            data-testid="arrange-timescale-select"
+                            value={explicitTimeScale}
+                            onChange={(e) => {
+                              setExplicitTimeScale(e.target.value);
+                              if (infeasibleInfo !== null) {
+                                invalidateStaleArrangeState(
+                                  "时值倍率已调整，先前的失败诊断已失效；请重新点击「生成简洁 / 流动两版」。"
+                                );
+                              }
+                            }}
+                          >
+                            <option value="">自动搜索 (1/2x, 1x, 2x)</option>
+                            <option value="1/2">1/2x</option>
+                            <option value="1">1x</option>
+                            <option value="2">2x</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      {targetRevision && !isReadOnlyView && activeView !== "target" && (
+                        <div className="tempo-panel">
+                          <div className="tempo-panel-row">
+                            <span>目标小节: {targetRevision.score.measure_count} ({targetRevision.score.total_q}q)</span>
+                            <button
+                              type="button"
+                              className="btn btn-small"
+                              data-testid="add-measure-btn"
+                              onClick={handleAddMeasure}
+                            >
+                              +1 小节
+                            </button>
+                          </div>
+                          {isSingleTempoScore(targetRevision.score) ? (
+                            <form className="inline-form" onSubmit={handleApplyBpm}>
+                              <input
+                                type="text"
+                                value={bpmDraft}
+                                data-testid="score-bpm-input"
+                                aria-label="曲谱 BPM"
+                                onChange={(e) => setBpmDraft(e.target.value)}
+                              />
+                              <button type="submit" className="btn btn-small" data-testid="apply-bpm-btn">
+                                改 BPM
+                              </button>
+                            </form>
+                          ) : (
+                            <div className="muted-copy" data-testid="tempo-map-readonly">
+                              <strong>多速映射保留 (只读):</strong>{" "}
+                              {targetRevision.score.tempos
+                                .map((t) => `@${t.onset_q}q=${t.quarter_bpm}`)
+                                .join(" · ")}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {isSingleTempoScore(targetRevision.score) ? (
-                  <form className="inline-form" onSubmit={handleApplyBpm}>
-                    <input
-                      type="text"
-                      value={bpmDraft}
-                      data-testid="score-bpm-input"
-                      aria-label="曲谱 BPM"
-                      onChange={(e) => setBpmDraft(e.target.value)}
-                    />
-                    <button type="submit" className="btn btn-small" data-testid="apply-bpm-btn">
-                      改 BPM
-                    </button>
-                  </form>
-                ) : (
-                  <div className="muted-copy" data-testid="tempo-map-readonly">
-                    <strong>多速映射保留 (只读):</strong>{" "}
-                    {targetRevision.score.tempos
-                      .map((t) => `@${t.onset_q}q=${t.quarter_bpm}`)
-                      .join(" · ")}
+
+                {targetRevision && !isReadOnlyView && activeView === "target" && (
+                  <div className="tempo-panel">
+                    <div className="tempo-panel-row">
+                      <span>小节数: {targetRevision.score.measure_count} ({targetRevision.score.total_q}q)</span>
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        data-testid="add-measure-btn"
+                        onClick={handleAddMeasure}
+                      >
+                        +1 小节
+                      </button>
+                    </div>
+                    {isSingleTempoScore(targetRevision.score) ? (
+                      <form className="inline-form" onSubmit={handleApplyBpm}>
+                        <input
+                          type="text"
+                          value={bpmDraft}
+                          data-testid="score-bpm-input"
+                          aria-label="曲谱 BPM"
+                          onChange={(e) => setBpmDraft(e.target.value)}
+                        />
+                        <button type="submit" className="btn btn-small" data-testid="apply-bpm-btn">
+                          改 BPM
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="muted-copy" data-testid="tempo-map-readonly">
+                        <strong>多速映射保留 (只读):</strong>{" "}
+                        {targetRevision.score.tempos
+                          .map((t) => `@${t.onset_q}q=${t.quarter_bpm}`)
+                          .join(" · ")}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            )}
-          </section>
-
-          <section className="panel-card" data-testid="selected-note-panel">
-            <h2>
-              2. 选中音符编辑 {selectedIds.length > 1 ? `(已选 ${selectedIds.length} 音)` : ""}
-            </h2>
-            {!selectedEvent ? (
-              <p className="muted-copy">在钢琴卷帘中点击、写音或框选任意音符。</p>
-            ) : (
-              <div className="meta-list">
-                <div>
-                  <strong>ID:</strong> <code>{selectedEvent.id}</code> · <strong>角色:</strong>{" "}
-                  {selectedEvent.role}
-                </div>
-                <div>
-                  <strong>当前音高:</strong> {midiToName(selectedEvent.midi)} (MIDI {selectedEvent.midi})
-                </div>
-                <div>
-                  <strong>起音 / 时值:</strong> {selectedEvent.onset_q}q / {selectedEvent.duration_q}q
-                </div>
-
-                {!isReadOnlyView && (
-                  <>
-                    <div className="nudge-row">
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        data-testid="pitch-down-btn"
-                        onClick={() =>
-                          handleEditNote(selectedEvent.id, {
-                            midi: stepAllowedPitch(selectedEvent.midi, -1, profile.pitches),
-                          })
-                        }
-                      >
-                        音高 -1
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        data-testid="pitch-up-btn"
-                        onClick={() =>
-                          handleEditNote(selectedEvent.id, {
-                            midi: stepAllowedPitch(selectedEvent.midi, 1, profile.pitches),
-                          })
-                        }
-                      >
-                        音高 +1
-                      </button>
-                    </div>
-
-                    <label className="field-row">
-                      <span>指定 30 音高</span>
-                      <select
-                        data-testid="selected-pitch-select"
-                        value={selectedEvent.midi}
-                        onChange={(e) =>
-                          handleEditNote(selectedEvent.id, { midi: Number(e.target.value) })
-                        }
-                      >
-                        {!profile.pitches.includes(selectedEvent.midi) && (
-                          <option value={selectedEvent.midi}>
-                            {midiToName(selectedEvent.midi)} ({selectedEvent.midi} · 超出机芯)
-                          </option>
-                        )}
-                        {profile.pitches.map((p) => (
-                          <option key={p} value={p}>
-                            {midiToName(p)} (MIDI {p})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <div className="nudge-row">
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        data-testid="onset-minus-one-btn"
-                        onClick={() => {
-                          const next = subFraction(
-                            parseFraction(selectedEvent.onset_q),
-                            { n: 1n, d: 1n }
-                          );
-                          handleEditNote(selectedEvent.id, { onset_q: formatFraction(next) });
-                        }}
-                      >
-                        -1q
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        data-testid="onset-minus-half-btn"
-                        onClick={() => {
-                          const next = subFraction(
-                            parseFraction(selectedEvent.onset_q),
-                            { n: 1n, d: 2n }
-                          );
-                          handleEditNote(selectedEvent.id, { onset_q: formatFraction(next) });
-                        }}
-                      >
-                        -1/2q
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        data-testid="onset-plus-half-btn"
-                        onClick={() => {
-                          const next = addFraction(
-                            parseFraction(selectedEvent.onset_q),
-                            { n: 1n, d: 2n }
-                          );
-                          handleEditNote(selectedEvent.id, { onset_q: formatFraction(next) });
-                        }}
-                      >
-                        +1/2q
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-small"
-                        data-testid="onset-plus-one-btn"
-                        onClick={() => {
-                          const next = addFraction(
-                            parseFraction(selectedEvent.onset_q),
-                            { n: 1n, d: 1n }
-                          );
-                          handleEditNote(selectedEvent.id, { onset_q: formatFraction(next) });
-                        }}
-                      >
-                        +1q
-                      </button>
-                    </div>
-
-                    <form
-                      className="inline-form"
-                      onSubmit={(ev) => {
-                        ev.preventDefault();
-                        try {
-                          const normalized = formatFraction(parseFraction(onsetDraft));
-                          handleEditNote(selectedEvent.id, { onset_q: normalized });
-                        } catch {
-                          setGlobalError(`无效分数拍位: '${onsetDraft}'`);
-                        }
-                      }}
-                    >
-                      <input
-                        type="text"
-                        value={onsetDraft}
-                        data-testid="onset-exact-input"
-                        aria-label="精确起音分数拍"
-                        onChange={(e) => setOnsetDraft(e.target.value)}
-                      />
-                      <button type="submit" className="btn btn-small">
-                        应用拍位
-                      </button>
-                    </form>
-                  </>
                 )}
               </div>
             )}
@@ -2901,248 +3197,274 @@ export const App: React.FC = () => {
         </aside>
 
         <main className="roll-stage">
-          <div className="stage-toolbar">
-            <div className="view-tabs">
-              {arrangementGroups.length > 0 && (
-                <select
-                  className="group-select"
-                  data-testid="arrangement-group-select"
-                  aria-label="选择生成候选组"
-                  value={activeGroupId ?? ""}
-                  onChange={(e) => {
-                    const gid = e.target.value;
-                    const chosen = arrangementGroups.find((g) => g.groupId === gid);
-                    const nextSlot: ActiveViewSlot = chosen
-                      ? (chosen.sessions[chosen.lastActiveVariant] ? chosen.lastActiveVariant : chosen.sessions.sparse ? "sparse" : "flowing")
-                      : "source";
-                    void switchViewSlot(nextSlot, { nextGroupId: gid });
-                  }}
-                >
-                  {arrangementGroups.map((g) => (
-                    <option key={g.groupId} value={g.groupId}>
-                      {g.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {activeGroup && (activeGroup.sessions.sparse || activeGroup.snapshots.sparse) && (
-                <button
-                  type="button"
-                  data-testid="view-tab-sparse"
-                  className={`tab-btn ${activeView === "sparse" ? "active" : ""}`}
-                  onClick={() => void switchViewSlot("sparse")}
-                >
-                  简洁版 ({activeGroup.sessions.sparse?.present?.score.event_count ?? activeGroup.snapshots.sparse?.event_count ?? 0} 音)
-                </button>
-              )}
-              {activeGroup && (activeGroup.sessions.flowing || activeGroup.snapshots.flowing) && (
-                <button
-                  type="button"
-                  data-testid="view-tab-flowing"
-                  className={`tab-btn ${activeView === "flowing" ? "active" : ""}`}
-                  onClick={() => void switchViewSlot("flowing")}
-                >
-                  流动版 ({activeGroup.sessions.flowing?.present?.score.event_count ?? activeGroup.snapshots.flowing?.event_count ?? 0} 音)
-                </button>
-              )}
-              {customDraftSession?.present && (
-                <button
-                  type="button"
-                  data-testid="view-tab-custom-draft"
-                  className={`tab-btn ${activeView === "custom_draft" ? "active" : ""}`}
-                  onClick={() => void switchViewSlot("custom_draft")}
-                >
-                  未校验草稿 ({customDraftSession.present.score.event_count} 音)
-                </button>
-              )}
-              {(projectMode !== "arranged" || activeView === "target") && (boxSessionRef.current?.present || (activeView === "target" && targetRevision)) && (
-                <button
-                  type="button"
-                  data-testid="view-tab-target"
-                  className={`tab-btn ${activeView === "target" ? "active" : ""}`}
-                  onClick={() => void switchViewSlot("target")}
-                >
-                  目标八音盒谱 ({(activeView === "target" ? targetRevision?.score.event_count : boxSessionRef.current?.present?.score.event_count) ?? 0} 音 · 可编辑)
-                </button>
-              )}
-              {sourceScore && (
-                <button
-                  type="button"
-                  data-testid="view-tab-source"
-                  className={`tab-btn ${activeView === "source" ? "active" : ""}`}
-                  onClick={() => void switchViewSlot("source")}
-                >
-                  原始源谱 ({sourceScore.event_count} 音 · 只读参照)
-                </button>
-              )}
-            </div>
-
-            {displayedScore && activeView === "source" && (
-              <label className="snap-label" title="只改变源谱预听范围，不改源谱内容">
-                <span>原谱试听</span>
-                <select
-                  data-testid="source-audition-scope-select"
-                  value={sourceAuditionScope}
-                  onChange={(e) => handleSourceAuditionScopeChange(e.target.value as "all" | "selected")}
-                >
-                  <option value="all">全部原谱 ({sourceScore?.event_count ?? 0} 音)</option>
-                  <option value="selected">仅所选主旋律 ({selectedSourceMatchCount} 音)</option>
-                </select>
-              </label>
-            )}
-
-            {displayedScore && (activeView === "sparse" || activeView === "flowing" || activeView === "custom_draft" || activeView === "target") && (
-              <label className="snap-label" title="只过滤试听声部，校验与导出仍包含当前修订全部音符">
-                <span>试听筛选</span>
-                <select
-                  data-testid="audition-role-select"
-                  value={targetAuditionRole}
-                  onChange={(e) => handleAuditionRoleChange(e.target.value as AuditionRoleFilter)}
-                >
-                  <option value="all">合奏（全部）</option>
-                  <option value="melody">只听旋律</option>
-                  <option value="accompaniment">只听伴奏</option>
-                </select>
-              </label>
-            )}
-
-            {displayedAnchorInfo && (
-              <span className="anchor-pill" data-testid="compare-anchor-pill">
-                源 {displayedAnchorInfo.sourceQ}q ↔ 目标 {displayedAnchorInfo.targetQ}q ({displayedAnchorInfo.scale}x)
-              </span>
-            )}
-
-            {!isReadOnlyView && (
-              <div className="editor-actions-bar">
-                <button
-                  type="button"
-                  className={`btn btn-small ${rollTool === "draw" ? "btn-primary" : ""}`}
-                  data-testid="tool-draw-btn"
-                  onClick={() => setRollTool("draw")}
-                >
-                  写音
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn-small ${rollTool === "select" ? "btn-primary" : ""}`}
-                  data-testid="tool-select-btn"
-                  onClick={() => setRollTool("select")}
-                >
-                  框选/移动
-                </button>
-                <label className="snap-label">
-                  <span>吸附</span>
-                  <select
-                    value={snapDen}
-                    data-testid="snap-select"
-                    onChange={(e) => setSnapDen(Number(e.target.value))}
+          <div className="stage-toolbar" data-testid="stage-toolbar">
+            <div className="stage-views-bar">
+              <div className="view-tabs" role="tablist" aria-label="视图切换">
+                {sourceScore && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeView === "source"}
+                    data-testid="view-tab-source"
+                    className={`tab-btn ${activeView === "source" ? "active" : ""}`}
+                    onClick={() => void switchViewSlot("source")}
                   >
-                    <option value={2}>1/2q</option>
-                    <option value={4}>1/4q</option>
-                    <option value={8}>1/8q</option>
-                    <option value={16}>1/16q</option>
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  data-testid="undo-btn"
-                  disabled={editorSession.past.length === 0}
-                  onClick={handleUndo}
-                >
-                  撤销
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  data-testid="redo-btn"
-                  disabled={editorSession.future.length === 0}
-                  onClick={handleRedo}
-                >
-                  重做
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  data-testid="copy-btn"
-                  disabled={selectedIds.length === 0}
-                  onClick={handleCopySelection}
-                >
-                  复制
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  data-testid="paste-btn"
-                  disabled={clipboard.length === 0}
-                  onClick={handlePasteAtPlayhead}
-                >
-                  粘贴 ({clipboard.length})
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  data-testid="delete-selected-btn"
-                  disabled={selectedIds.length === 0}
-                  onClick={handleDeleteSelection}
-                >
-                  删除
-                </button>
+                    原谱 ({sourceScore.event_count})
+                  </button>
+                )}
+                {activeGroup && (activeGroup.sessions.sparse || activeGroup.snapshots.sparse) && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeView === "sparse"}
+                    data-testid="view-tab-sparse"
+                    className={`tab-btn ${activeView === "sparse" ? "active" : ""}`}
+                    onClick={() => void switchViewSlot("sparse")}
+                  >
+                    简洁版 ({activeGroup.sessions.sparse?.present?.score.event_count ?? activeGroup.snapshots.sparse?.event_count ?? 0})
+                  </button>
+                )}
+                {activeGroup && (activeGroup.sessions.flowing || activeGroup.snapshots.flowing) && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeView === "flowing"}
+                    data-testid="view-tab-flowing"
+                    className={`tab-btn ${activeView === "flowing" ? "active" : ""}`}
+                    onClick={() => void switchViewSlot("flowing")}
+                  >
+                    流动版 ({activeGroup.sessions.flowing?.present?.score.event_count ?? activeGroup.snapshots.flowing?.event_count ?? 0})
+                  </button>
+                )}
+                {customDraftSession?.present && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeView === "custom_draft"}
+                    data-testid="view-tab-custom-draft"
+                    className={`tab-btn ${activeView === "custom_draft" ? "active" : ""}`}
+                    onClick={() => void switchViewSlot("custom_draft")}
+                  >
+                    未校验草稿 ({customDraftSession.present.score.event_count})
+                  </button>
+                )}
+                {(projectMode !== "arranged" || activeView === "target") && (boxSessionRef.current?.present || (activeView === "target" && targetRevision)) && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeView === "target"}
+                    data-testid="view-tab-target"
+                    className={`tab-btn ${activeView === "target" ? "active" : ""}`}
+                    onClick={() => void switchViewSlot("target")}
+                  >
+                    目标盒谱 ({(activeView === "target" ? targetRevision?.score.event_count : boxSessionRef.current?.present?.score.event_count) ?? 0})
+                  </button>
+                )}
               </div>
-            )}
 
-            <div className="zoom-wrap">
-              <span>缩放:</span>
-              <input
-                type="range"
-                min={14}
-                max={64}
-                step={2}
-                value={zoomPxPerQ}
-                data-testid="zoom-slider"
-                onChange={(e) => setZoomPxPerQ(Number(e.target.value))}
-              />
-              <span>{zoomPxPerQ}px/q</span>
-            </div>
-          </div>
+              <div className="stage-views-right">
+                {displayedAnchorInfo && (
+                  <span className="anchor-pill tabular-num" data-testid="compare-anchor-pill">
+                    原谱 {displayedAnchorInfo.sourceQ}q → 目标 {displayedAnchorInfo.targetQ}q ({displayedAnchorInfo.scale}x)
+                  </span>
+                )}
 
-          <div className="allowed-pitches-strip" data-testid="allowed-pitches-palette">
-            <span className="palette-label">30可用音 (点击试听并定位):</span>
-            <div className="palette-chips">
-              {profile.pitches.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  data-testid={`palette-pitch-${p}`}
-                  className={`pitch-chip ${activePaletteMidi === p ? "active" : ""}`}
-                  onClick={() => {
-                    setActivePaletteMidi(p);
-                    void playerRef.current?.previewNote(p);
-                    setScrollTrigger((prev) => ({
-                      q: playheadQ,
-                      midi: p,
-                      seq: (prev?.seq ?? 0) + 1,
-                    }));
-                  }}
-                >
-                  {midiToName(p)}
-                </button>
-              ))}
+                {displayedScore && activeView === "source" && (
+                  <label className="snap-label" title="只改变源谱预听范围，不改源谱内容">
+                    <span>试听</span>
+                    <select
+                      data-testid="source-audition-scope-select"
+                      value={sourceAuditionScope}
+                      onChange={(e) => handleSourceAuditionScopeChange(e.target.value as "all" | "selected")}
+                    >
+                      <option value="all">全部原谱 ({sourceScore?.event_count ?? 0} 音)</option>
+                      <option value="selected">仅所选主旋律 ({selectedSourceMatchCount} 音)</option>
+                    </select>
+                  </label>
+                )}
+
+                {displayedScore && (activeView === "sparse" || activeView === "flowing" || activeView === "custom_draft" || activeView === "target") && (
+                  <label className="snap-label" title="只过滤试听声部，校验与导出仍包含当前修订全部音符">
+                    <span>试听</span>
+                    <select
+                      data-testid="audition-role-select"
+                      value={targetAuditionRole}
+                      onChange={(e) => handleAuditionRoleChange(e.target.value as AuditionRoleFilter)}
+                    >
+                      <option value="all">合奏（全部）</option>
+                      <option value="melody">只听旋律</option>
+                      <option value="accompaniment">只听伴奏</option>
+                    </select>
+                  </label>
+                )}
+              </div>
             </div>
-            {!isReadOnlyView && (
-              <button
-                type="button"
-                className="btn btn-small"
-                data-testid="insert-palette-pitch-btn"
-                onClick={() => {
-                  const cellIdx = Math.max(0, Math.round(playheadQ * snapDen));
-                  const onsetStr = formatFraction(normalizeFraction(BigInt(cellIdx), BigInt(snapDen)));
-                  void playerRef.current?.previewNote(activePaletteMidi);
-                  handleInsertNoteAtCell(activePaletteMidi, onsetStr);
-                }}
-              >
-                +写入 {midiToName(activePaletteMidi)} @ 播放头
-              </button>
+
+            {displayedScore && (
+              <div className="stage-tools-bar">
+                {!isReadOnlyView ? (
+                  <div className="editor-actions-bar">
+                    <button
+                      type="button"
+                      className={`btn btn-small ${rollTool === "draw" ? "btn-primary" : ""}`}
+                      data-testid="tool-draw-btn"
+                      onClick={() => setRollTool("draw")}
+                    >
+                      写音
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-small ${rollTool === "select" ? "btn-primary" : ""}`}
+                      data-testid="tool-select-btn"
+                      onClick={() => setRollTool("select")}
+                    >
+                      框选/移动
+                    </button>
+                    <span className="tool-divider" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      data-testid="undo-btn"
+                      disabled={editorSession.past.length === 0}
+                      onClick={handleUndo}
+                    >
+                      撤销
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      data-testid="redo-btn"
+                      disabled={editorSession.future.length === 0}
+                      onClick={handleRedo}
+                    >
+                      重做
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      data-testid="copy-btn"
+                      disabled={selectedIds.length === 0}
+                      onClick={handleCopySelection}
+                    >
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      data-testid="paste-btn"
+                      disabled={clipboard.length === 0}
+                      onClick={handlePasteAtPlayhead}
+                    >
+                      粘贴 ({clipboard.length})
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      data-testid="delete-selected-btn"
+                      disabled={selectedIds.length === 0}
+                      onClick={handleDeleteSelection}
+                    >
+                      删除
+                    </button>
+                    <label className="snap-label">
+                      <span>吸附</span>
+                      <select
+                        value={snapDen}
+                        data-testid="snap-select"
+                        onChange={(e) => setSnapDen(Number(e.target.value))}
+                      >
+                        <option value={2}>1/2q</option>
+                        <option value={4}>1/4q</option>
+                        <option value={8}>1/8q</option>
+                        <option value={16}>1/16q</option>
+                      </select>
+                    </label>
+                  </div>
+                ) : (
+                  <div className="readonly-hint-pill">
+                    对照中的源谱保持只读（支持试听、框选与定位）
+                  </div>
+                )}
+
+                <div className="stage-tools-right">
+                  <div className="menu-anchor" ref={paletteMenuWrapRef}>
+                    <button
+                      ref={paletteButtonRef}
+                      type="button"
+                      className={`btn btn-small ${paletteOpen ? "btn-soft-active" : ""}`}
+                      data-testid="palette-toggle-btn"
+                      aria-haspopup="dialog"
+                      aria-expanded={paletteOpen}
+                      onClick={() => setPaletteOpen((v) => !v)}
+                    >
+                      可用音 ▾
+                    </button>
+                    {paletteOpen && (
+                      <div
+                        className="popover-palette"
+                        role="dialog"
+                        aria-label="30 音机芯可用音色板"
+                        data-testid="allowed-pitches-palette"
+                      >
+                        <div className="palette-popover-head">
+                          <span className="palette-label">30 可用音（点击试听并定位行）</span>
+                          {!isReadOnlyView && (
+                            <button
+                              type="button"
+                              className="btn btn-small btn-primary"
+                              data-testid="insert-palette-pitch-btn"
+                              onClick={() => {
+                                const cellIdx = Math.max(0, Math.round(playheadQ * snapDen));
+                                const onsetStr = formatFraction(normalizeFraction(BigInt(cellIdx), BigInt(snapDen)));
+                                void playerRef.current?.previewNote(activePaletteMidi);
+                                handleInsertNoteAtCell(activePaletteMidi, onsetStr);
+                              }}
+                            >
+                              +写入 {midiToName(activePaletteMidi)} @ 播放头
+                            </button>
+                          )}
+                        </div>
+                        <div className="palette-chips">
+                          {profile.pitches.map((p) => (
+                            <button
+                              key={p}
+                              type="button"
+                              data-testid={`palette-pitch-${p}`}
+                              className={`pitch-chip ${activePaletteMidi === p ? "active" : ""}`}
+                              onClick={() => {
+                                setActivePaletteMidi(p);
+                                void playerRef.current?.previewNote(p);
+                                setScrollTrigger((prev) => ({
+                                  q: playheadQ,
+                                  midi: p,
+                                  seq: (prev?.seq ?? 0) + 1,
+                                }));
+                              }}
+                            >
+                              {midiToName(p)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="zoom-wrap">
+                    <span>缩放</span>
+                    <input
+                      type="range"
+                      min={14}
+                      max={64}
+                      step={2}
+                      value={zoomPxPerQ}
+                      data-testid="zoom-slider"
+                      aria-label="卷帘横向缩放"
+                      onChange={(e) => setZoomPxPerQ(Number(e.target.value))}
+                    />
+                    <span className="zoom-pct tabular-num">{zoomPxPerQ}px/q</span>
+                  </div>
+                </div>
+              </div>
             )}
           </div>
 
@@ -3163,13 +3485,9 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className="roll-note-banner">
-            采用 <code>@audio-ui/react</code> 卷帘：禁用非 30 音行不可写入，拖动或框选（快捷键仅在卷帘聚焦时生效）不改写未操作音符精度；试听音色与音量/循环均不改变导出谱与 MIDI Program 10。
-          </div>
-
           {!displayedScore ? (
             <div className="empty-stage">
-              <p>请点击左上角「新建」「打开盒谱」或「导入钢琴谱」开始。</p>
+              <p>请点击左上角「新建」或「导入 → 导入钢琴谱 / 打开盒谱 / 打开工程」开始。</p>
             </div>
           ) : (
             <WorkbenchPianoRoll
@@ -3185,6 +3503,14 @@ export const App: React.FC = () => {
               rollTool={rollTool}
               loopRange={{ enabled: loopEnabled, startQ: loopStartQ, endQ: loopEndQ }}
               scrollTrigger={scrollTrigger}
+              playing={playing}
+              followPlayhead={followPlayhead}
+              jumpToPlayheadSeq={jumpToPlayheadSeq}
+              anyModalOpen={anyModalOpen || (isNarrowDesktop && rightDrawerOpen)}
+              historicalMarker={historicalMarker}
+              onFollowPlayheadChange={setFollowPlayhead}
+              onTogglePlayPause={() => void handlePlayPause()}
+              onDragPreviewChange={setDragPreview}
               onSelectNote={(id) => setSelectedIds(id ? [id] : [])}
               onSelectNotes={(ids) => setSelectedIds(ids)}
               onSeekQuarter={handleSeek}
@@ -3205,129 +3531,90 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        <aside className="sidebar-right">
-          {activeGroup && (activeView === "sparse" || activeView === "flowing") && (
-            <section className="panel-card">
-              <ArrangeSummaryCard
-                group={activeGroup}
-                activeVariant={activeView}
-                onJumpToOnset={jumpToSourceLocationOnset}
-              />
-            </section>
-          )}
+        {isNarrowDesktop && rightDrawerOpen && (
+          <div
+            className="drawer-backdrop"
+            data-testid="right-drawer-backdrop"
+            onClick={closeRightDrawer}
+          />
+        )}
 
-          <section className="panel-card">
-            <h2>3. 机芯规则与问题定位</h2>
-            {!targetRevision ? (
-              <p className="muted-copy">新建、打开草稿或生成简洁版后显示校验结果。</p>
-            ) : (
-              <div className="meta-list">
-                <div>
-                  <strong>目标谱:</strong> {targetRevision.score.event_count} 音 ·{" "}
-                  {targetRevision.score.tempos.map((t) => `${t.quarter_bpm} BPM`).join(", ")}
-                </div>
-                {arrangeSelection && (
-                  <div className="muted-copy">
-                    主旋律 {arrangeSelection.melodyPart} · 移调 {arrangeSelection.transpose} 半音 · 时值倍率{" "}
-                    {arrangeSelection.timeScale}
-                  </div>
-                )}
-
-                {targetRevision.validation.status === "stale" && (
-                  <div className="stale-box">
-                    曲谱已修改为 <code>{targetRevision.revisionId}</code>，旧校验已失效。请点击「校验规则」或直接导出前重校。
-                  </div>
-                )}
-
-                <div data-testid="rule-issues-list" className="issues-list">
-                  {targetRevision.validation.issues.length === 0 ? (
-                    <div className="muted-copy">
-                      {targetRevision.validation.status === "pass"
-                        ? "全部满足 30 音、BPM 100–220 与同音 ≥1q 约束。"
-                        : "暂无问题列表。"}
-                    </div>
-                  ) : (
-                    targetRevision.validation.issues.map((issue, i) => (
-                      <button
-                        type="button"
-                        key={`${issue.code}-${i}`}
-                        data-testid="rule-issue-item"
-                        className="issue-card"
-                        onClick={() => jumpToIssue(issue)}
-                      >
-                        <div className="issue-code">
-                          [{issue.code}] {issue.pitch ?? ""} {issue.onset_q ? `@ ${issue.onset_q}q` : ""}
-                        </div>
-                        <div className="issue-msg">{issue.message}</div>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
-          </section>
-
-          <section className="panel-card">
-            <h2>4. 独立格式导出与回读</h2>
-            {!targetRevision ? (
-              <p className="muted-copy">导出与双格式回读状态分别独立显示。</p>
-            ) : (
-              <div className="readback-cards">
-                <div
-                  className={`readback-box status-${targetRevision.readback.midi.status}`}
-                  data-testid="midi-readback-status"
-                  data-status={targetRevision.readback.midi.status}
+        {(!isNarrowDesktop || rightDrawerOpen) && (
+          <aside
+            id="workbench-right-inspector"
+            ref={rightAsideRef}
+            className={`sidebar-right ${isNarrowDesktop ? "sidebar-right--drawer" : ""}`}
+            aria-label="音符属性与校验"
+            role={isNarrowDesktop ? "dialog" : undefined}
+            aria-modal={isNarrowDesktop ? "true" : undefined}
+            data-testid="right-inspector-panel"
+          >
+            <div className="right-panel-nav">
+              <div className="right-nav-links">
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="jump-to-note-panel-btn"
+                  onClick={() =>
+                    document.getElementById("inspector-note-section")?.scrollIntoView({ block: "nearest" })
+                  }
                 >
-                  <div className="readback-title">
-                    <strong>MIDI (.mid)</strong> · {targetRevision.readback.midi.status}
-                  </div>
-                  {targetRevision.readback.midi.code && (
-                    <div className="readback-code">错误码: {targetRevision.readback.midi.code}</div>
-                  )}
-                  {targetRevision.readback.midi.message && (
-                    <div className="readback-msg">{targetRevision.readback.midi.message}</div>
-                  )}
-                  {targetRevision.readback.midi.issues?.map((iss, idx) => (
-                    <button
-                      type="button"
-                      key={idx}
-                      className="issue-card"
-                      onClick={() => jumpToIssue(iss)}
-                    >
-                      {iss.code}: {iss.message} ({iss.event_ids.join(", ")})
-                    </button>
-                  ))}
-                </div>
-
-                <div
-                  className={`readback-box status-${targetRevision.readback.musicxml.status}`}
-                  data-testid="musicxml-readback-status"
-                  data-status={targetRevision.readback.musicxml.status}
+                  音符属性
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="jump-to-rules-panel-btn"
+                  onClick={() =>
+                    document.getElementById("inspector-rules-section")?.scrollIntoView({ block: "nearest" })
+                  }
                 >
-                  <div className="readback-title">
-                    <strong>MusicXML (.musicxml)</strong> · {targetRevision.readback.musicxml.status}
-                  </div>
-                  {targetRevision.readback.musicxml.code && (
-                    <div className="readback-code">错误码: {targetRevision.readback.musicxml.code}</div>
-                  )}
-                  {targetRevision.readback.musicxml.message && (
-                    <div className="readback-msg">{targetRevision.readback.musicxml.message}</div>
-                  )}
-                  {targetRevision.readback.musicxml.issues?.map((iss, idx) => (
-                    <button
-                      type="button"
-                      key={idx}
-                      className="issue-card"
-                      onClick={() => jumpToIssue(iss)}
-                    >
-                      {iss.code}: {iss.message}
-                    </button>
-                  ))}
-                </div>
+                  校验与改编
+                </button>
               </div>
+              {isNarrowDesktop && (
+                <button
+                  ref={rightDrawerCloseRef}
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="close-right-drawer-btn"
+                  onClick={closeRightDrawer}
+                >
+                  收起 ✕
+                </button>
+              )}
+            </div>
+
+            <NoteInspectorPanel
+              selectedEvent={selectedEvent}
+              selectedCount={selectedIds.length}
+              isReadOnlyView={isReadOnlyView}
+              allowedPitches={profile.pitches}
+              dragPreview={dragPreview}
+              onsetDraft={onsetDraft}
+              onChangeOnsetDraft={setOnsetDraft}
+              onEditNote={handleEditNote}
+              onInvalidOnsetExpr={(raw) => setGlobalError(`无效分数拍位: '${raw}'`)}
+            />
+
+            {activeGroup && (activeView === "sparse" || activeView === "flowing") && (
+              <section className="panel-card">
+                <ArrangeSummaryCard
+                  group={activeGroup}
+                  activeVariant={activeView}
+                  activeTargetScore={displayedScore}
+                  onJumpToResolvedTarget={handleJumpToResolvedChangeTarget}
+                />
+              </section>
             )}
-          </section>
-        </aside>
+
+            <RuleAndExportPanel
+              targetRevision={targetRevision}
+              arrangeSelection={arrangeSelection}
+              onJumpToIssue={jumpToIssue}
+            />
+          </aside>
+        )}
       </div>
 
       {quantizePreview && (

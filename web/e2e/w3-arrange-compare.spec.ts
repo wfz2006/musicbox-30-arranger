@@ -178,6 +178,12 @@ function makeUncompressedOrDeflatedZip(entries: Array<{ name: string; content: B
   return Buffer.concat([...locals, centralBuf, eocd]);
 }
 
+async function ensureAdvancedArrangeOpen(page: import("@playwright/test").Page): Promise<void> {
+  if ((await page.getByTestId("advanced-arrange-panel").count()) === 0) {
+    await page.getByTestId("advanced-arrange-toggle").click();
+  }
+}
+
 test("W3-E2E-1: piano MusicXML read-only import, staff selection, dual-variant edits across groups & project reload", async ({ page, browser }, testInfo) => {
   await page.goto("/");
   const xmlPath = testInfo.outputPath("dual_staff.musicxml");
@@ -186,6 +192,7 @@ test("W3-E2E-1: piano MusicXML read-only import, staff selection, dual-variant e
   // 导入钢琴谱 -> read-only source view (not editable draft!)
   await page.getByTestId("score-file-input").setInputFiles(xmlPath);
   await expect(page.getByTestId("source-status")).toContainText("5");
+  await expect(page.getByTestId("export-menu-btn")).toBeDisabled();
   await expect(page.getByTestId("export-midi-btn")).toHaveCount(0);
 
   // Select RH staff=1 explicitly and verify arrangement keeps only the 2 RH strikes
@@ -213,6 +220,7 @@ test("W3-E2E-1: piano MusicXML read-only import, staff selection, dual-variant e
   await expect(page.getByTestId("roll-note-sparse_00001")).toHaveAttribute("data-pitch", "93");
 
   // Regenerate a second group with transpose=+2 -> group #1 edits stay preserved!
+  await ensureAdvancedArrangeOpen(page);
   await page.getByTestId("arrange-transpose-select").selectOption("2");
   await page.getByTestId("arrange-sparse-btn").click();
   await expect(page.getByTestId("arrangement-group-select").locator("option")).toHaveCount(2);
@@ -250,6 +258,7 @@ test("W3-E2E-2: exact 4.8s A/B section & loop mapping across tempo changes, role
 
   await page.getByTestId("score-file-input").setInputFiles(xmlPath);
   await page.getByTestId("melody-part-select").selectOption("P1");
+  await ensureAdvancedArrangeOpen(page);
   await page.getByTestId("arrange-timescale-select").selectOption("2");
   await page.getByTestId("arrange-transpose-select").selectOption("0");
   await page.getByTestId("arrange-sparse-btn").click();
@@ -286,6 +295,7 @@ test("W3-E2E-2: exact 4.8s A/B section & loop mapping across tempo changes, role
   await page.getByTestId("stop-btn").click();
 
   // Export MIDI & MusicXML from sparse even while monitor filter is 'accompaniment' -> exports ALL notes (melody + accomp)!
+  await page.getByTestId("export-menu-btn").click();
   const [xmlDl] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-musicxml-btn").click(),
@@ -325,11 +335,13 @@ test("W3-E2E-3: 1/4q quantization preview cancel/apply, 40 BPM infeasible draft 
   // Trigger an infeasible arrange on the SAME source using explicit time_scale=1/2 (60 BPM < 100), then copy unverified draft while preserving group #1
   await page.getByTestId("roll-note-sparse_00001").click();
   await page.getByTestId("selected-pitch-select").selectOption("93");
+  await ensureAdvancedArrangeOpen(page);
   await page.getByTestId("arrange-timescale-select").selectOption("1/2");
   await page.getByTestId("arrange-sparse-btn").click();
   await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
   await page.getByTestId("copy-source-as-draft-btn").click();
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("export-menu-btn").click();
   await page.getByTestId("export-midi-btn").click();
   await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "fail");
 
@@ -342,6 +354,7 @@ test("W3-E2E-3: 1/4q quantization preview cancel/apply, 40 BPM infeasible draft 
   fs.writeFileSync(xml40Path, makeDualStaffXml({ initialBpm: "40" }), "utf-8");
   await page.getByTestId("score-file-input").setInputFiles(xml40Path);
   await page.getByTestId("unsaved-discard-btn").click();
+  await ensureAdvancedArrangeOpen(page);
   await page.getByTestId("arrange-timescale-select").selectOption("");
   await page.getByTestId("arrange-sparse-btn").click();
   await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
@@ -352,6 +365,7 @@ test("W3-E2E-3: 1/4q quantization preview cancel/apply, 40 BPM infeasible draft 
     .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { playing: boolean; scheduledNotes: number } }).__musicboxAudioStats?.scheduledNotes ?? 0))
     .toBeGreaterThan(0);
   await page.getByTestId("stop-btn").click();
+  await page.getByTestId("export-menu-btn").click();
   await page.getByTestId("export-musicxml-btn").click();
   await expect(page.getByTestId("musicxml-readback-status")).toHaveAttribute("data-status", "fail");
 
@@ -472,6 +486,7 @@ test("W3-R1-1: existing custom draft stays protected across re-copy, view switch
 
   await page.getByTestId("melody-part-select").selectOption("P1");
   await page.getByTestId("melody-staff-select").selectOption("1");
+  await ensureAdvancedArrangeOpen(page);
   await page.getByTestId("arrange-timescale-select").selectOption("1/2");
   await page.getByTestId("arrange-sparse-btn").click();
   await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
@@ -494,6 +509,7 @@ test("W3-R1-1: existing custom draft stays protected across re-copy, view switch
   await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
   await page3.getByTestId("view-tab-sparse").click();
   await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="91"]')).toHaveCount(1);
+  await ensureAdvancedArrangeOpen(page3);
   await page3.getByTestId("arrange-timescale-select").selectOption("1/2");
   await page3.getByTestId("arrange-sparse-btn").click();
   await expect(page3.getByTestId("existing-draft-notice")).toBeVisible();
@@ -563,8 +579,10 @@ test("W3-R1-2: source selection change invalidates stale diagnostics/copy, drops
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "stale");
   await page.getByTestId("validate-btn").click();
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("export-menu-btn").click();
   await page.getByTestId("export-midi-btn").click();
   await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("export-menu-btn").click();
   await page.getByTestId("export-musicxml-btn").click();
   await expect(page.getByTestId("musicxml-readback-status")).toHaveAttribute("data-status", "fail");
 

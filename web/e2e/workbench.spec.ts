@@ -193,7 +193,8 @@ test("musicxml upload, web-audio signal audition, timbre switch, note edit, rule
   await page.getByTestId("validate-btn").click();
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
 
-  // Download MIDI and MusicXML from the SAME edited revision
+  // Download MIDI and MusicXML from the SAME edited revision via export menu
+  await page.getByTestId("export-menu-btn").click();
   const [midDownload] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-midi-btn").click(),
@@ -202,6 +203,7 @@ test("musicxml upload, web-audio signal audition, timbre switch, note edit, rule
   await midDownload.saveAs(midOut);
   await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "pass");
 
+  await page.getByTestId("export-menu-btn").click();
   const [xmlDownload] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-musicxml-btn").click(),
@@ -229,10 +231,12 @@ test("midi import -> sparse arrange -> audition & download both formats", async 
   await page.getByTestId("arrange-sparse-btn").click();
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
 
+  await page.getByTestId("export-menu-btn").click();
   const [midDownload] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-midi-btn").click(),
   ]);
+  await page.getByTestId("export-menu-btn").click();
   const [xmlDownload] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-musicxml-btn").click(),
@@ -255,10 +259,12 @@ test("isolates midi_overlap failure from valid musicxml export on same revision"
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
 
   // Export MIDI must reject with midi_overlap while MusicXML still downloads cleanly
+  await page.getByTestId("export-menu-btn").click();
   await page.getByTestId("export-midi-btn").click();
   await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "fail");
   await expect(page.getByTestId("midi-readback-status")).toContainText("midi_overlap");
 
+  await page.getByTestId("export-menu-btn").click();
   const [xmlDownload] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-musicxml-btn").click(),

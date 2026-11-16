@@ -181,10 +181,12 @@ test("W2-1: compose from blank via click, box-select & paste past bar end, batch
   await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
 
   // 4. Download both MIDI & MusicXML from the composed revision
+  await page.getByTestId("export-menu-btn").click();
   const [dlMidi] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-midi-btn").click(),
   ]);
+  await page.getByTestId("export-menu-btn").click();
   const [dlXml] = await Promise.all([
     page.waitForEvent("download"),
     page.getByTestId("export-musicxml-btn").click(),
@@ -276,6 +278,7 @@ test("W2-2: 1/16q note precision on sibling drag & own-onset move, no unavailabl
   await expect(page.getByTestId("out-of-range-notes")).toContainText("MIDI 59");
 
   // Export blocked on out-of-range draft
+  await page.getByTestId("export-menu-btn").click();
   await page.getByTestId("export-midi-btn").click();
   await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "fail");
 
@@ -607,6 +610,7 @@ test("W2-R1-2: 132 BPM MIDI exported, reopened as box draft, and exported to Mus
   await clickCellOnGrid(page, 74, 1);
 
   await page.getByTestId("validate-btn").click();
+  await page.getByTestId("export-menu-btn").click();
   await expect(page.getByTestId("export-midi-btn")).toBeEnabled();
 
   const [dlMid] = await Promise.all([
@@ -622,6 +626,7 @@ test("W2-R1-2: 132 BPM MIDI exported, reopened as box draft, and exported to Mus
   await page.getByTestId("unsaved-discard-btn").click();
   await expect(page.locator('[data-testid^="roll-note-"]')).toHaveCount(2);
   await page.getByTestId("validate-btn").click();
+  await page.getByTestId("export-menu-btn").click();
   await expect(page.getByTestId("export-musicxml-btn")).toBeEnabled();
 
   const dlXmlPromise = page.waitForEvent("download").catch(() => null);

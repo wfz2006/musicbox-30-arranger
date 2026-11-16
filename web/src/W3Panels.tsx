@@ -1,17 +1,27 @@
 import React from "react";
 import type { RuntimeArrangementGroup } from "./arrangementState";
 import type { QuantizationPreview } from "./quantize";
+import type { ScoreWire } from "./score";
+import {
+  resolveDurationClampTarget,
+  resolveOctaveAdjustmentTarget,
+  type ResolvedChangeTarget,
+} from "./workbenchHelpers";
 
 interface ArrangeSummaryCardProps {
   group: RuntimeArrangementGroup;
   activeVariant: "sparse" | "flowing";
-  onJumpToOnset: (onsetQ: string, midi?: number) => void;
+  activeTargetScore?: ScoreWire | null;
+  onJumpToResolvedTarget: (
+    target: Extract<ResolvedChangeTarget, { status: "matched" | "historical" }>
+  ) => void;
 }
 
 export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
   group,
   activeVariant,
-  onJumpToOnset,
+  activeTargetScore,
+  onJumpToResolvedTarget,
 }) => {
   const sel = group.selected as Record<string, unknown> | null;
   const analysis = group.analysis as Record<string, unknown>;
@@ -109,38 +119,75 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
               {dedupMerged > 0 ? ` · 同刻同音合并 ${dedupMerged} 处` : ""}
             </div>
             <div className="evidence-chips">
-              {octAdjustments.slice(0, 4).map((adj, idx) => (
-                <button
-                  key={`oct-${idx}`}
-                  type="button"
-                  className="btn btn-small issue-chip-btn"
-                  onClick={() =>
-                    onJumpToOnset(
-                      String(adj.onset_q ?? "0"),
-                      adj.assigned_midi !== undefined ? Number(adj.assigned_midi) : undefined
-                    )
-                  }
-                >
-                  八度@{String(adj.onset_q)}q: {String(adj.source_transposed_pitch ?? adj.source_midi)} →{" "}
-                  {String(adj.assigned_pitch ?? adj.assigned_midi)}
-                </button>
-              ))}
-              {durationClamps.slice(0, 4).map((cl, idx) => (
-                <button
-                  key={`cl-${idx}`}
-                  type="button"
-                  className="btn btn-small issue-chip-btn"
-                  onClick={() =>
-                    onJumpToOnset(
-                      String(cl.onset_q ?? "0"),
-                      cl.midi !== undefined ? Number(cl.midi) : undefined
-                    )
-                  }
-                >
-                  缩时@{String(cl.onset_q)}q {String(cl.pitch ?? "")}: {String(cl.clamped_from_q)}→
-                  {String(cl.clamped_to_q)}
-                </button>
-              ))}
+              {octAdjustments.slice(0, 4).map((adj, idx) => {
+                const targetScore =
+                  activeTargetScore ?? (activeVariant === "flowing" ? flowingScore : sparseScore);
+                const resolved = resolveOctaveAdjustmentTarget(adj, targetScore);
+                if (resolved.status === "unlocatable") {
+                  return (
+                    <span
+                      key={`oct-${idx}`}
+                      className="unlocatable-chip"
+                      data-testid="unlocatable-change-item"
+                      data-locatable="false"
+                      title={resolved.reason}
+                    >
+                      八度折返: {resolved.rawPitchLabel} → {resolved.assignedPitchLabel} · 无可定位拍位
+                    </span>
+                  );
+                }
+                return (
+                  <button
+                    key={`oct-${idx}`}
+                    type="button"
+                    className={`btn btn-small issue-chip-btn ${resolved.status === "historical" ? "chip-historical" : ""}`}
+                    data-testid="octave-jump-btn"
+                    data-locatable="true"
+                    data-target-status={resolved.status}
+                    data-target-onset-q={resolved.targetOnsetQ}
+                    data-target-midi={resolved.assignedMidi ?? ""}
+                    onClick={() => onJumpToResolvedTarget(resolved)}
+                  >
+                    八度@{resolved.targetOnsetQ}q: {resolved.rawPitchLabel} →{" "}
+                    {resolved.assignedPitchLabel}
+                    {resolved.status === "historical" ? "（原落点）" : ""}
+                  </button>
+                );
+              })}
+              {durationClamps.slice(0, 4).map((cl, idx) => {
+                const targetScore =
+                  activeTargetScore ?? (activeVariant === "flowing" ? flowingScore : sparseScore);
+                const resolved = resolveDurationClampTarget(cl, targetScore);
+                if (resolved.status === "unlocatable") {
+                  return (
+                    <span
+                      key={`cl-${idx}`}
+                      className="unlocatable-chip"
+                      data-testid="unlocatable-change-item"
+                      data-locatable="false"
+                      title={resolved.reason}
+                    >
+                      缩时 {resolved.assignedPitchLabel} · 无可定位拍位
+                    </span>
+                  );
+                }
+                return (
+                  <button
+                    key={`cl-${idx}`}
+                    type="button"
+                    className={`btn btn-small issue-chip-btn ${resolved.status === "historical" ? "chip-historical" : ""}`}
+                    data-testid="clamp-jump-btn"
+                    data-locatable="true"
+                    data-target-status={resolved.status}
+                    data-target-onset-q={resolved.targetOnsetQ}
+                    onClick={() => onJumpToResolvedTarget(resolved)}
+                  >
+                    缩时@{resolved.targetOnsetQ}q {resolved.assignedPitchLabel}:{" "}
+                    {String(cl.clamped_from_q)}→{String(cl.clamped_to_q)}
+                    {resolved.status === "historical" ? "（原落点）" : ""}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
