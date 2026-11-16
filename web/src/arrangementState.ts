@@ -2,7 +2,6 @@ import { createEditorSession, type EditorSession } from "./editorCommands";
 import type { ProjectArrangementGroupV1 } from "./projectStore";
 import {
   createRevisionState,
-  eventMatchesSourceSelection,
   filterSourceEventsForSelection,
   type ArrangeResponseWire,
   type NoteEventWire,
@@ -10,6 +9,12 @@ import {
 } from "./score";
 
 export type ActiveViewSlot = "target" | "source" | "sparse" | "flowing" | "custom_draft";
+
+export interface MelodySelectionSnapshot {
+  part: string;
+  staff: string;
+  voice: string;
+}
 
 export interface RuntimeArrangementGroup {
   groupId: string;
@@ -32,14 +37,48 @@ export interface RuntimeArrangementGroup {
 
 export interface InfeasibleArrangeInfo {
   reason: string;
-  selection: {
-    part: string;
-    staff: string;
-    voice: string;
-  };
+  selection: MelodySelectionSnapshot;
+  usedQuantized?: boolean;
   conflictLocations: Array<Record<string, unknown>>;
   conflicts: Array<Record<string, unknown>>;
   sourceSnapshot: ScoreWire;
+}
+
+export function melodySelectionsEqual(
+  a: Partial<MelodySelectionSnapshot> | null | undefined,
+  b: Partial<MelodySelectionSnapshot> | null | undefined
+): boolean {
+  return (
+    (a?.part ?? "").trim() === (b?.part ?? "").trim() &&
+    (a?.staff ?? "").trim() === (b?.staff ?? "").trim() &&
+    (a?.voice ?? "").trim() === (b?.voice ?? "").trim()
+  );
+}
+
+export function formatMelodySelectionLabel(
+  sel: Partial<MelodySelectionSnapshot> | null | undefined,
+  fallbackPart?: string
+): string {
+  const part = (sel?.part ?? "").trim() || (fallbackPart ?? "").trim() || "auto";
+  const parts = [part];
+  const staff = (sel?.staff ?? "").trim();
+  const voice = (sel?.voice ?? "").trim();
+  if (staff) parts.push(`staff=${staff}`);
+  if (voice) parts.push(`voice=${voice}`);
+  return parts.join(" / ");
+}
+
+export function readDraftCopiedSelectionLabel(draftScore: ScoreWire | null | undefined): string {
+  const copied = draftScore?.metadata?.copied_selection;
+  if (copied && typeof copied === "object" && !Array.isArray(copied)) {
+    const obj = copied as Record<string, unknown>;
+    return formatMelodySelectionLabel({
+      part: typeof obj.part === "string" ? obj.part : "",
+      staff: typeof obj.staff === "string" ? obj.staff : "",
+      voice: typeof obj.voice === "string" ? obj.voice : "",
+    });
+  }
+  return "已保存来源";
 }
 
 export function buildGroupLabel(params: {
@@ -234,15 +273,10 @@ export function buildUnverifiedDraftFromSource(
   const staff = selection.staff?.trim() || undefined;
   const voice = selection.voice?.trim() || undefined;
 
-  let picked: NoteEventWire[];
-  if (!part && !staff && !voice) {
-    const autoIds = filterSourceEventsForSelection(source, {});
-    picked = source.events.filter((ev) => autoIds.has(ev.id));
-  } else {
-    picked = source.events.filter((ev) => eventMatchesSourceSelection(ev, { part, staff, voice }));
-  }
+  const matchedIds = filterSourceEventsForSelection(source, { part, staff, voice });
+  let picked = source.events.filter((ev) => matchedIds.has(ev.id));
 
-  if (picked.length === 0) {
+  if (!part && !staff && !voice && picked.length === 0) {
     picked = [...source.events];
   }
 

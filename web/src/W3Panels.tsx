@@ -297,3 +297,81 @@ export const InitialBpmPromptCard: React.FC<InitialBpmPromptCardProps> = ({
     </div>
   );
 };
+
+interface DraftConflictModalProps {
+  existingCount: number;
+  existingOriginLabel: string;
+  targetSelectionLabel: string;
+  backupSaved: boolean;
+  onOpenExisting: () => void;
+  onSaveProjectBackup: () => void;
+  onConfirmRebuild: () => void;
+  onCancel: () => void;
+}
+
+export const DraftConflictModal: React.FC<DraftConflictModalProps> = ({
+  existingCount,
+  existingOriginLabel,
+  targetSelectionLabel,
+  backupSaved,
+  onOpenExisting,
+  onSaveProjectBackup,
+  onConfirmRebuild,
+  onCancel,
+}) => {
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      data-testid="draft-conflict-modal"
+    >
+      <div className="modal-card">
+        <h3>已有未校验草稿（{existingCount} 音）</h3>
+        <p className="muted-copy">
+          当前工程已存在未校验草稿（原复制来源：{existingOriginLabel}）。当前工程只维护一份未校验草稿；继续重建将用「
+          {targetSelectionLabel}」覆盖已有草稿及其中音符修改和撤销历史。
+        </p>
+        {backupSaved && (
+          <div className="info-box" data-testid="draft-conflict-backup-saved">
+            已导出原工程备份 <code>.musicbox.json</code>。您现在可选择确认覆盖重建，或点击「取消」保持原草稿不动。
+          </div>
+        )}
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="draft-conflict-open-btn"
+            onClick={onOpenExisting}
+          >
+            打开已有草稿（不覆盖）
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="draft-conflict-save-btn"
+            onClick={onSaveProjectBackup}
+          >
+            另存原工程 (.musicbox.json)
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="draft-conflict-rebuild-btn"
+            onClick={onConfirmRebuild}
+          >
+            确认覆盖重建草稿
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="draft-conflict-cancel-btn"
+            onClick={onCancel}
+          >
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -888,11 +888,13 @@ export interface WorkspaceOwnership {
   contextEpoch: number;
   importSeq: number;
   arrangeSeq: number;
+  selectionSeq: number;
   revisionId: string | null;
 }
 
 export interface ArrangeOwnershipToken {
   arrangeSeq: number;
+  selectionSeq?: number;
   contextEpoch: number;
   importSeq: number;
   targetRevisionId: string | null;
@@ -908,6 +910,7 @@ export function createInitialOwnership(): WorkspaceOwnership {
     contextEpoch: 0,
     importSeq: 0,
     arrangeSeq: 0,
+    selectionSeq: 0,
     revisionId: null,
   };
 }
@@ -922,6 +925,7 @@ export function isOwnedArrange(
 ): boolean {
   return (
     ownership.arrangeSeq === token.arrangeSeq &&
+    (ownership.selectionSeq ?? 0) === (token.selectionSeq ?? 0) &&
     ownership.contextEpoch === token.contextEpoch &&
     ownership.importSeq === token.importSeq &&
     ownership.revisionId === token.targetRevisionId

@@ -176,6 +176,18 @@ describe("request ownership guards", () => {
     expect(isOwnedArrange(ownership, arrangeB)).toBe(false);
     expect(isOwnedRevisionAction(ownership, revActionB)).toBe(false);
     expect(isOwnedRevisionAction(ownership, { contextEpoch: 2, revisionId: "rev-11" })).toBe(true);
+
+    // Changing melody part/staff/voice bumps selectionSeq and rejects late arrange responses from earlier selection
+    const arrangeC: ArrangeOwnershipToken = {
+      arrangeSeq: 4,
+      selectionSeq: 0,
+      contextEpoch: 2,
+      importSeq: 2,
+      targetRevisionId: "rev-11",
+    };
+    ownership = { ...ownership, arrangeSeq: 4, selectionSeq: 1, revisionId: "rev-11" };
+    expect(isOwnedArrange(ownership, arrangeC)).toBe(false);
+    expect(isOwnedArrange(ownership, { ...arrangeC, selectionSeq: 1 })).toBe(true);
   });
 });
 

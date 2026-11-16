@@ -385,3 +385,221 @@ test("W3-E2E-3: 1/4q quantization preview cancel/apply, 40 BPM infeasible draft 
   await page.getByTestId("score-file-input").setInputFiles(mxlPath);
   await expect(page.getByTestId("source-status")).toContainText("源谱音符: 5");
 });
+
+test("W3-R1-1: existing custom draft stays protected across re-copy, view switches, saves, and project reopen with groups", async ({ page, browser }, testInfo) => {
+  await page.goto("/");
+  const xml40Path = testInfo.outputPath("dual_40_recopy.musicxml");
+  fs.writeFileSync(xml40Path, makeDualStaffXml({ initialBpm: "40" }), "utf-8");
+
+  // 1) Pure 40 BPM dual-staff failure -> copy P1/Staff 1 -> edit 0q MIDI 72 -> 93
+  await page.getByTestId("score-file-input").setInputFiles(xml40Path);
+  await page.getByTestId("melody-part-select").selectOption("P1");
+  await page.getByTestId("melody-staff-select").selectOption("1");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await page.getByTestId("copy-source-as-draft-btn").click();
+
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "fail");
+  await page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="72"]').first().click();
+  await page.getByTestId("selected-pitch-select").selectOption("93");
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+  await expect(page.getByTestId("undo-btn")).toBeEnabled();
+
+  // Ordinary plain copy button must NOT reset existing draft; instead existing draft notice + open-existing-draft-btn protects it
+  await expect(page.getByTestId("existing-draft-notice")).toBeVisible();
+  await expect(page.getByTestId("copy-source-as-draft-btn")).toHaveCount(0);
+  await page.getByTestId("open-existing-draft-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+  await expect(page.getByTestId("undo-btn")).toBeEnabled();
+
+  // Verify undo still reverts 93 -> 72 in current session, then redo restores 93
+  await page.getByTestId("undo-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="72"]')).toHaveCount(1);
+  await page.getByTestId("redo-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+
+  // 2) Switch to source view and trigger existing-draft entry -> returns to existing draft with 93 and undo preserved!
+  await page.getByTestId("view-tab-source").click();
+  await expect(page.getByTestId("open-existing-draft-btn")).toBeVisible();
+  await page.getByTestId("open-existing-draft-btn").click();
+  await expect(page.getByTestId("view-tab-custom-draft")).toHaveClass(/active/);
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+  await page.getByTestId("undo-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="72"]')).toHaveCount(1);
+  await page.getByTestId("redo-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+
+  // 3) Separate rebuild entry allows saving backup + canceling without destroying draft
+  await page.getByTestId("rebuild-draft-request-btn").click();
+  await expect(page.getByTestId("draft-conflict-modal")).toBeVisible();
+  const [backupDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("draft-conflict-save-btn").click(),
+  ]);
+  const saved40Path = testInfo.outputPath("saved_40_draft.musicbox.json");
+  await backupDownload.saveAs(saved40Path);
+  await page.getByTestId("draft-conflict-cancel-btn").click();
+  await expect(page.getByTestId("draft-conflict-modal")).toHaveCount(0);
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+
+  // Even right after saving (global dirty cleared), draft stays protected
+  await page.getByTestId("view-tab-source").click();
+  await expect(page.getByTestId("open-existing-draft-btn")).toBeVisible();
+  await page.getByTestId("open-existing-draft-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+
+  // 4) Reopen .musicbox.json in clean browser context -> 93 still there & still protected against recopy
+  const ctx2 = await browser.newContext();
+  const page2 = await ctx2.newPage();
+  await page2.goto("/");
+  await page2.getByTestId("open-project-input").setInputFiles(saved40Path);
+  await expect(page2.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+  await page2.getByTestId("arrange-sparse-btn").click();
+  await expect(page2.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await expect(page2.getByTestId("existing-draft-notice")).toBeVisible();
+  await expect(page2.getByTestId("copy-source-as-draft-btn")).toHaveCount(0);
+  await ctx2.close();
+
+  // 5) Multi-group project (Group #1 sparse edit + custom_draft MIDI 93) survives save/reopen and stays protected
+  const xml120Path = testInfo.outputPath("dual_120_with_draft.musicxml");
+  fs.writeFileSync(xml120Path, makeDualStaffXml({ initialBpm: "120" }), "utf-8");
+  await page.getByTestId("score-file-input").setInputFiles(xml120Path);
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "pass");
+  await page.locator('[data-testid^="roll-note-"][data-onset-q="0"]').first().click();
+  await page.getByTestId("selected-pitch-select").selectOption("91");
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="91"]')).toHaveCount(1);
+
+  await page.getByTestId("melody-part-select").selectOption("P1");
+  await page.getByTestId("melody-staff-select").selectOption("1");
+  await page.getByTestId("arrange-timescale-select").selectOption("1/2");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await page.getByTestId("copy-source-as-draft-btn").click();
+  await page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="72"]').first().click();
+  await page.getByTestId("selected-pitch-select").selectOption("93");
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+
+  const [combinedProjDl] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByTestId("save-project-btn").click(),
+  ]);
+  const combinedProjPath = testInfo.outputPath("combined_group_and_draft.musicbox.json");
+  await combinedProjDl.saveAs(combinedProjPath);
+
+  const ctx3 = await browser.newContext();
+  const page3 = await ctx3.newPage();
+  await page3.goto("/");
+  await page3.getByTestId("open-project-input").setInputFiles(combinedProjPath);
+  await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+  await page3.getByTestId("view-tab-sparse").click();
+  await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="91"]')).toHaveCount(1);
+  await page3.getByTestId("arrange-timescale-select").selectOption("1/2");
+  await page3.getByTestId("arrange-sparse-btn").click();
+  await expect(page3.getByTestId("existing-draft-notice")).toBeVisible();
+  await page3.getByTestId("open-existing-draft-btn").click();
+  await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(1);
+
+  // Explicit confirmed rebuild for Staff 2 replaces only the custom_draft while still preserving Group #1 edits
+  await page3.getByTestId("melody-staff-select").selectOption("2");
+  await page3.getByTestId("arrange-sparse-btn").click();
+  await page3.getByTestId("rebuild-draft-request-btn").click();
+  await page3.getByTestId("draft-conflict-rebuild-btn").click();
+  await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="1"][data-pitch="64"]')).toHaveCount(1);
+  await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="93"]')).toHaveCount(0);
+  await page3.getByTestId("view-tab-sparse").click();
+  await expect(page3.locator('[data-testid^="roll-note-"][data-onset-q="0"][data-pitch="91"]')).toHaveCount(1);
+  await ctx3.close();
+});
+
+test("W3-R1-2: source selection change invalidates stale diagnostics/copy, drops delayed failure, and copies Staff 2 faithfully", async ({ page }, testInfo) => {
+  await page.goto("/");
+  const xml40Path = testInfo.outputPath("dual_40_switch_staff.musicxml");
+  fs.writeFileSync(xml40Path, makeDualStaffXml({ initialBpm: "40" }), "utf-8");
+
+  // 1) Staff 1 fails -> switch selector to Staff 2 -> old diagnostics & copy entry must disappear immediately
+  await page.getByTestId("score-file-input").setInputFiles(xml40Path);
+  await page.getByTestId("melody-part-select").selectOption("P1");
+  await page.getByTestId("melody-staff-select").selectOption("1");
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await expect(page.getByTestId("copy-source-as-draft-btn")).toBeVisible();
+
+  await page.getByTestId("melody-staff-select").selectOption("2");
+  await expect(page.getByTestId("arrange-infeasible-box")).toHaveCount(0);
+  await expect(page.getByTestId("copy-source-as-draft-btn")).toHaveCount(0);
+  await expect(page.getByTestId("arrange-status-msg")).toContainText("失效");
+
+  // 2) Re-run arrange on Staff 2 -> copy produces ONLY 64@1q, 79@2q, 67@3q (no 72@0q or 74@2q)
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await expect(page.getByTestId("copy-source-as-draft-btn")).toContainText("staff=2");
+  await page.getByTestId("copy-source-as-draft-btn").click();
+
+  const staff2Notes = await page.locator('[data-testid^="roll-note-"][data-pitch]').evaluateAll((all) =>
+    all
+      .map((x) => ({ pitch: Number(x.getAttribute("data-pitch")), onset: x.getAttribute("data-onset-q") }))
+      .sort((a, b) => a.pitch - b.pitch)
+  );
+  expect(staff2Notes).toEqual([
+    { pitch: 64, onset: "1" },
+    { pitch: 67, onset: "3" },
+    { pitch: 79, onset: "2" },
+  ]);
+
+  // 40 BPM draft plays WebAudio, supports edits, and blocks both MIDI & MusicXML export
+  await page.getByTestId("play-pause-btn").click();
+  await expect
+    .poll(async () => page.evaluate(() => (window as unknown as { __musicboxAudioStats?: { scheduledNotes: number } }).__musicboxAudioStats?.scheduledNotes ?? 0))
+    .toBeGreaterThan(0);
+  await page.getByTestId("stop-btn").click();
+
+  await page.locator('[data-testid^="roll-note-"][data-onset-q="1"][data-pitch="64"]').first().click();
+  await page.getByTestId("selected-pitch-select").selectOption("76");
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="1"][data-pitch="76"]')).toHaveCount(1);
+  await page.getByTestId("undo-btn").click();
+  await expect(page.locator('[data-testid^="roll-note-"][data-onset-q="1"][data-pitch="64"]')).toHaveCount(1);
+
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "stale");
+  await page.getByTestId("validate-btn").click();
+  await expect(page.getByTestId("rule-status-badge")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("export-midi-btn").click();
+  await expect(page.getByTestId("midi-readback-status")).toHaveAttribute("data-status", "fail");
+  await page.getByTestId("export-musicxml-btn").click();
+  await expect(page.getByTestId("musicxml-readback-status")).toHaveAttribute("data-status", "fail");
+
+  // 3) Delayed in-flight failure from Staff 1 must NOT reactivate old diagnostics/copy after user switches to Staff 2 mid-request
+  await page.getByTestId("new-score-btn").click();
+  await page.getByTestId("unsaved-discard-btn").click();
+  await page.getByTestId("score-file-input").setInputFiles(xml40Path);
+  await page.getByTestId("melody-part-select").selectOption("P1");
+  await page.getByTestId("melody-staff-select").selectOption("1");
+
+  let releaseHeldArrange!: () => void;
+  const heldArrangeGate = new Promise<void>((resolve) => {
+    releaseHeldArrange = resolve;
+  });
+  let interceptedOnce = false;
+  await page.route("**/api/v1/arrange", async (route) => {
+    if (!interceptedOnce) {
+      interceptedOnce = true;
+      await heldArrangeGate;
+    }
+    await route.continue();
+  });
+
+  await page.getByTestId("arrange-sparse-btn").click();
+  await page.getByTestId("melody-staff-select").selectOption("2");
+  await expect(page.getByTestId("arrange-status-msg")).toContainText("失效");
+
+  releaseHeldArrange();
+  await page.waitForTimeout(350);
+  await expect(page.getByTestId("arrange-infeasible-box")).toHaveCount(0);
+  await expect(page.getByTestId("copy-source-as-draft-btn")).toHaveCount(0);
+  await page.unroute("**/api/v1/arrange");
+
+  // Clean re-run after delayed race reflects Staff 2 accurately
+  await page.getByTestId("arrange-sparse-btn").click();
+  await expect(page.getByTestId("arrange-infeasible-box")).toBeVisible();
+  await expect(page.getByTestId("copy-source-as-draft-btn")).toContainText("staff=2");
+});

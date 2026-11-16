@@ -11,10 +11,14 @@ import {
 import {
   buildUnverifiedDraftFromSource,
   createRuntimeGroupFromArrangeResponse,
+  formatMelodySelectionLabel,
   hydrateGroupsFromProject,
+  melodySelectionsEqual,
+  readDraftCopiedSelectionLabel,
   serializeGroupsForProject,
   type ActiveViewSlot,
   type InfeasibleArrangeInfo,
+  type MelodySelectionSnapshot,
   type RuntimeArrangementGroup,
 } from "./arrangementState";
 import { mapLoopRangeToSource, mapLoopRangeToTarget, mapSourcePosition, mapTargetToSourcePosition } from "./compare";
@@ -91,7 +95,7 @@ import {
   type WorkbenchRevisionState,
   type WorkspaceOwnership,
 } from "./score";
-import { ArrangeSummaryCard, InitialBpmPromptCard, QuantizePreviewModal } from "./W3Panels";
+import { ArrangeSummaryCard, DraftConflictModal, InitialBpmPromptCard, QuantizePreviewModal } from "./W3Panels";
 
 const FALLBACK_ALLOWED_PITCHES = [
   53, 55, 60, 62, 64, 65, 67, 69, 70, 71,
@@ -195,6 +199,8 @@ export const App: React.FC = () => {
     importSeq: number;
   } | null>(null);
   const [infeasibleInfo, setInfeasibleInfo] = useState<InfeasibleArrangeInfo | null>(null);
+  const [draftConflictOpen, setDraftConflictOpen] = useState<boolean>(false);
+  const [draftConflictBackupSaved, setDraftConflictBackupSaved] = useState<boolean>(false);
 
   const [targetAuditionRole, setTargetAuditionRole] = useState<AuditionRoleFilter>("all");
   const [sourceAuditionScope, setSourceAuditionScope] = useState<"all" | "selected">("all");
@@ -211,6 +217,7 @@ export const App: React.FC = () => {
   const [editorNotice, setEditorNotice] = useState<string | null>(null);
   const [activeContextEpoch, setActiveContextEpoch] = useState<number>(0);
   const [latestImportSeq, setLatestImportSeq] = useState<number>(0);
+  const [latestSelectionSeq, setLatestSelectionSeq] = useState<number>(0);
   const [importingSeq, setImportingSeq] = useState<number | null>(null);
   const [arrangeBusy, setArrangeBusy] = useState<ArrangeOwnershipToken | null>(null);
   const [revActionBusy, setRevActionBusy] = useState<RevisionActionToken | null>(null);
@@ -332,6 +339,7 @@ export const App: React.FC = () => {
     arrangeBusy !== null &&
     arrangeBusy.contextEpoch === activeContextEpoch &&
     arrangeBusy.importSeq === latestImportSeq &&
+    (arrangeBusy.selectionSeq ?? 0) === latestSelectionSeq &&
     arrangeBusy.targetRevisionId === (targetRevision?.revisionId ?? null);
   const isCurrentRevActionBusy =
     revActionBusy !== null &&
@@ -735,6 +743,7 @@ export const App: React.FC = () => {
       const newEpoch = ownershipRef.current.contextEpoch + 1;
       const nextImportSeq = ownershipRef.current.importSeq + 1;
       const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+      const nextSelectionSeq = ownershipRef.current.selectionSeq + 1;
 
       playerRef.current?.stop();
       setGlobalError(null);
@@ -743,12 +752,15 @@ export const App: React.FC = () => {
       setPendingInitialBpmPrompt(null);
       setQuantizePreview(null);
       setInfeasibleInfo(null);
+      setDraftConflictOpen(false);
+      setDraftConflictBackupSaved(false);
       setImportingSeq(null);
       setArrangeBusy(null);
       setRevActionBusy(null);
       setArrangeStatusMsg(null);
       setActiveContextEpoch(newEpoch);
       setLatestImportSeq(nextImportSeq);
+      setLatestSelectionSeq(nextSelectionSeq);
 
       setProjectId(project.project_id);
       setProjectTitle(project.title);
@@ -810,6 +822,11 @@ export const App: React.FC = () => {
         initialSess = customSess;
         chosenGroupId = project.active_group_id ?? groups[groups.length - 1]?.groupId ?? null;
         initialSlot = "custom_draft";
+      } else if (groups.length === 0 && customSess) {
+        initialSess = customSess;
+        chosenGroupId = null;
+        initialSlot = "custom_draft";
+        boxSessionRef.current = null;
       } else {
         const targetGrp =
           groups.find((g) => g.groupId === project.active_group_id) ?? groups[groups.length - 1] ?? null;
@@ -857,6 +874,7 @@ export const App: React.FC = () => {
         contextEpoch: newEpoch,
         importSeq: nextImportSeq,
         arrangeSeq: nextArrangeSeq,
+        selectionSeq: nextSelectionSeq,
         revisionId: freshRev.revisionId,
       };
       editorSessionRef.current = initialSess;
@@ -1018,6 +1036,7 @@ export const App: React.FC = () => {
     const newEpoch = ownershipRef.current.contextEpoch + 1;
     const nextImportSeq = ownershipRef.current.importSeq + 1;
     const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+    const nextSelectionSeq = ownershipRef.current.selectionSeq + 1;
     const revState = createRevisionState(blank, "stale");
     const session = createEditorSession(revState);
 
@@ -1029,6 +1048,8 @@ export const App: React.FC = () => {
     setPendingInitialBpmPrompt(null);
     setQuantizePreview(null);
     setInfeasibleInfo(null);
+    setDraftConflictOpen(false);
+    setDraftConflictBackupSaved(false);
     setImportingSeq(null);
     setArrangeBusy(null);
     setRevActionBusy(null);
@@ -1036,6 +1057,7 @@ export const App: React.FC = () => {
     setArrangeSelection(null);
     setActiveContextEpoch(newEpoch);
     setLatestImportSeq(nextImportSeq);
+    setLatestSelectionSeq(nextSelectionSeq);
 
     setProjectId(makeProjectId());
     setProjectTitle("未命名八音盒作品");
@@ -1064,6 +1086,7 @@ export const App: React.FC = () => {
       contextEpoch: newEpoch,
       importSeq: nextImportSeq,
       arrangeSeq: nextArrangeSeq,
+      selectionSeq: nextSelectionSeq,
       revisionId: revState.revisionId,
     };
     editorSessionRef.current = session;
@@ -1097,6 +1120,7 @@ export const App: React.FC = () => {
       const { fileName, kind, imported, openMode } = params;
       const newEpoch = ownershipRef.current.contextEpoch + 1;
       const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+      const nextSelectionSeq = ownershipRef.current.selectionSeq + 1;
       const myImportSeq = ownershipRef.current.importSeq;
 
       userInteractedRef.current = true;
@@ -1106,9 +1130,12 @@ export const App: React.FC = () => {
       setPendingInitialBpmPrompt(null);
       setQuantizePreview(null);
       setInfeasibleInfo(null);
+      setDraftConflictOpen(false);
+      setDraftConflictBackupSaved(false);
       setArrangeBusy(null);
       setRevActionBusy(null);
       setArrangeSelection(null);
+      setLatestSelectionSeq(nextSelectionSeq);
       setProjectId(makeProjectId());
       setProjectTitle(cleanFilenameOnly(fileName, "未命名八音盒作品").replace(/\.[^.]+$/, "") || "未命名八音盒作品");
       setInitialVariants({});
@@ -1162,6 +1189,7 @@ export const App: React.FC = () => {
           contextEpoch: newEpoch,
           importSeq: myImportSeq,
           arrangeSeq: nextArrangeSeq,
+          selectionSeq: nextSelectionSeq,
           revisionId: revState.revisionId,
         };
         editorSessionRef.current = session;
@@ -1184,6 +1212,7 @@ export const App: React.FC = () => {
           contextEpoch: newEpoch,
           importSeq: myImportSeq,
           arrangeSeq: nextArrangeSeq,
+          selectionSeq: nextSelectionSeq,
           revisionId: null,
         };
         editorSessionRef.current = emptySess;
@@ -1368,18 +1397,91 @@ export const App: React.FC = () => {
     }
   };
 
+  const getExistingCustomDraftSession = useCallback((): EditorSession | null => {
+    const live =
+      activeViewRef.current === "custom_draft" && editorSessionRef.current.present
+        ? editorSessionRef.current
+        : customDraftSessionRef.current;
+    return live?.present ? live : null;
+  }, []);
+
+  const invalidateStaleArrangeState = useCallback((reasonMsg: string) => {
+    const nextSelectionSeq = ownershipRef.current.selectionSeq + 1;
+    ownershipRef.current = {
+      ...ownershipRef.current,
+      selectionSeq: nextSelectionSeq,
+    };
+    setLatestSelectionSeq(nextSelectionSeq);
+    setInfeasibleInfo(null);
+    setArrangeBusy(null);
+    setDraftConflictOpen(false);
+    setDraftConflictBackupSaved(false);
+    setArrangeStatusMsg(reasonMsg);
+  }, []);
+
+  const handleMelodySelectionChange = useCallback(
+    (next: MelodySelectionSnapshot) => {
+      const prev = melodySelectionRef.current;
+      const hadFailureOrBusy = infeasibleInfo !== null || arrangeBusy !== null;
+      const changed =
+        prev.part !== next.part || prev.staff !== next.staff || prev.voice !== next.voice;
+
+      setMelodyPart(next.part);
+      setMelodyStaff(next.staff);
+      setMelodyVoice(next.voice);
+      melodySelectionRef.current = { ...next };
+
+      if (changed) {
+        const nextSelectionSeq = ownershipRef.current.selectionSeq + 1;
+        ownershipRef.current = {
+          ...ownershipRef.current,
+          selectionSeq: nextSelectionSeq,
+        };
+        setLatestSelectionSeq(nextSelectionSeq);
+        setArrangeBusy(null);
+        setDraftConflictOpen(false);
+        setDraftConflictBackupSaved(false);
+        if (hadFailureOrBusy) {
+          setInfeasibleInfo(null);
+          const fallbackPart = sourceScoreRef.current?.parts[0] ?? "auto";
+          const label = formatMelodySelectionLabel(next, fallbackPart);
+          setArrangeStatusMsg(
+            `主旋律来源已改为 ${label}，先前的失败诊断与复制入口已失效；请按当前选择重新点击「生成简洁 / 流动两版」。`
+          );
+        }
+      }
+
+      if (activeViewRef.current === "source") {
+        void applyAuditionFilterForSlot(
+          "source",
+          targetAuditionRoleRef.current,
+          sourceAuditionScopeRef.current,
+          next
+        );
+      }
+    },
+    [applyAuditionFilterForSlot, arrangeBusy, infeasibleInfo]
+  );
+
   const handleArrangeSparse = async () => {
     if (!sourceScore) return;
     userInteractedRef.current = true;
     const usingQuantized = quantizedSourceRef.current !== null;
     const requestedSource = quantizedSourceRef.current?.score ?? sourceScore;
+    const requestedSelection: MelodySelectionSnapshot = {
+      part: melodySelectionRef.current.part,
+      staff: melodySelectionRef.current.staff,
+      voice: melodySelectionRef.current.voice,
+    };
     const myArrangeSeq = ownershipRef.current.arrangeSeq + 1;
+    const mySelectionSeq = ownershipRef.current.selectionSeq;
     ownershipRef.current = {
       ...ownershipRef.current,
       arrangeSeq: myArrangeSeq,
     };
     const token: ArrangeOwnershipToken = {
       arrangeSeq: myArrangeSeq,
+      selectionSeq: mySelectionSeq,
       contextEpoch: ownershipRef.current.contextEpoch,
       importSeq: ownershipRef.current.importSeq,
       targetRevisionId: ownershipRef.current.revisionId,
@@ -1393,14 +1495,16 @@ export const App: React.FC = () => {
       transpose?: number;
       time_scale?: string;
     } = { texture: "both" };
-    if (melodyPart) reqOptions.melody_part = melodyPart;
-    if (melodyStaff) reqOptions.melody_staff = melodyStaff;
-    if (melodyVoice) reqOptions.melody_voice = melodyVoice;
+    if (requestedSelection.part) reqOptions.melody_part = requestedSelection.part;
+    if (requestedSelection.staff) reqOptions.melody_staff = requestedSelection.staff;
+    if (requestedSelection.voice) reqOptions.melody_voice = requestedSelection.voice;
     if (explicitTranspose !== "") reqOptions.transpose = Number(explicitTranspose);
     if (explicitTimeScale !== "") reqOptions.time_scale = explicitTimeScale;
 
     setGlobalError(null);
     setInfeasibleInfo(null);
+    setDraftConflictOpen(false);
+    setDraftConflictBackupSaved(false);
     setArrangeBusy(token);
     try {
       const res = await arrangeScoreRequest(requestedSource, reqOptions);
@@ -1422,7 +1526,8 @@ export const App: React.FC = () => {
           : [];
         setInfeasibleInfo({
           reason,
-          selection: { part: melodyPart, staff: melodyStaff, voice: melodyVoice },
+          selection: requestedSelection,
+          usedQuantized: usingQuantized,
           conflictLocations,
           conflicts,
           sourceSnapshot: requestedSource,
@@ -1456,7 +1561,7 @@ export const App: React.FC = () => {
       const primaryScore = newGroup.snapshots.sparse ?? newGroup.snapshots.flowing!;
       const tr = Number(selectedCand?.transpose_semitones ?? 0);
       const scale = String(selectedCand?.time_scale ?? "1");
-      const chosenPart = String(res.candidates?.melody_part ?? melodyPart ?? "");
+      const chosenPart = String(res.candidates?.melody_part ?? requestedSelection.part ?? "");
 
       setProjectMode("arranged");
       setInitialVariants(res.variants);
@@ -1471,7 +1576,9 @@ export const App: React.FC = () => {
       setArrangeStatusMsg(
         `已生成简洁版 / 流动版（${newGroup.label}）：主旋律=${chosenPart || "auto"}, transpose=${tr}, time_scale=${scale}, 击音=${primaryScore.event_count}`
       );
-      setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
+      setArrangeBusy((curr) =>
+        curr && curr.arrangeSeq === myArrangeSeq && curr.selectionSeq === mySelectionSeq ? null : curr
+      );
 
       await switchViewSlot(primarySlot, {
         nextGroupId: newGroup.groupId,
@@ -1490,20 +1597,60 @@ export const App: React.FC = () => {
         setGlobalError(`改编失败: ${String(err)}`);
       }
     } finally {
-      setArrangeBusy((curr) => (curr?.arrangeSeq === myArrangeSeq ? null : curr));
+      setArrangeBusy((curr) =>
+        curr && curr.arrangeSeq === myArrangeSeq && curr.selectionSeq === mySelectionSeq ? null : curr
+      );
     }
   };
 
-  const handleCopySourceAsDraft = async () => {
+  const handleOpenExistingCustomDraft = async () => {
+    const existing = getExistingCustomDraftSession();
+    if (!existing?.present) return;
+    userInteractedRef.current = true;
+    setDraftConflictOpen(false);
+    setDraftConflictBackupSaved(false);
+    if (activeViewRef.current === "custom_draft") {
+      setEditorNotice(
+        "已在已有未校验草稿中（原有改稿与撤销历史已保留；如需按当前选择重新生成，请点击「覆盖重建草稿…」）。"
+      );
+      return;
+    }
+    setEditorNotice("已打开已有未校验草稿（原有改稿与撤销历史已保留）。");
+    await switchViewSlot("custom_draft");
+  };
+
+  const handleCopySourceAsDraft = async (options?: { allowOverwrite?: boolean }) => {
     if (!sourceScore) return;
     userInteractedRef.current = true;
-    const baseSource = sourceScore;
-    const sel = infeasibleInfo?.selection ?? {
-      part: melodyPart,
-      staff: melodyStaff,
-      voice: melodyVoice,
-    };
-    const draftScore = buildUnverifiedDraftFromSource(baseSource, sel);
+
+    const existing = getExistingCustomDraftSession();
+    if (existing?.present && !options?.allowOverwrite) {
+      setDraftConflictBackupSaved(false);
+      setDraftConflictOpen(true);
+      setEditorNotice(
+        "当前工程已存在未校验草稿，普通复制不会覆盖；请选择打开已有草稿，或先另存后确认重建。"
+      );
+      return;
+    }
+
+    const currentSel: MelodySelectionSnapshot = { ...melodySelectionRef.current };
+    const failureIsCurrent =
+      infeasibleInfo !== null &&
+      melodySelectionsEqual(infeasibleInfo.selection, currentSel) &&
+      Boolean(infeasibleInfo.usedQuantized) === Boolean(quantizedSourceRef.current);
+    if (!failureIsCurrent) {
+      setDraftConflictOpen(false);
+      setArrangeStatusMsg(
+        "当前来源尚未对应本轮无解结果，旧诊断与复制入口已失效；请先按当前选择重新点击「生成简洁 / 流动两版」。"
+      );
+      return;
+    }
+
+    const draftScore = buildUnverifiedDraftFromSource(sourceScore, currentSel);
+    if (draftScore.events.length === 0) {
+      setGlobalError("当前选中的主旋律来源没有可复制的音符，请调整来源选择后重试。");
+      return;
+    }
     const revState = createRevisionState(draftScore, "stale");
     const draftSession = createEditorSession(revState);
 
@@ -1511,9 +1658,15 @@ export const App: React.FC = () => {
     flushActiveSlotToRefs(activeViewRef.current, activeGroupIdRef.current, editorSessionRef.current);
     customDraftSessionRef.current = draftSession;
     setCustomDraftSession(draftSession);
+    setDraftConflictOpen(false);
+    setDraftConflictBackupSaved(false);
     setProjectMode("arranged");
     updateHasUnsavedChanges(true);
-    setEditorNotice("已复制所选源声部为未校验草稿（保留原有改稿；可试听修改，成品导出将按机芯规则拦截）。");
+    setEditorNotice(
+      options?.allowOverwrite
+        ? "已按当前选定源声部覆盖重建未校验草稿（保留原有组与候选改稿；可试听修改，成品导出将按机芯规则拦截）。"
+        : "已复制所选源声部为未校验草稿（保留原有改稿；可试听修改，成品导出将按机芯规则拦截）。"
+    );
 
     await switchViewSlot("custom_draft", {
       overrideCustomSession: draftSession,
@@ -1911,6 +2064,26 @@ export const App: React.FC = () => {
     }).size;
   }, [sourceScore, melodyPart, melodyStaff, melodyVoice]);
 
+  const activeCustomDraftSession =
+    activeView === "custom_draft" && editorSession.present ? editorSession : customDraftSession;
+  const hasExistingCustomDraft = Boolean(activeCustomDraftSession?.present);
+  const existingDraftCount = activeCustomDraftSession?.present?.score.event_count ?? 0;
+  const existingDraftOriginLabel = readDraftCopiedSelectionLabel(
+    activeCustomDraftSession?.present?.score
+  );
+  const currentSelectionLabel = formatMelodySelectionLabel(
+    { part: melodyPart, staff: melodyStaff, voice: melodyVoice },
+    effectiveStreamPart
+  );
+  const infeasibleMatchesCurrentSelection =
+    infeasibleInfo !== null &&
+    melodySelectionsEqual(infeasibleInfo.selection, {
+      part: melodyPart,
+      staff: melodyStaff,
+      voice: melodyVoice,
+    }) &&
+    Boolean(infeasibleInfo.usedQuantized) === Boolean(quantizedSource);
+
   const displayedAnchorInfo = useMemo(() => {
     if (!sourceScore || !displayedScore) return null;
     if (activeView === "sparse" || activeView === "flowing") {
@@ -2289,6 +2462,11 @@ export const App: React.FC = () => {
                           onClick={() => {
                             quantizedSourceRef.current = null;
                             setQuantizedSource(null);
+                            if (infeasibleInfo !== null || arrangeBusy !== null) {
+                              invalidateStaleArrangeState(
+                                "已改回未量化原谱，先前的失败诊断与复制入口已失效；请重新点击「生成简洁 / 流动两版」。"
+                              );
+                            }
                           }}
                         >
                           改回未量化原谱
@@ -2304,18 +2482,11 @@ export const App: React.FC = () => {
                     data-testid="melody-part-select"
                     value={melodyPart}
                     onChange={(e) => {
-                      const nextPart = e.target.value;
-                      setMelodyPart(nextPart);
-                      setMelodyStaff("");
-                      setMelodyVoice("");
-                      melodySelectionRef.current = { part: nextPart, staff: "", voice: "" };
-                      if (activeViewRef.current === "source") {
-                        void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, sourceAuditionScopeRef.current, {
-                          part: nextPart,
-                          staff: "",
-                          voice: "",
-                        });
-                      }
+                      handleMelodySelectionChange({
+                        part: e.target.value,
+                        staff: "",
+                        voice: "",
+                      });
                     }}
                   >
                     <option value="">
@@ -2342,17 +2513,11 @@ export const App: React.FC = () => {
                           nextStaff && !melodyPart && sourceScore.parts.length > 1
                             ? effectiveStreamPart
                             : melodyPart;
-                        if (nextPart !== melodyPart) setMelodyPart(nextPart);
-                        setMelodyStaff(nextStaff);
-                        setMelodyVoice("");
-                        melodySelectionRef.current = { part: nextPart, staff: nextStaff, voice: "" };
-                        if (activeViewRef.current === "source") {
-                          void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, sourceAuditionScopeRef.current, {
-                            part: nextPart,
-                            staff: nextStaff,
-                            voice: "",
-                          });
-                        }
+                        handleMelodySelectionChange({
+                          part: nextPart,
+                          staff: nextStaff,
+                          voice: "",
+                        });
                       }}
                     >
                       <option value="">全部谱表</option>
@@ -2380,16 +2545,11 @@ export const App: React.FC = () => {
                           nextVoice && !melodyPart && sourceScore.parts.length > 1
                             ? effectiveStreamPart
                             : melodyPart;
-                        if (nextPart !== melodyPart) setMelodyPart(nextPart);
-                        setMelodyVoice(nextVoice);
-                        melodySelectionRef.current = { part: nextPart, staff: melodyStaff, voice: nextVoice };
-                        if (activeViewRef.current === "source") {
-                          void applyAuditionFilterForSlot("source", targetAuditionRoleRef.current, sourceAuditionScopeRef.current, {
-                            part: nextPart,
-                            staff: melodyStaff,
-                            voice: nextVoice,
-                          });
-                        }
+                        handleMelodySelectionChange({
+                          part: nextPart,
+                          staff: melodyStaff,
+                          voice: nextVoice,
+                        });
                       }}
                     >
                       <option value="">全部声部</option>
@@ -2419,7 +2579,14 @@ export const App: React.FC = () => {
                     <select
                       data-testid="arrange-transpose-select"
                       value={explicitTranspose}
-                      onChange={(e) => setExplicitTranspose(e.target.value)}
+                      onChange={(e) => {
+                        setExplicitTranspose(e.target.value);
+                        if (infeasibleInfo !== null) {
+                          invalidateStaleArrangeState(
+                            "移调设置已调整，先前的失败诊断已失效；请重新点击「生成简洁 / 流动两版」。"
+                          );
+                        }
+                      }}
                     >
                       <option value="">自动搜索 (-5..+6)</option>
                       {Array.from({ length: 25 }, (_, i) => i - 12).map((sem) => (
@@ -2435,7 +2602,14 @@ export const App: React.FC = () => {
                     <select
                       data-testid="arrange-timescale-select"
                       value={explicitTimeScale}
-                      onChange={(e) => setExplicitTimeScale(e.target.value)}
+                      onChange={(e) => {
+                        setExplicitTimeScale(e.target.value);
+                        if (infeasibleInfo !== null) {
+                          invalidateStaleArrangeState(
+                            "时值倍率已调整，先前的失败诊断已失效；请重新点击「生成简洁 / 流动两版」。"
+                          );
+                        }
+                      }}
                     >
                       <option value="">自动搜索 (1/2x, 1x, 2x)</option>
                       <option value="1/2">1/2x</option>
@@ -2455,12 +2629,18 @@ export const App: React.FC = () => {
                   {isCurrentArrangeBusy ? "正在生成简洁 / 流动两版…" : "生成简洁 / 流动两版"}
                 </button>
 
-                {arrangeStatusMsg && <div className="info-box">{arrangeStatusMsg}</div>}
+                {arrangeStatusMsg && (
+                  <div className="info-box" data-testid="arrange-status-msg">
+                    {arrangeStatusMsg}
+                  </div>
+                )}
 
-                {infeasibleInfo && (
+                {infeasibleMatchesCurrentSelection && infeasibleInfo && (
                   <div className="warning-box" data-testid="arrange-infeasible-box">
                     <div>
-                      <strong>无可行改编解（未产生合格导出谱）：</strong>
+                      <strong>
+                        无可行改编解（来源：{formatMelodySelectionLabel(infeasibleInfo.selection, effectiveStreamPart)}；未产生合格导出谱）：
+                      </strong>
                       {infeasibleInfo.reason}
                     </div>
                     {infeasibleInfo.conflictLocations.length > 0 && (
@@ -2483,14 +2663,41 @@ export const App: React.FC = () => {
                         ))}
                       </div>
                     )}
-                    <button
-                      type="button"
-                      className="btn btn-small full-width"
-                      data-testid="copy-source-as-draft-btn"
-                      onClick={() => void handleCopySourceAsDraft()}
-                    >
-                      复制所选源声部为未校验草稿
-                    </button>
+                    {hasExistingCustomDraft ? (
+                      <>
+                        <div className="info-box" data-testid="existing-draft-notice">
+                          当前工程已有未校验草稿（{existingDraftCount} 音 · 来源：{existingDraftOriginLabel}）。普通操作不会覆盖已有改稿与撤销历史。
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-small full-width"
+                          data-testid="open-existing-draft-btn"
+                          onClick={() => void handleOpenExistingCustomDraft()}
+                        >
+                          打开已有草稿（保留改稿）
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-small full-width"
+                          data-testid="rebuild-draft-request-btn"
+                          onClick={() => {
+                            setDraftConflictBackupSaved(false);
+                            setDraftConflictOpen(true);
+                          }}
+                        >
+                          按当前选择（{formatMelodySelectionLabel(infeasibleInfo.selection, effectiveStreamPart)}）覆盖重建草稿…
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-small full-width"
+                        data-testid="copy-source-as-draft-btn"
+                        onClick={() => void handleCopySourceAsDraft()}
+                      >
+                        复制所选源声部（{formatMelodySelectionLabel(infeasibleInfo.selection, effectiveStreamPart)}）为未校验草稿
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -3135,12 +3342,36 @@ export const App: React.FC = () => {
             quantizedSourceRef.current = applied;
             setQuantizedSource(applied);
             setQuantizePreview(null);
+            if (infeasibleInfo !== null || arrangeBusy !== null) {
+              invalidateStaleArrangeState(
+                "已切换为 1/4q 量化输入副本，先前的失败诊断已失效；请点击「生成简洁 / 流动两版」。"
+              );
+            }
             updateHasUnsavedChanges(true);
             setEditorNotice(
               `已生成 1/${applied.grid_den}q 量化输入副本（调整 ${applied.changed_count} 音）；原始源谱仍保留原 tick。请点击「生成简洁 / 流动两版」。`
             );
           }}
           onCancel={() => setQuantizePreview(null)}
+        />
+      )}
+
+      {draftConflictOpen && hasExistingCustomDraft && (
+        <DraftConflictModal
+          existingCount={existingDraftCount}
+          existingOriginLabel={existingDraftOriginLabel}
+          targetSelectionLabel={currentSelectionLabel}
+          backupSaved={draftConflictBackupSaved}
+          onOpenExisting={() => void handleOpenExistingCustomDraft()}
+          onSaveProjectBackup={() => {
+            handleSaveProjectDownload();
+            setDraftConflictBackupSaved(true);
+          }}
+          onConfirmRebuild={() => void handleCopySourceAsDraft({ allowOverwrite: true })}
+          onCancel={() => {
+            setDraftConflictOpen(false);
+            setDraftConflictBackupSaved(false);
+          }}
         />
       )}
 
