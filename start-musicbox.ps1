@@ -206,90 +206,392 @@ function Invoke-LocalHttpGet {
     }
 }
 
-function Stop-ProcessIdsSafely {
-    param([int[]]$TargetPids)
-    # Stop children first (reverse BFS order) so Windows venv wrappers do not orphan python.exe.
-    for ($i = $TargetPids.Count - 1; $i -ge 0; $i--) {
-        $tid = $TargetPids[$i]
-        try {
-            $proc = Get-Process -Id $tid -ErrorAction SilentlyContinue
-            if ($null -ne $proc -and -not $proc.HasExited) {
-                Stop-Process -Id $tid -Force -ErrorAction SilentlyContinue
+function Get-NormalizedDirPath {
+    param([string]$RawPath)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
+    try {
+        $full = [System.IO.Path]::GetFullPath($RawPath.Trim())
+        if ($full.Length -gt 3) {
+            return $full.TrimEnd('\', '/')
+        }
+        return $full
+    } catch {
+        return ""
+    }
+}
+
+function Get-JsonProp {
+    param(
+        $Obj,
+        [string]$Name,
+        $Default = $null
+    )
+    if ($null -eq $Obj) { return $Default }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $Default }
+    return $prop.Value
+}
+
+function Format-PortSummary {
+    param([int[]]$Pids)
+    if ($null -eq $Pids -or $Pids.Count -eq 0) { return "空闲" }
+    return (Format-OccupyingPids -Pids $Pids)
+}
+
+function Test-ProcessEntryMatchesLive {
+    param(
+        [hashtable]$Expected,
+        [hashtable]$Live
+    )
+    if ($null -eq $Live) { return $false }
+    $expTicks = [string]$Expected.creation_ticks
+    if (-not ($expTicks -match '^\d+$')) { return $false }
+    if ($Live.creation_ticks -ne $expTicks) { return $false }
+    if (-not ($Live.command_line -match '\bmusicbox_web\b')) { return $false }
+    $expExe = [string]$Expected.executable_path
+    if (-not [string]::IsNullOrWhiteSpace($expExe)) {
+        if (-not [string]::Equals([string]$Live.executable_path, $expExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-TrackedServiceAssessment {
+    $listening = @(Get-ListeningPidsOnEndpoint -TargetHost $BindHost -TargetPort $Port)
+    $health = Invoke-LocalHttpGet -Uri "${BaseUrl}api/v1/health" -TimeoutMs 800
+
+    $base = @{
+        state = "no_state"
+        can_stop_safely = $false
+        reason = "本目录暂无运行状态记录。"
+        rec_root = ""
+        rec_instance_id = ""
+        rec_listener_pid = 0
+        rec_url = $BaseUrl
+        verified_targets = @()
+        listening_pids = $listening
+        health = $health
+    }
+
+    if (-not (Test-Path -LiteralPath $StateFile)) {
+        return $base
+    }
+
+    $st = $null
+    try {
+        $stateRaw = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($stateRaw)) {
+            throw "Empty state file"
+        }
+        $st = $stateRaw | ConvertFrom-Json
+    } catch {
+        $base.state = "invalid_state"
+        $base.reason = "状态文件解析失败（$StateFile）。"
+        return $base
+    }
+    if ($null -eq $st) {
+        $base.state = "invalid_state"
+        $base.reason = "状态文件内容为空或结构无效（$StateFile）。"
+        return $base
+    }
+
+    $recRoot = [string](Get-JsonProp $st "repo_root" "")
+    $normRecRoot = Get-NormalizedDirPath -RawPath $recRoot
+    $normSelfRoot = Get-NormalizedDirPath -RawPath $RootDir
+    $base.rec_root = $recRoot
+
+    if (-not $normRecRoot) {
+        $base.state = "invalid_state"
+        $base.reason = "状态记录缺少必需的 repo_root 安装目录字段。"
+        return $base
+    }
+    if (-not [string]::Equals($normRecRoot, $normSelfRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $base.state = "foreign_root"
+        $base.reason = "状态记录属于其他安装目录「$recRoot」，与当前目录「$RootDir」不一致（非本目录托管）。"
+        return $base
+    }
+
+    $recInstanceId = [string](Get-JsonProp $st "instance_id" "")
+    $recListenerRaw = Get-JsonProp $st "listener_pid" 0
+    $recListenerPid = 0
+    if ($null -ne $recListenerRaw) {
+        [void][int]::TryParse([string]$recListenerRaw, [ref]$recListenerPid)
+    }
+    $recTreeRaw = @(Get-JsonProp $st "process_tree" @())
+    $recUrl = [string](Get-JsonProp $st "url" $BaseUrl)
+    $base.rec_instance_id = $recInstanceId
+    $base.rec_listener_pid = $recListenerPid
+    $base.rec_url = if ($recUrl) { $recUrl } else { $BaseUrl }
+
+    if ([string]::IsNullOrWhiteSpace($recInstanceId) -or $recListenerPid -le 0 -or $recTreeRaw.Count -eq 0) {
+        $base.state = "invalid_state"
+        $base.reason = "状态记录缺少必需的 instance_id / listener_pid / process_tree 归属信息。"
+        return $base
+    }
+
+    $parsedNodes = New-Object System.Collections.Generic.List[hashtable]
+    $hasListenerNode = $false
+    foreach ($entry in $recTreeRaw) {
+        $nodePid = 0
+        $rawPid = Get-JsonProp $entry "pid" 0
+        if ($null -eq $rawPid -or -not [int]::TryParse([string]$rawPid, [ref]$nodePid) -or $nodePid -le 0) {
+            $base.state = "invalid_state"
+            $base.reason = "状态记录 process_tree 中存在无效 PID。"
+            return $base
+        }
+        $nodeTicks = [string](Get-JsonProp $entry "creation_ticks" "")
+        $nodeCmd = [string](Get-JsonProp $entry "command_line" "")
+        $nodeExe = [string](Get-JsonProp $entry "executable_path" "")
+        if (-not ($nodeTicks -match '^\d+$')) {
+            $base.state = "invalid_state"
+            $base.reason = "状态记录中 PID=$nodePid 缺少合法的进程创建时间 (creation_ticks)。"
+            return $base
+        }
+        if (-not ($nodeCmd -match '\bmusicbox_web\b')) {
+            $base.state = "invalid_state"
+            $base.reason = "状态记录中 PID=$nodePid 的命令行未包含 musicbox_web 标识。"
+            return $base
+        }
+        if ($nodePid -eq $recListenerPid) {
+            $hasListenerNode = $true
+        }
+        $parsedNodes.Add(@{
+            pid = $nodePid
+            creation_ticks = $nodeTicks
+            executable_path = $nodeExe
+            command_line = $nodeCmd
+        })
+    }
+
+    if (-not $hasListenerNode) {
+        $base.state = "invalid_state"
+        $base.reason = "状态记录 process_tree 中未包含记录的 listener_pid=$recListenerPid。"
+        return $base
+    }
+
+    $allProcs = Get-AllWindowsProcesses
+    $verifiedLive = New-Object System.Collections.Generic.List[hashtable]
+    $seenVerifiedPids = New-Object System.Collections.Generic.HashSet[int]
+    $listenerVerifiedAlive = $false
+
+    foreach ($node in $parsedNodes) {
+        $live = Get-ProcessSnapshot -ProcessId $node.pid -AllProcs $allProcs
+        if ($null -eq $live) {
+            continue
+        }
+        if (-not (Test-ProcessEntryMatchesLive -Expected $node -Live $live)) {
+            $base.state = "identity_mismatch"
+            $base.reason = "进程 PID=$($node.pid) 的创建时间 (creation_ticks) 或启动身份与状态记录不匹配（记录 ticks=$($node.creation_ticks)，当前 ticks=$($live.creation_ticks)）。"
+            return $base
+        }
+        if (-not $seenVerifiedPids.Contains($node.pid)) {
+            [void]$seenVerifiedPids.Add($node.pid)
+            $verifiedLive.Add(@{
+                pid = $node.pid
+                creation_ticks = $live.creation_ticks
+                executable_path = $live.executable_path
+                command_line = $live.command_line
+            })
+        }
+        if ($node.pid -eq $recListenerPid) {
+            $listenerVerifiedAlive = $true
+        }
+    }
+
+    # Include only verified musicbox_web child processes spawned under verified nodes.
+    $parentTicksByPid = @{}
+    foreach ($vn in $verifiedLive) {
+        $parentTicksByPid[[int]$vn.pid] = [int64]$vn.creation_ticks
+    }
+    foreach ($p in $allProcs) {
+        $cpid = [int]$p.ProcessId
+        $ppid = [int]$p.ParentProcessId
+        if ($seenVerifiedPids.Contains($cpid) -or (-not $parentTicksByPid.ContainsKey($ppid))) {
+            continue
+        }
+        $csnap = Get-ProcessSnapshot -ProcessId $cpid -AllProcs $allProcs
+        if ($null -ne $csnap -and ($csnap.creation_ticks -match '^\d+$') -and ($csnap.command_line -match '\bmusicbox_web\b')) {
+            if ([int64]$csnap.creation_ticks -ge $parentTicksByPid[$ppid]) {
+                [void]$seenVerifiedPids.Add($cpid)
+                $verifiedLive.Add(@{
+                    pid = $cpid
+                    creation_ticks = $csnap.creation_ticks
+                    executable_path = $csnap.executable_path
+                    command_line = $csnap.command_line
+                })
             }
+        }
+    }
+
+    if ($verifiedLive.Count -eq 0) {
+        $base.state = "owned_dead"
+        $base.reason = "此前本目录启动的服务进程已全部退出（原监听 PID=$recListenerPid）。"
+        return $base
+    }
+
+    if (-not $listenerVerifiedAlive) {
+        $base.state = "identity_mismatch"
+        $base.reason = "原监听进程 PID=$recListenerPid 已不在运行或未通过身份核验，拒绝操作其余残余进程。"
+        return $base
+    }
+
+    if ($listening.Count -gt 0) {
+        $listenerOnPort = ($listening -contains $recListenerPid)
+        $foreignOnPort = @($listening | Where-Object { -not $seenVerifiedPids.Contains($_) })
+        $healthMatches = $health.ok -and ($health.instance_id -eq $recInstanceId)
+        if (-not $listenerOnPort -or $foreignOnPort.Count -gt 0 -or -not $healthMatches) {
+            $base.state = "identity_mismatch"
+            $base.reason = "端口 $Port 当前监听或健康令牌 ($($health.instance_id)) 与本目录运行记录（PID=$recListenerPid, instance=$recInstanceId）不一致。"
+            return $base
+        }
+    }
+
+    $base.state = "owned_live"
+    $base.can_stop_safely = $true
+    $base.verified_targets = @($verifiedLive)
+    $base.reason = "已核验属于当前目录且进程树与健康令牌匹配。"
+    return $base
+}
+
+function Stop-ProcessTargetsSafely {
+    param([array]$Targets)
+    # Stop verified children first (reverse order) and re-check live process identity right before Stop-Process.
+    $stoppedPids = New-Object System.Collections.Generic.List[int]
+    for ($i = $Targets.Count - 1; $i -ge 0; $i--) {
+        $target = $Targets[$i]
+        $tid = [int]$target.pid
+        $liveNow = Get-ProcessSnapshot -ProcessId $tid
+        if ($null -eq $liveNow) { continue }
+        if (-not (Test-ProcessEntryMatchesLive -Expected $target -Live $liveNow)) {
+            [Console]::Error.WriteLine("[警告] 停止前二次校对失败，已跳过 PID=$tid（身份或启动时间已变化）。")
+            continue
+        }
+        try {
+            Stop-Process -Id $tid -Force -ErrorAction SilentlyContinue
+            $stoppedPids.Add($tid)
         } catch {
             # Ignore already-exited PIDs cleanly.
         }
     }
+    return @($stoppedPids)
 }
 
 function Stop-TrackedService {
-    if (-not (Test-Path -LiteralPath $StateFile)) {
-        Write-Output "未检测到由本启动脚本开启的运行中工作台服务记录（$StateFile 不存在）；不会按端口终止未知进程。"
-        return $false
-    }
+    $assess = Get-TrackedServiceAssessment
 
-    $stateRaw = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8
-    $state = $stateRaw | ConvertFrom-Json
-    $allProcs = Get-AllWindowsProcesses
-
-    $verifiedPids = New-Object System.Collections.Generic.List[int]
-    foreach ($entry in @($state.process_tree)) {
-        $recPid = [int]$entry.pid
-        $live = Get-ProcessSnapshot -ProcessId $recPid -AllProcs $allProcs
-        if ($null -eq $live) { continue }
-        $recTicks = [string]$entry.creation_ticks
-        $dateMatches = (-not $recTicks) -or ($live.creation_ticks -eq $recTicks)
-        $cmdOk = ($live.command_line -match "musicbox_web") -or ($live.executable_path -eq $PythonExe) -or ($recPid -eq [int]$state.launcher_pid)
-        if ($dateMatches -and $cmdOk) {
-            # Include any runtime descendants under this verified node.
-            foreach ($desc in @(Get-DescendantProcessIds -RootPid $recPid -AllProcs $allProcs)) {
-                if (-not $verifiedPids.Contains($desc)) {
-                    $verifiedPids.Add($desc)
-                }
-            }
+    if ($assess.state -eq "no_state") {
+        return @{
+            ok = $true
+            stopped = $false
+            action = "no_state"
+            message = "未检测到由本目录启动的工作台运行记录（$StateFile 不存在）；不会按端口终止未知进程。"
         }
     }
 
-    if ($verifiedPids.Count -gt 0) {
-        Stop-ProcessIdsSafely -TargetPids @($verifiedPids)
-        $deadline = (Get-Date).AddSeconds(5)
-        while ((Get-Date) -lt $deadline) {
-            $alive = @($verifiedPids | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
-            if ($alive.Count -eq 0) { break }
-            Start-Sleep -Milliseconds 100
+    if ($assess.state -eq "owned_dead") {
+        Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+        return @{
+            ok = $true
+            stopped = $false
+            action = "cleared_dead"
+            message = "此前由本目录启动的工作台服务已不在运行，已清理本目录陈旧状态文件。"
         }
-        Write-Output ("已停止由本脚本启动的工作台服务（PID: {0}）。" -f ($verifiedPids -join ", "))
-    } else {
-        Write-Output "此前记录的工作台服务进程已不在运行，已清理陈旧状态文件。"
+    }
+
+    if ($assess.state -ne "owned_live" -or -not $assess.can_stop_safely) {
+        return @{
+            ok = $false
+            stopped = $false
+            action = $assess.state
+            reason = $assess.reason
+            message = "[错误] 无法证明目标服务属于当前安装目录或校验未通过（未终止任何进程，亦未删除状态文件）：$($assess.reason)"
+        }
+    }
+
+    $targets = @($assess.verified_targets)
+    $stoppedPids = @(Stop-ProcessTargetsSafely -Targets $targets)
+    if ($stoppedPids.Count -eq 0) {
+        return @{
+            ok = $false
+            stopped = $false
+            action = "recheck_failed"
+            message = "[错误] 停止前二次身份校验未确认任何可终止进程（未终止任何进程）。"
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        $alive = @($stoppedPids | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+        if ($alive.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 100
+    }
+
+    $stillAlive = @($stoppedPids | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+    if ($stillAlive.Count -gt 0) {
+        return @{
+            ok = $false
+            stopped = $false
+            action = "timeout"
+            message = "[错误] 以下本目录服务进程未能及时退出（PID: $($stillAlive -join ', ')）；状态文件已保留。"
+        }
     }
 
     Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
-    return $true
+    return @{
+        ok = $true
+        stopped = $true
+        action = "stopped"
+        message = ("已停止由本目录启动的工作台服务（PID: {0}）。" -f ($stoppedPids -join ", "))
+    }
 }
 
 if ($Status) {
-    $listening = @(Get-ListeningPidsOnEndpoint -TargetHost $BindHost -TargetPort $Port)
-    $health = Invoke-LocalHttpGet -Uri "${BaseUrl}api/v1/health" -TimeoutMs 800
-    if (Test-Path -LiteralPath $StateFile) {
-        $st = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        $ownedLive = ($listening -contains [int]$st.listener_pid) -and $health.ok -and ($health.instance_id -eq [string]$st.instance_id)
-        Write-Output ("状态档案: {0} | 托管监听 PID={1} | 匹配当前健康令牌={2} | 端口监听={3}" -f $st.url, $st.listener_pid, $ownedLive, (Format-OccupyingPids -Pids $listening))
-    } elseif ($listening.Count -gt 0) {
-        Write-Output ("端口 {0} 当前被外部/未托管进程占用：{1}" -f $BaseUrl, (Format-OccupyingPids -Pids $listening))
+    $assess = Get-TrackedServiceAssessment
+    $portSummary = Format-PortSummary -Pids $assess.listening_pids
+
+    if ($assess.state -eq "owned_live") {
+        $portOk = ($assess.listening_pids -contains [int]$assess.rec_listener_pid)
+        $tokenMatch = $assess.health.ok -and ($assess.health.instance_id -eq [string]$assess.rec_instance_id)
+        $isManaged = $portOk -and $tokenMatch
+        Write-Output ("状态档案: {0} | 本目录托管={1} | 托管监听 PID={2} | 匹配当前健康令牌={3} | 端口监听={4}" -f $assess.rec_url, $isManaged, $assess.rec_listener_pid, $tokenMatch, $portSummary)
+    } elseif ($assess.state -eq "foreign_root") {
+        Write-Output ("非本目录托管：{0}；当前 41735 端口监听={1}" -f $assess.reason, $portSummary)
+    } elseif ($assess.state -eq "invalid_state" -or $assess.state -eq "identity_mismatch") {
+        Write-Output ("状态档案归属或进程身份校验失败（非本目录可确认托管）：{0}；当前 41735 端口监听={1}" -f $assess.reason, $portSummary)
+    } elseif ($assess.state -eq "owned_dead") {
+        Write-Output ("本目录历史状态已过期（原进程已不在运行，非本目录托管运行中）；当前 41735 端口监听={0}" -f $portSummary)
+    } elseif ($assess.listening_pids.Count -gt 0) {
+        Write-Output ("端口 {0} 当前被外部/未托管进程占用（非本目录托管）：{1}" -f $BaseUrl, $portSummary)
     } else {
-        Write-Output "工作台服务当前未运行（端口 $Port 空闲）。"
+        Write-Output "工作台服务当前未运行（端口 $Port 空闲，非本目录托管）。"
     }
     exit 0
 }
 
 if ($Stop) {
-    [void](Stop-TrackedService)
+    $stopRes = Stop-TrackedService
+    if (-not $stopRes.ok) {
+        [Console]::Error.WriteLine($stopRes.message)
+        exit 6
+    }
+    Write-Output $stopRes.message
     exit 0
 }
 
 if ($Restart) {
-    if (Test-Path -LiteralPath $StateFile) {
-        [void](Stop-TrackedService)
+    $preRestartAssess = Get-TrackedServiceAssessment
+    if ($preRestartAssess.state -eq "foreign_root" -or $preRestartAssess.state -eq "invalid_state" -or $preRestartAssess.state -eq "identity_mismatch") {
+        [Console]::Error.WriteLine("[错误] 重启被拒绝（未终止任何进程、未占用端口且未打开浏览器）：$($preRestartAssess.reason)")
+        exit 6
+    }
+    if ($preRestartAssess.state -eq "owned_live" -or $preRestartAssess.state -eq "owned_dead") {
+        $stopRes = Stop-TrackedService
+        if (-not $stopRes.ok) {
+            [Console]::Error.WriteLine($stopRes.message)
+            exit 6
+        }
+        Write-Output $stopRes.message
         Start-Sleep -Milliseconds 250
     }
 }
@@ -327,16 +629,23 @@ if ($preExistingListeners.Count -gt 0) {
     $occSummary = Format-OccupyingPids -Pids $preExistingListeners
     [Console]::Error.WriteLine("[错误] 本机固定地址 $BaseUrl（端口 $Port）已被其他进程占用：$occSummary")
     [Console]::Error.WriteLine("已保留占用进程，未打开其页面且未更换端口。")
-    if (Test-Path -LiteralPath $StateFile) {
-        [Console]::Error.WriteLine("若为此前本脚本启动的工作台实例，可先运行 .\start-musicbox.ps1 -Stop 后再启动。")
+    $occAssess = Get-TrackedServiceAssessment
+    if ($occAssess.state -eq "owned_live") {
+        [Console]::Error.WriteLine("检测到该进程属于本目录托管实例，可先运行 .\start-musicbox.ps1 -Stop 后再启动，或直接运行 .\start-musicbox.ps1 -Restart。")
+    } elseif ($occAssess.state -eq "foreign_root") {
+        [Console]::Error.WriteLine("注意：本目录中还存在来自其他目录「$($occAssess.rec_root)」的复制状态记录；本脚本不会代为停止外部目录实例。")
     } else {
         [Console]::Error.WriteLine("请先关闭上述占用进程后再重新运行 .\start-musicbox.ps1。")
     }
     exit 4
 }
 
-# Clean up any stale runtime file left from a crashed prior session (port is already confirmed free).
+# Clean up any stale runtime file inside THIS directory only AFTER confirming port 41735 is free.
 if (Test-Path -LiteralPath $StateFile) {
+    $staleAssess = Get-TrackedServiceAssessment
+    if ($staleAssess.state -eq "foreign_root") {
+        Write-Output "[提示] 端口 $Port 当前空闲，已忽略并替换本目录中指向其他目录「$($staleAssess.rec_root)」的过期状态副本。"
+    }
     Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
 }
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
@@ -409,13 +718,21 @@ while ((Get-Date) -lt $deadline) {
                 if ($rootResp.ok -and $rootResp.status_code -eq 200 -and ($rootResp.body.Length -gt 0)) {
                     $verifiedListenerPid = [int]$ownedListeners[0]
                     $snapshots = New-Object System.Collections.Generic.List[hashtable]
+                    $listenerCaptured = $false
                     foreach ($tid in $treeIds) {
                         $snap = Get-ProcessSnapshot -ProcessId $tid -AllProcs $allProcs
-                        if ($null -ne $snap) { $snapshots.Add($snap) }
+                        if ($null -ne $snap -and ($snap.creation_ticks -match '^\d+$') -and ($snap.command_line -match '\bmusicbox_web\b')) {
+                            $snapshots.Add($snap)
+                            if ([int]$snap.pid -eq $verifiedListenerPid) {
+                                $listenerCaptured = $true
+                            }
+                        }
                     }
-                    $verifiedTree = @($snapshots)
-                    $ready = $true
-                    break
+                    if ($listenerCaptured -and $snapshots.Count -gt 0) {
+                        $verifiedTree = @($snapshots)
+                        $ready = $true
+                        break
+                    }
                 }
             }
         }
@@ -439,8 +756,15 @@ while ((Get-Date) -lt $deadline) {
             exit 5
         }
     } elseif ($listeningPids.Count -gt 0 -and $ownedListeners.Count -eq 0) {
-        # Another process captured the port concurrently; stop only our launched tree and leave foreign process intact.
-        Stop-ProcessIdsSafely -TargetPids $treeIds
+        # Another process captured the port concurrently; stop only verified musicbox_web nodes we spawned.
+        $abortTargets = New-Object System.Collections.Generic.List[hashtable]
+        foreach ($tid in $treeIds) {
+            $snap = Get-ProcessSnapshot -ProcessId $tid -AllProcs $allProcs
+            if ($null -ne $snap -and ($snap.creation_ticks -match '^\d+$') -and ($snap.command_line -match '\bmusicbox_web\b')) {
+                $abortTargets.Add($snap)
+            }
+        }
+        [void](Stop-ProcessTargetsSafely -Targets @($abortTargets))
         [Console]::Error.WriteLine("[错误] $BaseUrl 端口被外部进程占用：$(Format-OccupyingPids -Pids $listeningPids)")
         [Console]::Error.WriteLine("本脚本已停止自身未完成进程并保留外部进程。")
         exit 4
@@ -452,7 +776,14 @@ while ((Get-Date) -lt $deadline) {
 if (-not $ready) {
     $allProcs = Get-AllWindowsProcesses
     $treeIds = @(Get-DescendantProcessIds -RootPid $launchedPid -AllProcs $allProcs)
-    Stop-ProcessIdsSafely -TargetPids $treeIds
+    $timeoutTargets = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($tid in $treeIds) {
+        $snap = Get-ProcessSnapshot -ProcessId $tid -AllProcs $allProcs
+        if ($null -ne $snap -and ($snap.creation_ticks -match '^\d+$') -and ($snap.command_line -match '\bmusicbox_web\b')) {
+            $timeoutTargets.Add($snap)
+        }
+    }
+    [void](Stop-ProcessTargetsSafely -Targets @($timeoutTargets))
     [Console]::Error.WriteLine("[错误] 等待 $BaseUrl 健康检查或进程归属校验超时（25s），已停止本脚本启动的进程。")
     if (Test-Path -LiteralPath $StderrLog) {
         [Console]::Error.WriteLine((Get-Content -LiteralPath $StderrLog -Raw -Encoding UTF8))

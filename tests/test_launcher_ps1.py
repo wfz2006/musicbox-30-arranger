@@ -87,6 +87,13 @@ class LauncherRegressionTests(unittest.TestCase):
                 _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=REPO_ROOT)
             except Exception:
                 pass
+        # Remove any NTFS junctions before shutil.rmtree to guarantee targets stay untouched
+        for root_dir, dirnames, _ in os.walk(self._tmp_root, topdown=True):
+            for dname in list(dirnames):
+                cand = Path(root_dir) / dname
+                if cand.is_junction():
+                    cand.rmdir()
+                    dirnames.remove(dname)
         shutil.rmtree(self._tmp_root, ignore_errors=True)
 
     def test_missing_venv_and_missing_dist_from_chinese_space_external_cwd(self) -> None:
@@ -202,6 +209,137 @@ class LauncherRegressionTests(unittest.TestCase):
         res_stop2 = _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=ext_cwd)
         self.assertEqual(res_stop2.returncode, 0)
         _wait_port_state(HOST, PORT, want_open=False, timeout_s=8.0)
+
+    def _make_junction(self, link_path: Path, target_path: Path) -> None:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+
+    def _get_health(self, expected_instance_id: str) -> tuple[int | None, bool]:
+        try:
+            with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/v1/health", timeout=1.5) as resp:
+                return resp.status, (resp.headers.get("X-Musicbox-Instance-Id") == expected_instance_id)
+        except OSError:
+            return None, False
+
+    def test_foreign_copy_cannot_inspect_stop_or_restart_origin_and_recovers_after_origin_stops(self) -> None:
+        # 1) Start A from REPO_ROOT and record live PID + instance_id
+        res_a = _run_ps("pwsh", [str(LAUNCHER), "-NoOpen"], cwd=self._tmp_root)
+        self.assertEqual(res_a.returncode, 0, msg=res_a.stdout + "\n" + res_a.stderr)
+        state_a = json.loads(RUNTIME_STATE.read_text(encoding="utf-8"))
+        inst_a = state_a["instance_id"]
+        pid_a = state_a["listener_pid"]
+        self.assertEqual(self._get_health(inst_a), (200, True))
+
+        # 2) Build installation B in a separate Chinese+space path carrying verbatim copy of A's server-state.json
+        dir_b = self._tmp_root / "另一 安装 目录 B"
+        dir_b.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LAUNCHER, dir_b / "start-musicbox.ps1")
+        self._make_junction(dir_b / ".venv", REPO_ROOT / ".venv")
+        self._make_junction(dir_b / "web", REPO_ROOT / "web")
+        self._make_junction(dir_b / "musicbox_web", REPO_ROOT / "musicbox_web")
+        self._make_junction(dir_b / "musicbox_core", REPO_ROOT / "musicbox_core")
+
+        b_state_file = dir_b / ".musicbox-runtime" / "server-state.json"
+        b_state_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(RUNTIME_STATE, b_state_file)
+        b_launcher = dir_b / "start-musicbox.ps1"
+
+        # 3) From B: -Status must NOT claim owned; -Stop and -Restart must fail safely & keep A untouched
+        st_b = _run_ps("pwsh", [str(b_launcher), "-Status"], cwd=self._tmp_root)
+        self.assertNotIn("本目录托管=True", st_b.stdout)
+        self.assertIn("非本目录托管", st_b.stdout)
+
+        stop_b = _run_ps("pwsh", [str(b_launcher), "-Stop"], cwd=self._tmp_root)
+        self.assertNotEqual(stop_b.returncode, 0)
+        stop_out = stop_b.stdout + "\n" + stop_b.stderr
+        self.assertNotIn("已停止由本脚本启动", stop_out)
+        self.assertTrue(b_state_file.is_file(), "B must not clear foreign state snapshot on refused stop")
+        self.assertTrue(RUNTIME_STATE.is_file())
+        self.assertEqual(self._get_health(inst_a), (200, True))
+
+        restart_b = _run_ps("pwsh", [str(b_launcher), "-Restart", "-NoOpen"], cwd=self._tmp_root)
+        self.assertNotEqual(restart_b.returncode, 0)
+        self.assertEqual(self._get_health(inst_a), (200, True))
+        self.assertEqual(json.loads(RUNTIME_STATE.read_text(encoding="utf-8"))["listener_pid"], pid_a)
+
+        # 4) From A: normal -Restart creates fresh instance_id, then -Stop frees 41735 cleanly
+        res_a_restart = _run_ps("pwsh", [str(LAUNCHER), "-Restart", "-NoOpen"], cwd=self._tmp_root)
+        self.assertEqual(res_a_restart.returncode, 0, msg=res_a_restart.stdout + "\n" + res_a_restart.stderr)
+        inst_a2 = json.loads(RUNTIME_STATE.read_text(encoding="utf-8"))["instance_id"]
+        self.assertNotEqual(inst_a2, inst_a)
+
+        res_a_stop = _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=self._tmp_root)
+        self.assertEqual(res_a_stop.returncode, 0, msg=res_a_stop.stdout + "\n" + res_a_stop.stderr)
+        _wait_port_state(HOST, PORT, want_open=False, timeout_s=8.0)
+        self.assertFalse(RUNTIME_STATE.exists())
+
+        # 5) Once A has cleanly stopped, B can safely start its own instance (handling its stale copy) and manage itself
+        res_b_start = _run_ps("pwsh", [str(b_launcher), "-NoOpen"], cwd=self._tmp_root)
+        self.assertEqual(res_b_start.returncode, 0, msg=res_b_start.stdout + "\n" + res_b_start.stderr)
+        state_b = json.loads(b_state_file.read_text(encoding="utf-8"))
+        self.assertEqual(Path(state_b["repo_root"]).resolve(), dir_b.resolve())
+        self.assertEqual(self._get_health(state_b["instance_id"]), (200, True))
+
+        st_b_owned = _run_ps("pwsh", [str(b_launcher), "-Status"], cwd=self._tmp_root)
+        self.assertIn("本目录托管=True", st_b_owned.stdout)
+
+        res_b_stop = _run_ps("pwsh", [str(b_launcher), "-Stop"], cwd=self._tmp_root)
+        self.assertEqual(res_b_stop.returncode, 0, msg=res_b_stop.stdout + "\n" + res_b_stop.stderr)
+        _wait_port_state(HOST, PORT, want_open=False, timeout_s=8.0)
+        self.assertFalse(b_state_file.exists())
+
+    def test_missing_wrong_creation_ticks_and_corrupt_state_refuse_to_kill_own_live_server(self) -> None:
+        res_start = _run_ps("pwsh", [str(LAUNCHER), "-NoOpen"], cwd=self._tmp_root)
+        self.assertEqual(res_start.returncode, 0, msg=res_start.stdout + "\n" + res_start.stderr)
+        orig_text = RUNTIME_STATE.read_text(encoding="utf-8")
+        orig_state = json.loads(orig_text)
+        inst_id = orig_state["instance_id"]
+
+        try:
+            # Case A: empty creation_ticks -> must refuse stop/restart & keep live server intact
+            no_ticks_state = json.loads(orig_text)
+            for node in no_ticks_state["process_tree"]:
+                node["creation_ticks"] = ""
+            RUNTIME_STATE.write_text(json.dumps(no_ticks_state), encoding="utf-8")
+
+            st_empty = _run_ps("pwsh", [str(LAUNCHER), "-Status"], cwd=self._tmp_root)
+            self.assertNotIn("本目录托管=True", st_empty.stdout)
+
+            stop_empty = _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=self._tmp_root)
+            self.assertNotEqual(stop_empty.returncode, 0)
+            self.assertNotIn("已停止由本脚本启动", stop_empty.stdout + stop_empty.stderr)
+            self.assertEqual(self._get_health(inst_id), (200, True))
+
+            restart_empty = _run_ps("pwsh", [str(LAUNCHER), "-Restart", "-NoOpen"], cwd=self._tmp_root)
+            self.assertNotEqual(restart_empty.returncode, 0)
+            self.assertEqual(self._get_health(inst_id), (200, True))
+
+            # Case B: wrong creation_ticks -> must refuse stop & keep live server intact
+            wrong_ticks_state = json.loads(orig_text)
+            for node in wrong_ticks_state["process_tree"]:
+                node["creation_ticks"] = "999999999999999999"
+            RUNTIME_STATE.write_text(json.dumps(wrong_ticks_state), encoding="utf-8")
+
+            stop_wrong = _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=self._tmp_root)
+            self.assertNotEqual(stop_wrong.returncode, 0)
+            self.assertEqual(self._get_health(inst_id), (200, True))
+
+            # Case C: malformed JSON -> must report parse failure and NOT touch live server
+            RUNTIME_STATE.write_text("{corrupted_json", encoding="utf-8")
+            stop_corrupt = _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=self._tmp_root)
+            self.assertNotEqual(stop_corrupt.returncode, 0)
+            self.assertEqual(self._get_health(inst_id), (200, True))
+        finally:
+            # Restore genuine state snapshot so tearDown/clean stop works reliably
+            RUNTIME_STATE.write_text(orig_text, encoding="utf-8")
+            res_cleanup = _run_ps("pwsh", [str(LAUNCHER), "-Stop"], cwd=self._tmp_root)
+            self.assertEqual(res_cleanup.returncode, 0, msg=res_cleanup.stdout + "\n" + res_cleanup.stderr)
+            _wait_port_state(HOST, PORT, want_open=False, timeout_s=8.0)
 
 
 if __name__ == "__main__":
