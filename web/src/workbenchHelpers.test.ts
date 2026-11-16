@@ -5,6 +5,7 @@ import {
   formatBeatDecimal,
   isRollWorkspaceSpaceShortcutTarget,
   resolveDurationClampTarget,
+  resolveModalCycleFocusTarget,
   resolveOctaveAdjustmentTarget,
   resolveTargetEventAtLocation,
 } from "./workbenchHelpers";
@@ -214,5 +215,27 @@ describe("workbenchHelpers", () => {
     expect(isRollWorkspaceSpaceShortcutTarget(outsideBtn, stage, false)).toBe(false);
     expect(isRollWorkspaceSpaceShortcutTarget(inputEl, stage, false)).toBe(false);
     expect(isRollWorkspaceSpaceShortcutTarget(selectEl, stage, false)).toBe(false);
+  });
+
+  it("cycles Tab and Shift+Tab inside modal drawer boundaries cleanly even as focusables change", () => {
+    const a = { id: "jump-note" };
+    const b = { id: "close" };
+    const c = { id: "apply-onset" };
+    const controls = [a, b, c];
+
+    // Inside middle -> null (let native focus advance)
+    expect(resolveModalCycleFocusTarget(controls, b, false)).toBeNull();
+    expect(resolveModalCycleFocusTarget(controls, b, true)).toBeNull();
+
+    // Forward past last wraps to first; backward past first wraps to last
+    expect(resolveModalCycleFocusTarget(controls, c, false)).toBe(a);
+    expect(resolveModalCycleFocusTarget(controls, a, true)).toBe(c);
+
+    // Lost/outside active focus recovers into modal bounds
+    const outside = { id: "new-score-btn" };
+    expect(resolveModalCycleFocusTarget(controls, outside, false)).toBe(a);
+    expect(resolveModalCycleFocusTarget(controls, outside, true)).toBe(c);
+    expect(resolveModalCycleFocusTarget(controls, null, false)).toBe(a);
+    expect(resolveModalCycleFocusTarget([], null, false)).toBeNull();
   });
 });

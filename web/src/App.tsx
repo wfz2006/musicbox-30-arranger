@@ -46,7 +46,12 @@ import {
 } from "./pianoRoll";
 import { NoteInspectorPanel } from "./NoteInspectorPanel";
 import { RuleAndExportPanel } from "./RuleAndExportPanel";
-import { type DragPreviewSummary, type ResolvedChangeTarget } from "./workbenchHelpers";
+import {
+  getFocusableElements,
+  resolveModalCycleFocusTarget,
+  type DragPreviewSummary,
+  type ResolvedChangeTarget,
+} from "./workbenchHelpers";
 import {
   clampVolume,
   computeLoopWindowSec,
@@ -254,6 +259,8 @@ export const App: React.FC = () => {
     typeof window !== "undefined" ? window.innerWidth < 1220 : false
   );
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(false);
+  const anyModalOpen = Boolean(pendingAction || quantizePreview || draftConflictOpen);
+  const isDrawerModalOpen = isNarrowDesktop && rightDrawerOpen && !anyModalOpen;
 
   const importMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const importButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -267,6 +274,15 @@ export const App: React.FC = () => {
   const rightAsideRef = useRef<HTMLElement | null>(null);
   const rightDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const rightDrawerCloseRef = useRef<HTMLButtonElement | null>(null);
+  const prevDrawerModalStateRef = useRef<{
+    narrow: boolean;
+    drawerOpen: boolean;
+    modalOpen: boolean;
+  }>({
+    narrow: isNarrowDesktop,
+    drawerOpen: false,
+    modalOpen: false,
+  });
 
   const [timbre, setTimbre] = useState<AuditionTimbre>("music_box");
   const [volume, setVolume] = useState<number>(0.75);
@@ -979,8 +995,8 @@ export const App: React.FC = () => {
         setPaletteOpen(false);
         paletteButtonRef.current?.focus();
       } else if (isNarrowDesktop && rightDrawerOpen) {
+        e.preventDefault();
         setRightDrawerOpen(false);
-        rightDrawerTriggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", handlePointerDownOutside);
@@ -991,13 +1007,95 @@ export const App: React.FC = () => {
     };
   }, [importMenuOpen, exportMenuOpen, paletteOpen, isNarrowDesktop, rightDrawerOpen]);
 
+  // Synchronize drawer modal focus entry, close restoration, and narrow->wide resize recovery post-commit
   useEffect(() => {
-    if (isNarrowDesktop && rightDrawerOpen) {
-      window.requestAnimationFrame(() => {
-        rightDrawerCloseRef.current?.focus();
-      });
+    const prev = prevDrawerModalStateRef.current;
+    const wasModal = prev.narrow && prev.drawerOpen && !prev.modalOpen;
+    prevDrawerModalStateRef.current = {
+      narrow: isNarrowDesktop,
+      drawerOpen: rightDrawerOpen,
+      modalOpen: anyModalOpen,
+    };
+
+    if (isDrawerModalOpen && !wasModal) {
+      const container = rightAsideRef.current;
+      const target =
+        rightDrawerCloseRef.current ??
+        (container ? getFocusableElements(container)[0] : null) ??
+        container;
+      target?.focus();
+      return;
     }
-  }, [isNarrowDesktop, rightDrawerOpen]);
+
+    if (wasModal && !isDrawerModalOpen) {
+      if (isNarrowDesktop && !rightDrawerOpen && !anyModalOpen) {
+        rightDrawerTriggerRef.current?.focus();
+      } else if (!isNarrowDesktop && rightAsideRef.current && !anyModalOpen) {
+        const active = document.activeElement as HTMLElement | null;
+        const stillVisible =
+          Boolean(active) &&
+          active !== document.body &&
+          rightAsideRef.current.contains(active) &&
+          active!.getClientRects().length > 0;
+        if (!stillVisible) {
+          const fallback = getFocusableElements(rightAsideRef.current)[0];
+          fallback?.focus();
+        }
+      }
+    }
+  }, [isDrawerModalOpen, isNarrowDesktop, rightDrawerOpen, anyModalOpen]);
+
+  // Trap Tab/Shift+Tab inside narrow drawer and prevent stray focus from escaping while modal is open
+  useEffect(() => {
+    if (!isDrawerModalOpen) return;
+
+    const handleDrawerTabKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
+      const container = rightAsideRef.current;
+      if (!container) return;
+      const focusables = getFocusableElements(container);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        container.focus();
+        return;
+      }
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const nextTarget = resolveModalCycleFocusTarget(focusables, active, e.shiftKey);
+      if (nextTarget) {
+        e.preventDefault();
+        nextTarget.focus();
+      }
+    };
+
+    const handleDrawerFocusIn = (e: FocusEvent) => {
+      const container = rightAsideRef.current;
+      if (!container) return;
+      const target = e.target as Node | null;
+      if (target && container.contains(target)) return;
+      const focusables = getFocusableElements(container);
+      const fallback = rightDrawerCloseRef.current ?? focusables[0] ?? container;
+      fallback?.focus();
+    };
+
+    document.addEventListener("keydown", handleDrawerTabKeyDown, true);
+    document.addEventListener("focusin", handleDrawerFocusIn, true);
+    return () => {
+      document.removeEventListener("keydown", handleDrawerTabKeyDown, true);
+      document.removeEventListener("focusin", handleDrawerFocusIn, true);
+    };
+  }, [isDrawerModalOpen]);
+
+  // Recover focus inside open modal drawer if switching/deselecting notes unmounts the active control
+  useEffect(() => {
+    if (!isDrawerModalOpen) return;
+    const container = rightAsideRef.current;
+    if (!container) return;
+    const active = document.activeElement;
+    if (!active || active === document.body || !container.contains(active)) {
+      const fallback = rightDrawerCloseRef.current ?? getFocusableElements(container)[0] ?? container;
+      fallback?.focus();
+    }
+  }, [isDrawerModalOpen, selectedId, targetRevision?.revisionId, activeView]);
 
   useEffect(() => {
     const player = new WorkbenchPlayer({
@@ -2173,9 +2271,6 @@ export const App: React.FC = () => {
 
   const closeRightDrawer = useCallback(() => {
     setRightDrawerOpen(false);
-    window.requestAnimationFrame(() => {
-      rightDrawerTriggerRef.current?.focus();
-    });
   }, []);
 
   const currentIssues: IssueWire[] =
@@ -2253,11 +2348,9 @@ export const App: React.FC = () => {
     return displayedScore.measures[0].measure;
   }, [displayedScore, playheadQ]);
 
-  const anyModalOpen = Boolean(pendingAction || quantizePreview || draftConflictOpen);
-
   return (
     <div className="workbench-shell">
-      <header className="topbar" data-testid="workbench-topbar">
+      <header className="topbar" data-testid="workbench-topbar" inert={isDrawerModalOpen}>
         <div className="topbar-row file-bar" data-testid="file-bar">
           <div className="file-bar-left">
             <div className="brand-title">
@@ -2676,7 +2769,12 @@ export const App: React.FC = () => {
                 data-testid="toggle-right-drawer-btn"
                 aria-expanded={rightDrawerOpen}
                 aria-controls="workbench-right-inspector"
-                onClick={() => setRightDrawerOpen((v) => !v)}
+                onClick={() => {
+                  setImportMenuOpen(false);
+                  setExportMenuOpen(false);
+                  setPaletteOpen(false);
+                  setRightDrawerOpen((v) => !v);
+                }}
               >
                 属性与校验
               </button>
@@ -2685,46 +2783,50 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {globalError && (
-        <div className="global-banner global-banner--error" role="alert" data-testid="global-error">
-          {globalError}
-        </div>
-      )}
+      {(globalError || pendingInitialBpmPrompt || autosaveError) && (
+        <div className="workbench-banners" inert={isDrawerModalOpen}>
+          {globalError && (
+            <div className="global-banner global-banner--error" role="alert" data-testid="global-error">
+              {globalError}
+            </div>
+          )}
 
-      {pendingInitialBpmPrompt && (
-        <InitialBpmPromptCard
-          filename={pendingInitialBpmPrompt.file.name}
-          locationMsg={pendingInitialBpmPrompt.locationMsg}
-          bpmInput={pendingInitialBpmPrompt.bpmDraft}
-          busy={isImporting}
-          onChangeBpm={(val) =>
-            setPendingInitialBpmPrompt((curr) => (curr ? { ...curr, bpmDraft: val } : curr))
-          }
-          onRetry={(ev) => void handleRetryWithInitialBpm(ev)}
-          onDismiss={() => setPendingInitialBpmPrompt(null)}
-        />
-      )}
+          {pendingInitialBpmPrompt && (
+            <InitialBpmPromptCard
+              filename={pendingInitialBpmPrompt.file.name}
+              locationMsg={pendingInitialBpmPrompt.locationMsg}
+              bpmInput={pendingInitialBpmPrompt.bpmDraft}
+              busy={isImporting}
+              onChangeBpm={(val) =>
+                setPendingInitialBpmPrompt((curr) => (curr ? { ...curr, bpmDraft: val } : curr))
+              }
+              onRetry={(ev) => void handleRetryWithInitialBpm(ev)}
+              onDismiss={() => setPendingInitialBpmPrompt(null)}
+            />
+          )}
 
-      {autosaveError && (
-        <div
-          className="global-banner global-banner--warn"
-          role="alert"
-          data-testid="autosave-error-banner"
-        >
-          <span>{autosaveError}</span>
-          <button
-            type="button"
-            className="btn btn-small btn-primary"
-            data-testid="autosave-backup-btn"
-            onClick={handleSaveProjectDownload}
-          >
-            立即备份 .musicbox.json
-          </button>
+          {autosaveError && (
+            <div
+              className="global-banner global-banner--warn"
+              role="alert"
+              data-testid="autosave-error-banner"
+            >
+              <span>{autosaveError}</span>
+              <button
+                type="button"
+                className="btn btn-small btn-primary"
+                data-testid="autosave-backup-btn"
+                onClick={handleSaveProjectDownload}
+              >
+                立即备份 .musicbox.json
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       <div className={`workspace-grid ${isNarrowDesktop ? "workspace-grid--narrow" : ""}`}>
-        <aside className="sidebar-left" aria-label="曲谱与方案">
+        <aside className="sidebar-left" aria-label="曲谱与方案" inert={isDrawerModalOpen}>
           <section className="panel-card sidebar-section" data-testid="source-status">
             <h2>曲谱与方案</h2>
             {!sourceScore && !targetRevision && (
@@ -3196,7 +3298,7 @@ export const App: React.FC = () => {
           </section>
         </aside>
 
-        <main className="roll-stage">
+        <main className="roll-stage" inert={isDrawerModalOpen}>
           <div className="stage-toolbar" data-testid="stage-toolbar">
             <div className="stage-views-bar">
               <div className="view-tabs" role="tablist" aria-label="视图切换">
@@ -3543,6 +3645,7 @@ export const App: React.FC = () => {
           <aside
             id="workbench-right-inspector"
             ref={rightAsideRef}
+            tabIndex={isDrawerModalOpen ? -1 : undefined}
             className={`sidebar-right ${isNarrowDesktop ? "sidebar-right--drawer" : ""}`}
             aria-label="音符属性与校验"
             role={isNarrowDesktop ? "dialog" : undefined}

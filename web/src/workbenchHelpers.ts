@@ -353,3 +353,59 @@ export function isRollWorkspaceSpaceShortcutTarget(
 
   return true;
 }
+
+const MODAL_FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+/** Resolve wrap-around or recovery target on Tab / Shift+Tab inside a modal region; null lets native Tab advance. */
+export function resolveModalCycleFocusTarget<T>(
+  focusables: readonly T[],
+  active: T | null,
+  shiftKey: boolean
+): T | null {
+  if (focusables.length === 0) return null;
+  if (!active) {
+    return shiftKey ? focusables[focusables.length - 1] : focusables[0];
+  }
+  const idx = focusables.indexOf(active);
+  if (idx === -1) {
+    return shiftKey ? focusables[focusables.length - 1] : focusables[0];
+  }
+  if (shiftKey && idx === 0) {
+    return focusables[focusables.length - 1];
+  }
+  if (!shiftKey && idx === focusables.length - 1) {
+    return focusables[0];
+  }
+  return null;
+}
+
+/** Collect currently interactive, visible focusable elements within a DOM container in Tab order. */
+export function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const candidates = Array.from(container.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR));
+  const checkLayoutRects = container.getClientRects().length > 0;
+  return candidates.filter((el) => {
+    if (el.hasAttribute("disabled") || el.hasAttribute("inert") || el.hidden) {
+      return false;
+    }
+    if (el.closest("[disabled], [inert], [hidden], [aria-hidden='true']")) {
+      return false;
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") {
+        return false;
+      }
+    }
+    if (checkLayoutRects && el.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  });
+}

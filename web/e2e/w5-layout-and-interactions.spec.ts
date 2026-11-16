@@ -403,3 +403,135 @@ test("W5-B2 & W5-B3: follow-playhead, manual horizontal scroll pause, Space shor
   await page.keyboard.press("Space");
   expect(await page.evaluate(() => window.__musicboxAudioStats?.playing)).toBe(false);
 });
+
+test("W5-R1: narrow drawer traps Tab/Shift+Tab dynamically, isolates background from Enter/Space, restores focus on close, and releases cleanly on wide resize", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.goto("/");
+
+  let downloadTriggered = false;
+  page.on("download", () => {
+    downloadTriggered = true;
+  });
+
+  await page.getByTestId("new-score-btn").click();
+  await page.getByTestId("tool-draw-btn").click();
+  const row93 = page.getByTestId("roll-row-93");
+  await row93.scrollIntoViewIfNeeded();
+  const row93Box = (await row93.boundingBox())!;
+  const gridBox = (await page.getByTestId("piano-roll-grid").boundingBox())!;
+  await page.mouse.click(gridBox.x + 8, row93Box.y + row93Box.height / 2);
+
+  const firstNote = page.getByTestId("roll-note-usr_00001");
+  await expect(firstNote).toHaveAttribute("data-pitch", "93");
+  await expect(firstNote).toHaveAttribute("data-selected", "true");
+
+  const readActiveFocus = () =>
+    page.evaluate(() => {
+      const a = document.activeElement as HTMLElement | null;
+      return {
+        testId: a?.getAttribute("data-testid") ?? null,
+        tag: a?.tagName ?? null,
+        text: (a?.textContent || "").trim(),
+        insideDrawer: Boolean(a?.closest('[data-testid="right-inspector-panel"]')),
+      };
+    });
+
+  // 1) Open drawer -> modal role/label, background inert, initial focus inside drawer
+  await page.getByTestId("toggle-right-drawer-btn").click();
+  const drawer = page.getByTestId("right-inspector-panel");
+  await expect(drawer).toHaveAttribute("role", "dialog");
+  await expect(drawer).toHaveAttribute("aria-modal", "true");
+  await expect(drawer).toHaveAttribute("aria-label", "音符属性与校验");
+  await expect(page.getByTestId("close-right-drawer-btn")).toBeFocused();
+  expect(
+    await page.evaluate(() => ({
+      topbarInert: document.querySelector('[data-testid="workbench-topbar"]')?.hasAttribute("inert"),
+      leftInert: document.querySelector(".sidebar-left")?.hasAttribute("inert"),
+      mainInert: document.querySelector(".roll-stage")?.hasAttribute("inert"),
+    }))
+  ).toEqual({ topbarInert: true, leftInert: true, mainInert: true });
+
+  // 2) Forward Tab past end boundary -> cycles inside drawer & Enter never hits New/Import/Export
+  const forwardTrace = [await readActiveFocus()];
+  for (let i = 0; i < 20; i += 1) {
+    await page.keyboard.press("Tab");
+    const step = await readActiveFocus();
+    forwardTrace.push(step);
+    expect(step.insideDrawer, `Forward Tab step ${i + 1} escaped drawer: ${JSON.stringify(step)}`).toBe(true);
+    expect(step.testId).not.toBe("new-score-btn");
+  }
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("unsaved-prompt-modal")).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(firstNote).toHaveAttribute("data-pitch", "93");
+
+  // 3) Backward Shift+Tab past start boundary -> wraps inside drawer to last focusable control
+  const backwardTrace = [];
+  for (let i = 0; i < 20; i += 1) {
+    await page.keyboard.press("Shift+Tab");
+    const step = await readActiveFocus();
+    backwardTrace.push(step);
+    expect(step.insideDrawer, `Backward Shift+Tab step ${i + 1} escaped drawer: ${JSON.stringify(step)}`).toBe(true);
+  }
+  expect(forwardTrace.some((s) => s.testId === "jump-to-note-panel-btn")).toBe(true);
+  expect(backwardTrace.some((s) => s.text.includes("应用拍位") || s.testId === "onset-exact-input")).toBe(true);
+
+  // 4) Dynamic pitch edit inside drawer -> focus bounds adapt and Spacebar does not trigger background roll play
+  await page.getByTestId("pitch-down-btn").focus();
+  await page.keyboard.press("Enter");
+  await expect(firstNote).toHaveAttribute("data-pitch", "91");
+  await page.keyboard.press("Tab");
+  expect((await readActiveFocus()).insideDrawer).toBe(true);
+  await page.getByTestId("close-right-drawer-btn").focus();
+  await page.keyboard.press("Shift+Tab");
+  expect((await readActiveFocus()).insideDrawer).toBe(true);
+  // Restore back to A6 (93)
+  await page.getByTestId("pitch-up-btn").click();
+  await expect(firstNote).toHaveAttribute("data-pitch", "93");
+
+  // 5) Escape closes drawer -> inert cleared, note + selection preserved, no save, focus restored & Space works again
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
+  await expect(page.getByTestId("toggle-right-drawer-btn")).toBeFocused();
+  expect(await page.evaluate(() => document.querySelectorAll("[inert]").length)).toBe(0);
+  await expect(firstNote).toHaveAttribute("data-pitch", "93");
+  await expect(firstNote).toHaveAttribute("data-selected", "true");
+  expect(downloadTriggered).toBe(false);
+
+  // Normal workbench keyboard operation restored
+  await page.getByTestId("piano-roll-stage").focus();
+  await page.keyboard.press("Space");
+  await expect.poll(() => page.evaluate(() => window.__musicboxAudioStats?.playing === true)).toBe(true);
+  await page.keyboard.press("Space");
+  await expect.poll(() => page.evaluate(() => window.__musicboxAudioStats?.playing === false)).toBe(true);
+
+  // 6) Backdrop click closes drawer & restores focus cleanly with zero inert leakage
+  await page.getByTestId("toggle-right-drawer-btn").click();
+  await expect(page.getByTestId("close-right-drawer-btn")).toBeFocused();
+  await page.getByTestId("right-drawer-backdrop").click({ position: { x: 120, y: 360 } });
+  await expect(drawer).toHaveCount(0);
+  await expect(page.getByTestId("toggle-right-drawer-btn")).toBeFocused();
+  expect(await page.evaluate(() => document.querySelectorAll("[inert]").length)).toBe(0);
+
+  // 7) Resize from narrow (drawer open, focused on 收起) -> wide (1280x800) removes modal trap & keeps visible focus
+  await page.getByTestId("toggle-right-drawer-btn").click();
+  await expect(page.getByTestId("close-right-drawer-btn")).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.getByTestId("right-drawer-backdrop")).toHaveCount(0);
+  await expect(drawer).toBeVisible();
+  await expect(drawer).not.toHaveAttribute("role", "dialog");
+  await expect(drawer).not.toHaveAttribute("aria-modal", "true");
+  expect(await page.evaluate(() => document.querySelectorAll("[inert]").length)).toBe(0);
+  const postResizeFocus = await page.evaluate(() => {
+    const a = document.activeElement as HTMLElement | null;
+    return {
+      tag: a?.tagName ?? null,
+      testId: a?.getAttribute("data-testid") ?? null,
+      visibleRects: a ? a.getClientRects().length : 0,
+      insidePanel: Boolean(a?.closest('[data-testid="right-inspector-panel"]')),
+    };
+  });
+  expect(postResizeFocus.tag).not.toBe("BODY");
+  expect(postResizeFocus.visibleRects).toBeGreaterThan(0);
+  expect(postResizeFocus.insidePanel).toBe(true);
+});
