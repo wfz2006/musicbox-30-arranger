@@ -101,7 +101,8 @@ $RequiredPaths = @(
     (Join-Path $AppDir "THIRD-PARTY-LICENSES.txt"),
     (Join-Path $AppDir "_internal\web\dist\index.html"),
     (Join-Path $AppDir "_internal\tools\audit_musicxml.py"),
-    (Join-Path $AppDir "_internal\tools\inspect_notation_midi.py")
+    (Join-Path $AppDir "_internal\tools\inspect_notation_midi.py"),
+    (Join-Path $AppDir "_internal\music21\musicxml\musicxml.xsd")
 )
 foreach ($req in $RequiredPaths) {
     if (-not (Test-Path $req)) {
@@ -111,7 +112,7 @@ foreach ($req in $RequiredPaths) {
 
 $ForbiddenMatches = Get-ChildItem -Path $AppDir -Recurse -Force | Where-Object {
     $_.Name -match '\.(musicbox\.json|log)$' -or
-    $_.Name -in @(".musicbox-runtime", "verification", "webview2", "musicbox_instance.json")
+    $_.Name -in @(".musicbox-runtime", "verification", "webview2", "musicbox_instance.json", "testMxl.mxl")
 }
 if ($ForbiddenMatches) {
     $badList = ($ForbiddenMatches | Select-Object -ExpandProperty FullName) -join "; "

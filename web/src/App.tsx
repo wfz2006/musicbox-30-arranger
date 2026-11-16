@@ -157,7 +157,19 @@ function createInitialBlankScore(): ScoreWire {
   };
 }
 
-type PendingUnsavedAction =
+type PendingUnsavedAction = (
+  | { type: "new" }
+  | {
+      type: "import_result";
+      fileName: string;
+      kind: "midi" | "musicxml";
+      imported: ScoreWire;
+      openMode: "auto_piano" | "box_draft";
+    }
+  | { type: "open_project"; project: ProjectV1 }
+) & { actionId: number };
+
+type PendingUnsavedActionDraft =
   | { type: "new" }
   | {
       type: "import_result";
@@ -167,6 +179,13 @@ type PendingUnsavedAction =
       openMode: "auto_piano" | "box_draft";
     }
   | { type: "open_project"; project: ProjectV1 };
+
+interface SaveProjectDownloadOutcome {
+  fileWritten: boolean;
+  savedCurrentRevision: boolean;
+  contextEpoch: number;
+  mutationSeq: number;
+}
 
 export const App: React.FC = () => {
   const [profile, setProfile] = useState<ProfileWire>({
@@ -362,6 +381,39 @@ export const App: React.FC = () => {
 
   const editMutationSeqRef = useRef<number>(0);
   const saveBusyRef = useRef<boolean>(false);
+  const pendingActionIdRef = useRef<number>(0);
+  const pendingActionRef = useRef<PendingUnsavedAction | null>(null);
+  const draftConflictSeqRef = useRef<number>(0);
+  const draftConflictOpenRef = useRef<boolean>(false);
+
+  const openPendingAction = useCallback((draft: PendingUnsavedActionDraft) => {
+    const withId: PendingUnsavedAction = {
+      ...draft,
+      actionId: ++pendingActionIdRef.current,
+    };
+    pendingActionRef.current = withId;
+    setPendingAction(withId);
+  }, []);
+
+  const clearPendingAction = useCallback(() => {
+    pendingActionIdRef.current += 1;
+    pendingActionRef.current = null;
+    setPendingAction(null);
+  }, []);
+
+  const openDraftConflictModal = useCallback(() => {
+    draftConflictSeqRef.current += 1;
+    draftConflictOpenRef.current = true;
+    setDraftConflictBackupSaved(false);
+    setDraftConflictOpen(true);
+  }, []);
+
+  const closeDraftConflictModal = useCallback(() => {
+    draftConflictSeqRef.current += 1;
+    draftConflictOpenRef.current = false;
+    setDraftConflictOpen(false);
+    setDraftConflictBackupSaved(false);
+  }, []);
 
   const updateHasUnsavedChanges = useCallback((next: boolean) => {
     if (next) {
@@ -558,15 +610,16 @@ export const App: React.FC = () => {
 
   const persistSnapshotToIdb = useCallback(async (snapshot: ProjectV1) => {
     const seq = ++autosaveSeqRef.current;
+    const expectedEpoch = ownershipRef.current.contextEpoch;
     reportDesktopDraftState(true, false, "");
     try {
       await saveProject(snapshot);
-      if (seq === autosaveSeqRef.current) {
+      if (seq === autosaveSeqRef.current && ownershipRef.current.contextEpoch === expectedEpoch) {
         setAutosaveError(null);
         reportDesktopDraftState(false, false, "");
       }
     } catch (err) {
-      if (seq === autosaveSeqRef.current) {
+      if (seq === autosaveSeqRef.current && ownershipRef.current.contextEpoch === expectedEpoch) {
         const msg = err instanceof Error ? err.message : String(err);
         setAutosaveError(
           `本地自动保存失败 (${msg})。请立即下载 .musicbox.json 备份以免丢失修改。`
@@ -815,12 +868,11 @@ export const App: React.FC = () => {
       setImportMenuOpen(false);
       setExportMenuOpen(false);
       setPaletteOpen(false);
-      setPendingAction(null);
+      clearPendingAction();
       setPendingInitialBpmPrompt(null);
       setQuantizePreview(null);
       setInfeasibleInfo(null);
-      setDraftConflictOpen(false);
-      setDraftConflictBackupSaved(false);
+      closeDraftConflictModal();
       setImportingSeq(null);
       setArrangeBusy(null);
       setRevActionBusy(null);
@@ -1260,12 +1312,11 @@ export const App: React.FC = () => {
     setImportMenuOpen(false);
     setExportMenuOpen(false);
     setPaletteOpen(false);
-    setPendingAction(null);
+    clearPendingAction();
     setPendingInitialBpmPrompt(null);
     setQuantizePreview(null);
     setInfeasibleInfo(null);
-    setDraftConflictOpen(false);
-    setDraftConflictBackupSaved(false);
+    closeDraftConflictModal();
     setImportingSeq(null);
     setArrangeBusy(null);
     setRevActionBusy(null);
@@ -1348,11 +1399,11 @@ export const App: React.FC = () => {
       setImportMenuOpen(false);
       setExportMenuOpen(false);
       setPaletteOpen(false);
+      clearPendingAction();
       setPendingInitialBpmPrompt(null);
       setQuantizePreview(null);
       setInfeasibleInfo(null);
-      setDraftConflictOpen(false);
-      setDraftConflictBackupSaved(false);
+      closeDraftConflictModal();
       setArrangeBusy(null);
       setRevActionBusy(null);
       setArrangeSelection(null);
@@ -1453,35 +1504,84 @@ export const App: React.FC = () => {
     [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
-  const handleSaveProjectDownload = useCallback(async (): Promise<boolean> => {
-    if (saveBusyRef.current) return false;
+  const handleSaveProjectDownload = useCallback(async (): Promise<SaveProjectDownloadOutcome> => {
+    const startEpoch = ownershipRef.current.contextEpoch;
+    const startMutationSeq = editMutationSeqRef.current;
+    if (saveBusyRef.current) {
+      return {
+        fileWritten: false,
+        savedCurrentRevision: false,
+        contextEpoch: startEpoch,
+        mutationSeq: startMutationSeq,
+      };
+    }
     const snap = buildCurrentProjectSnapshot();
-    if (!snap) return false;
-    const savedContextEpoch = ownershipRef.current.contextEpoch;
-    const savedMutationSeq = editMutationSeqRef.current;
+    if (!snap) {
+      return {
+        fileWritten: false,
+        savedCurrentRevision: false,
+        contextEpoch: startEpoch,
+        mutationSeq: startMutationSeq,
+      };
+    }
+    const savedContextEpoch = startEpoch;
+    const savedMutationSeq = startMutationSeq;
+    const savedAutosaveSeq = autosaveSeqRef.current;
     const jsonStr = serializeProjectFile(snap);
     const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
     const safeName = (snap.title || "musicbox_project").replace(/[<>:"/\\|?*]+/g, "_");
     saveBusyRef.current = true;
     try {
       const outcome = await saveClientFile(blob, `${safeName}.musicbox.json`, "project");
-      if (ownershipRef.current.contextEpoch !== savedContextEpoch) {
-        return false;
-      }
+      const sameProject = ownershipRef.current.contextEpoch === savedContextEpoch;
+      const sameRevision = editMutationSeqRef.current === savedMutationSeq;
+      const sameAutosave = autosaveSeqRef.current === savedAutosaveSeq;
+      const savedCurrentRevision = sameProject && sameRevision;
+
       if (outcome.status === "saved") {
-        if (editMutationSeqRef.current === savedMutationSeq) {
+        if (savedCurrentRevision) {
           updateHasUnsavedChanges(false);
+          setEditorNotice(`已保存工程文件 ${outcome.filename}`);
+          // Persist to IndexedDB only when the snapshot still matches the latest project, revision, and autosave sequence.
+          if (sameAutosave) {
+            void persistSnapshotToIdb(snap);
+          }
+        } else if (sameProject) {
+          setEditorNotice(
+            `较早快照已写入 ${outcome.filename}；当前仍有未保存的新修改，已保留当前改动与自动草稿。`
+          );
+        } else {
+          setEditorNotice(
+            `切换前工程的快照已写入 ${outcome.filename}；当前工程、未保存状态与自动草稿不受影响。`
+          );
         }
-        setEditorNotice(`已保存工程文件 ${outcome.filename}`);
-        void persistSnapshotToIdb(snap);
-        return true;
+        return {
+          fileWritten: true,
+          savedCurrentRevision,
+          contextEpoch: savedContextEpoch,
+          mutationSeq: savedMutationSeq,
+        };
       }
       if (outcome.status === "cancelled") {
-        setEditorNotice("已取消保存工程文件，当前改动仍保留。");
-        return false;
+        if (sameProject) {
+          setEditorNotice("已取消保存工程文件，当前改动仍保留。");
+        }
+        return {
+          fileWritten: false,
+          savedCurrentRevision: false,
+          contextEpoch: savedContextEpoch,
+          mutationSeq: savedMutationSeq,
+        };
       }
-      setGlobalError(`保存工程失败: ${outcome.error}`);
-      return false;
+      if (sameProject) {
+        setGlobalError(`保存工程失败: ${outcome.error}`);
+      }
+      return {
+        fileWritten: false,
+        savedCurrentRevision: false,
+        contextEpoch: savedContextEpoch,
+        mutationSeq: savedMutationSeq,
+      };
     } finally {
       saveBusyRef.current = false;
     }
@@ -1489,7 +1589,7 @@ export const App: React.FC = () => {
 
   const handleRequestNewScore = () => {
     if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
-      setPendingAction({ type: "new" });
+      openPendingAction({ type: "new" });
       return;
     }
     executeBlankNewScore();
@@ -1513,7 +1613,7 @@ export const App: React.FC = () => {
       setPendingInitialBpmPrompt(null);
       if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
         setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
-        setPendingAction({
+        openPendingAction({
           type: "import_result",
           fileName: file.name,
           kind,
@@ -1604,7 +1704,7 @@ export const App: React.FC = () => {
       }
       if (hasUnsavedChangesRef.current && (targetRevisionRef.current || sourceScoreRef.current)) {
         setImportingSeq((curr) => (curr === myImportSeq ? null : curr));
-        setPendingAction({ type: "open_project", project: parsed });
+        openPendingAction({ type: "open_project", project: parsed });
         return;
       }
       activateProject(parsed, true);
@@ -1620,19 +1720,34 @@ export const App: React.FC = () => {
   };
 
   const resolvePendingAction = async (choice: "save" | "discard" | "cancel") => {
-    const action = pendingAction;
+    const action = pendingActionRef.current;
     if (!action) return;
+    const expectedActionId = action.actionId;
+    const expectedContextEpoch = ownershipRef.current.contextEpoch;
+    const expectedMutationSeq = editMutationSeqRef.current;
     if (choice === "cancel") {
-      setPendingAction(null);
+      clearPendingAction();
       return;
     }
     if (choice === "save") {
-      const savedOk = await handleSaveProjectDownload();
-      if (!savedOk) {
+      const saveResult = await handleSaveProjectDownload();
+      const stillValidForContinue =
+        pendingActionRef.current?.actionId === expectedActionId &&
+        ownershipRef.current.contextEpoch === expectedContextEpoch &&
+        editMutationSeqRef.current === expectedMutationSeq &&
+        saveResult.savedCurrentRevision &&
+        saveResult.contextEpoch === expectedContextEpoch &&
+        saveResult.mutationSeq === expectedMutationSeq;
+      if (!stillValidForContinue) {
         return;
       }
+    } else if (
+      pendingActionRef.current?.actionId !== expectedActionId ||
+      ownershipRef.current.contextEpoch !== expectedContextEpoch
+    ) {
+      return;
     }
-    setPendingAction(null);
+    clearPendingAction();
     if (action.type === "new") {
       executeBlankNewScore();
     } else if (action.type === "import_result") {
@@ -1853,8 +1968,7 @@ export const App: React.FC = () => {
     const existing = getExistingCustomDraftSession();
     if (!existing?.present) return;
     userInteractedRef.current = true;
-    setDraftConflictOpen(false);
-    setDraftConflictBackupSaved(false);
+    closeDraftConflictModal();
     if (activeViewRef.current === "custom_draft") {
       setEditorNotice(
         "已在已有未校验草稿中（原有改稿与撤销历史已保留；如需按当前选择重新生成，请点击「覆盖重建草稿…」）。"
@@ -1871,8 +1985,7 @@ export const App: React.FC = () => {
 
     const existing = getExistingCustomDraftSession();
     if (existing?.present && !options?.allowOverwrite) {
-      setDraftConflictBackupSaved(false);
-      setDraftConflictOpen(true);
+      openDraftConflictModal();
       setEditorNotice(
         "当前工程已存在未校验草稿，普通复制不会覆盖；请选择打开已有草稿，或先另存后确认重建。"
       );
@@ -1885,7 +1998,7 @@ export const App: React.FC = () => {
       melodySelectionsEqual(infeasibleInfo.selection, currentSel) &&
       Boolean(infeasibleInfo.usedQuantized) === Boolean(quantizedSourceRef.current);
     if (!failureIsCurrent) {
-      setDraftConflictOpen(false);
+      closeDraftConflictModal();
       setArrangeStatusMsg(
         "当前来源尚未对应本轮无解结果，旧诊断与复制入口已失效；请先按当前选择重新点击「生成简洁 / 流动两版」。"
       );
@@ -1904,8 +2017,7 @@ export const App: React.FC = () => {
     flushActiveSlotToRefs(activeViewRef.current, activeGroupIdRef.current, editorSessionRef.current);
     customDraftSessionRef.current = draftSession;
     setCustomDraftSession(draftSession);
-    setDraftConflictOpen(false);
-    setDraftConflictBackupSaved(false);
+    closeDraftConflictModal();
     setProjectMode("arranged");
     updateHasUnsavedChanges(true);
     setEditorNotice(
@@ -3205,10 +3317,7 @@ export const App: React.FC = () => {
                           type="button"
                           className="btn btn-small full-width"
                           data-testid="rebuild-draft-request-btn"
-                          onClick={() => {
-                            setDraftConflictBackupSaved(false);
-                            setDraftConflictOpen(true);
-                          }}
+                          onClick={() => openDraftConflictModal()}
                         >
                           按当前选择（{formatMelodySelectionLabel(infeasibleInfo.selection, effectiveStreamPart)}）覆盖重建草稿…
                         </button>
@@ -3823,17 +3932,25 @@ export const App: React.FC = () => {
           backupSaved={draftConflictBackupSaved}
           onOpenExisting={() => void handleOpenExistingCustomDraft()}
           onSaveProjectBackup={() => {
-            void handleSaveProjectDownload().then((savedOk) => {
-              if (savedOk) {
+            const capturedSeq = draftConflictSeqRef.current;
+            const capturedEpoch = ownershipRef.current.contextEpoch;
+            const capturedMutation = editMutationSeqRef.current;
+            void handleSaveProjectDownload().then((saveResult) => {
+              if (
+                saveResult.savedCurrentRevision &&
+                saveResult.contextEpoch === capturedEpoch &&
+                saveResult.mutationSeq === capturedMutation &&
+                ownershipRef.current.contextEpoch === capturedEpoch &&
+                editMutationSeqRef.current === capturedMutation &&
+                draftConflictOpenRef.current &&
+                draftConflictSeqRef.current === capturedSeq
+              ) {
                 setDraftConflictBackupSaved(true);
               }
             });
           }}
           onConfirmRebuild={() => void handleCopySourceAsDraft({ allowOverwrite: true })}
-          onCancel={() => {
-            setDraftConflictOpen(false);
-            setDraftConflictBackupSaved(false);
-          }}
+          onCancel={() => closeDraftConflictModal()}
         />
       )}
 

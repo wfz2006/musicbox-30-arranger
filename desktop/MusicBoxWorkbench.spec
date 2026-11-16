@@ -93,12 +93,26 @@ datas += collect_data_files("certifi")
 datas += collect_data_files("music21")
 
 # Strip bulky unused sample corpus/test datasets from music21 while retaining core schemas & code,
-# and strip non-x64/Android assets from pywebview/lib.
+# and strip non-desktop Android jar from pywebview/lib.
 _SKIP_DATA_FRAGMENTS = (
     "music21/corpus/",
     "music21\\corpus\\",
     "music21/musicxml/lilypondTestSuite/",
     "music21\\musicxml\\lilypondTestSuite\\",
+    "music21/musicxml/test",
+    "music21\\musicxml\\test",
+    "music21/capella/",
+    "music21\\capella\\",
+    "music21/figuredBass/demo.xml",
+    "music21\\figuredBass\\demo.xml",
+    "music21/humdrum/",
+    "music21\\humdrum\\",
+    "music21/noteworthy/",
+    "music21\\noteworthy\\",
+    "music21/romanText/",
+    "music21\\romanText\\",
+    "music21/stream/tripletOffsetBugtest.xml",
+    "music21\\stream\\tripletOffsetBugtest.xml",
     "music21/omr/",
     "music21\\omr\\",
     "music21/audioSearch/",

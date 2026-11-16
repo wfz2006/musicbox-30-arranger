@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from musicbox_desktop.bridge import DesktopSaveBridge
+from musicbox_desktop.bridge import DesktopSaveBridge, NativeSaveSelection
 from musicbox_desktop.runtime import (
     detect_webview2_runtime,
     is_desktop_origin,
@@ -102,17 +104,91 @@ class TestDesktopRuntimeAndBridge(unittest.TestCase):
 
         bridge._bind_window(_StubWindow("http://127.0.0.1:41745/"))
         with tempfile.TemporaryDirectory(prefix="w6_bridge_") as tmp:
-            chosen = Path(tmp) / "我的 测试 作品"
-            with patch.object(bridge, "_open_native_save_dialog", return_value=(str(chosen), None)):
+            confirmed = Path(tmp) / "我的 测试 作品.musicbox.json"
+            sel = NativeSaveSelection(
+                path=str(confirmed),
+                overwrite_authorized=False,
+                suffix_confirmed=True,
+            )
+            with patch.object(bridge, "_open_native_save_dialog", return_value=sel):
                 res = bridge.save_workbench_file("project", "demo", b64)
             self.assertEqual(res["status"], "saved")
             self.assertEqual(res["filename"], "我的 测试 作品.musicbox.json")
-            written = Path(tmp) / "我的 测试 作品.musicbox.json"
-            self.assertEqual(written.read_bytes(), b'{"hello":1}')
+            self.assertEqual(confirmed.read_bytes(), b'{"hello":1}')
 
-            with patch.object(bridge, "_open_native_save_dialog", return_value=(None, None)):
+            with patch.object(bridge, "_open_native_save_dialog", return_value=NativeSaveSelection(path=None)):
                 cancelled = bridge.save_workbench_file("midi", "demo.mid", base64.b64encode(b"MThd").decode("ascii"))
             self.assertEqual(cancelled, {"status": "cancelled"})
+
+    def test_unconfirmed_suffix_rewrite_never_overwrites_existing_targets_all_kinds(self) -> None:
+        bridge = DesktopSaveBridge(host="127.0.0.1", port=41745)
+        bridge._bind_window(_StubWindow("http://127.0.0.1:41745/"))
+        payload = base64.b64encode(b'{"new":true}').decode("ascii")
+
+        with tempfile.TemporaryDirectory(prefix="w6_suffix_") as tmp:
+            work = Path(tmp) / "中文 路径"
+            work.mkdir()
+            for kind, chosen_name, existing_name in (
+                ("project", "旧稿.json", "旧稿.musicbox.json"),
+                ("midi", "旧稿.demo", "旧稿.demo.mid"),
+                ("musicxml", "谱面.backup", "谱面.backup.musicxml"),
+            ):
+                chosen = work / chosen_name
+                existing = work / existing_name
+                original_bytes = f"preserve-{kind}".encode("utf-8")
+                existing.write_bytes(original_bytes)
+                before_sha = hashlib.sha256(original_bytes).hexdigest()
+                self.assertFalse(chosen.exists())
+
+                # Simulate dialog returning unnormalized chosen name without user suffix confirmation
+                with patch.object(bridge, "_open_native_save_dialog", return_value=(str(chosen), None)):
+                    outcome = bridge.save_workbench_file(kind, f"demo.{kind}", payload)
+                self.assertEqual(outcome, {"status": "cancelled"})
+                self.assertEqual(hashlib.sha256(existing.read_bytes()).hexdigest(), before_sha)
+                self.assertFalse(chosen.exists())
+
+                # Even if confirmation UI returns False explicitly (user declined), preserve original
+                with patch.object(bridge, "_open_native_save_dialog", return_value=(str(chosen), None)):
+                    with patch.object(bridge, "_confirm_normalized_target", return_value=False):
+                        declined = bridge.save_workbench_file(kind, f"demo.{kind}", payload)
+                self.assertEqual(declined, {"status": "cancelled"})
+                self.assertEqual(hashlib.sha256(existing.read_bytes()).hexdigest(), before_sha)
+                self.assertFalse(chosen.exists())
+
+    def test_existing_target_requires_overwrite_authorization_and_atomic_replace_preserves_on_failure(self) -> None:
+        bridge = DesktopSaveBridge(host="127.0.0.1", port=41745)
+        bridge._bind_window(_StubWindow("http://127.0.0.1:41745/"))
+        new_bytes = b'{"updated":2}'
+        new_b64 = base64.b64encode(new_bytes).decode("ascii")
+
+        with tempfile.TemporaryDirectory(prefix="w6_atomic_") as tmp:
+            target = Path(tmp) / "已有.musicbox.json"
+            old_bytes = b'{"original":1}'
+            target.write_bytes(old_bytes)
+            old_sha = hashlib.sha256(old_bytes).hexdigest()
+
+            # Non-authorized write must use O_CREAT | O_EXCL and refuse overwriting existing target
+            unauth = NativeSaveSelection(path=str(target), overwrite_authorized=False, suffix_confirmed=True)
+            with patch.object(bridge, "_open_native_save_dialog", return_value=unauth):
+                blocked = bridge.save_workbench_file("project", "已有.musicbox.json", new_b64)
+            self.assertEqual(blocked["status"], "error")
+            self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), old_sha)
+
+            # Confirmed overwrite failure during replace must leave existing file untruncated and clean temp file
+            auth = NativeSaveSelection(path=str(target), overwrite_authorized=True, suffix_confirmed=True)
+            with patch.object(bridge, "_open_native_save_dialog", return_value=auth):
+                with patch("musicbox_desktop.bridge.os.replace", side_effect=OSError("disk full")):
+                    failed = bridge.save_workbench_file("project", "已有.musicbox.json", new_b64)
+            self.assertEqual(failed["status"], "error")
+            self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), old_sha)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["已有.musicbox.json"])
+
+            # Confirmed overwrite success swaps atomically with no leftover temp files
+            with patch.object(bridge, "_open_native_save_dialog", return_value=auth):
+                ok = bridge.save_workbench_file("project", "已有.musicbox.json", new_b64)
+            self.assertEqual(ok, {"status": "saved", "filename": "已有.musicbox.json"})
+            self.assertEqual(target.read_bytes(), new_bytes)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["已有.musicbox.json"])
 
 
 if __name__ == "__main__":
