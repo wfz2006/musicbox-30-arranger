@@ -1,6 +1,7 @@
 """FastAPI application providing same-origin API and built frontend assets."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,10 @@ def create_app(dist_dir: Path | None = None) -> FastAPI:
         )
 
     @app.get("/api/v1/health")
-    async def api_health() -> dict[str, str]:
+    async def api_health(response: Response) -> dict[str, str]:
+        instance_id = os.environ.get("MUSICBOX_INSTANCE_ID", "").strip()
+        if instance_id:
+            response.headers["X-Musicbox-Instance-Id"] = instance_id
         return {"status": "ok"}
 
     @app.get("/api/v1/profile")

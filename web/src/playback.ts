@@ -203,8 +203,12 @@ export class WorkbenchPlayer {
       scheduledEventIds: [...this.scheduledEventIds],
     };
     if (typeof window !== "undefined") {
-      (window as unknown as { __musicboxAudioStats?: AudioSignalStats }).__musicboxAudioStats =
-        stats;
+      const win = window as unknown as {
+        __musicboxAudioStats?: AudioSignalStats;
+        __musicboxReadLiveRms?: () => number;
+      };
+      win.__musicboxAudioStats = stats;
+      win.__musicboxReadLiveRms = () => this.sampleLiveAnalyserRms();
     }
     this.callbacks.onSignalStats(stats);
   }
@@ -291,18 +295,23 @@ export class WorkbenchPlayer {
     }
   }
 
-  private sampleAnalyserRms(): void {
-    if (!this.analyser) return;
+  private sampleLiveAnalyserRms(): number {
+    if (!this.analyser) return 0;
     const raw = this.analyser.getValue();
     const samples = Array.isArray(raw) ? raw[0] : raw;
-    if (!(samples instanceof Float32Array) || samples.length === 0) return;
+    if (!(samples instanceof Float32Array) || samples.length === 0) return 0;
 
     let sumSq = 0;
     for (let i = 0; i < samples.length; i += 1) {
       const v = samples[i];
       sumSq += v * v;
     }
-    const rms = Math.sqrt(sumSq / samples.length);
+    return Math.sqrt(sumSq / samples.length);
+  }
+
+  private sampleAnalyserRms(): void {
+    const rms = this.sampleLiveAnalyserRms();
+    if (!this.analyser) return;
     this.lastRms = rms;
     if (rms > this.peakRms) this.peakRms = rms;
     if (rms > 1e-4) this.nonZeroFrames += 1;

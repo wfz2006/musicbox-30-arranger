@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from fractions import Fraction as F
 import io
+import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -48,6 +50,17 @@ class TestWebApi(unittest.TestCase):
         self.client = TestClient(create_app())
 
     def test_profile_import_arrange_validate_and_export_endpoints(self) -> None:
+        health_plain = self.client.get("/api/v1/health")
+        self.assertEqual(health_plain.status_code, 200)
+        self.assertEqual(health_plain.json(), {"status": "ok"})
+        self.assertNotIn("x-musicbox-instance-id", health_plain.headers)
+
+        with patch.dict(os.environ, {"MUSICBOX_INSTANCE_ID": "inst-verify-123"}):
+            health_inst = self.client.get("/api/v1/health")
+        self.assertEqual(health_inst.status_code, 200)
+        self.assertEqual(health_inst.json(), {"status": "ok"})
+        self.assertEqual(health_inst.headers.get("x-musicbox-instance-id"), "inst-verify-123")
+
         prof = self.client.get("/api/v1/profile")
         self.assertEqual(prof.status_code, 200)
         pdata = prof.json()

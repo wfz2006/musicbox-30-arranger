@@ -1,7 +1,8 @@
 __pycache__/
 *.py[cod]
 .venv/
-.tmp_test_mvp/
+.tmp_test*/
+.musicbox-runtime/
 .pytest_cache/
 .superpowers/
 web/node_modules/
