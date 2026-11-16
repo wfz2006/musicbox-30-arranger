@@ -7,6 +7,7 @@ import {
   formatFraction,
   generateUniqueEventId,
   maxEventsEndQ,
+  normalizeFraction,
   parseFraction,
   setSingleTempoBpm,
   sortNoteEvents,
@@ -310,4 +311,75 @@ export function setSingleTempoBpmCommand(
     const next = setSingleTempoBpm(score, bpmText);
     return next === score ? null : next;
   });
+}
+
+export function resizeNotesOnScore(
+  score: ScoreWire,
+  ids: ReadonlyArray<string>,
+  deltaQ: FractionVal,
+  minDurationQ: FractionVal = normalizeFraction(1n, 64n)
+): ScoreWire | null {
+  if (ids.length === 0) return null;
+  const zero: FractionVal = { n: 0n, d: 1n };
+  const effectiveMin = cmpFraction(minDurationQ, zero) > 0 ? minDurationQ : normalizeFraction(1n, 64n);
+  const idSet = new Set(ids);
+
+  let anyChanged = false;
+  const nextEvents = score.events.map((ev) => {
+    if (!idSet.has(ev.id)) return ev;
+    const rawNext = addFraction(parseFraction(ev.duration_q), deltaQ);
+    const clamped = cmpFraction(rawNext, effectiveMin) < 0 ? effectiveMin : rawNext;
+    const nextDurStr = formatFraction(clamped);
+    if (nextDurStr === ev.duration_q) {
+      return ev;
+    }
+    anyChanged = true;
+    return {
+      ...ev,
+      duration_q: nextDurStr,
+    };
+  });
+
+  if (!anyChanged) return null;
+  const sortedEvents = sortNoteEvents(nextEvents);
+  return ensureScoreCoversEnd(
+    {
+      ...score,
+      events: sortedEvents,
+      event_count: sortedEvents.length,
+    },
+    maxEventsEndQ(sortedEvents)
+  );
+}
+
+export function setNotesVelocityOnScore(
+  score: ScoreWire,
+  patches: ReadonlyArray<{ id: string; velocity: number }>
+): ScoreWire | null {
+  if (patches.length === 0) return null;
+  const patchMap = new Map<string, number>();
+  for (const p of patches) {
+    if (!Number.isFinite(p.velocity)) continue;
+    patchMap.set(p.id, Math.max(1, Math.min(127, Math.round(p.velocity))));
+  }
+  if (patchMap.size === 0) return null;
+
+  let anyChanged = false;
+  const nextEvents = score.events.map((ev) => {
+    const targetVel = patchMap.get(ev.id);
+    if (targetVel === undefined) return ev;
+    const prevVel = ev.velocity !== null && ev.velocity !== undefined ? ev.velocity : 90;
+    if (prevVel === targetVel) return ev;
+    anyChanged = true;
+    return {
+      ...ev,
+      velocity: targetVel,
+    };
+  });
+
+  if (!anyChanged) return null;
+  return {
+    ...score,
+    events: nextEvents,
+  };
 }

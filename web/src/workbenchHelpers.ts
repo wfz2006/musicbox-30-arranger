@@ -1,10 +1,13 @@
 import {
+  addFraction,
   cmpFraction,
   formatFraction,
   fractionToNumber,
   midiToName,
+  normalizeFraction,
   parseFraction,
   type FractionVal,
+  type MeasureSpanWire,
   type NoteEventWire,
   type ScoreWire,
 } from "./score";
@@ -408,4 +411,75 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
     }
     return true;
   });
+}
+
+export interface BeatTickMark {
+  key: string;
+  q: number;
+  label: string;
+}
+
+/** Derive exact sub-bar beat ticks from fractional MeasureSpanWire entries (excluding measure downbeats). */
+export function computeMeasureBeatTicks(measures: readonly MeasureSpanWire[]): BeatTickMark[] {
+  const ticks: BeatTickMark[] = [];
+  for (const m of measures) {
+    let startFrac: FractionVal;
+    let endFrac: FractionVal;
+    try {
+      startFrac = parseFraction(m.start_q);
+      endFrac = parseFraction(m.end_q);
+    } catch {
+      continue;
+    }
+    const beatType = Math.max(1, Math.round(m.beat_type || 4));
+    const stepFrac = normalizeFraction(4n, BigInt(beatType));
+    if (stepFrac.n <= 0n) continue;
+
+    let beatIdx = 2;
+    let curr = addFraction(startFrac, stepFrac);
+    while (cmpFraction(curr, endFrac) < 0 && beatIdx <= 32) {
+      ticks.push({
+        key: `${m.measure_index}-b${beatIdx}`,
+        q: fractionToNumber(curr),
+        label: String(beatIdx),
+      });
+      curr = addFraction(curr, stepFrac);
+      beatIdx += 1;
+    }
+  }
+  return ticks;
+}
+
+/** Keep beat under cursor anchored horizontally when zooming the piano roll viewport. */
+export function computeAnchoredZoomScroll(params: {
+  prevZoom: number;
+  nextZoom: number;
+  scrollLeft: number;
+  cursorGridX: number;
+}): number {
+  const safePrev = Math.max(1, params.prevZoom);
+  const safeCursor = Math.max(0, params.cursorGridX);
+  const beatAtCursor = (Math.max(0, params.scrollLeft) + safeCursor) / safePrev;
+  return Math.max(0, beatAtCursor * params.nextZoom - safeCursor);
+}
+
+/** Validate & snap Shift+drag loop range; returns null for cancelled or empty (<= 0q) selections. */
+export function normalizeRulerLoopSelection(
+  rawRange: readonly [number, number] | null | undefined,
+  maxDurationQ: number,
+  snapDen = 4
+): { startQ: number; endQ: number } | null {
+  if (!rawRange || rawRange.length < 2) return null;
+  const [a, b] = rawRange;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  const ceiling = Math.max(0, Number.isFinite(maxDurationQ) ? maxDurationQ : 0);
+  const den = Math.max(1, Math.round(snapDen));
+  const rawStart = Math.max(0, Math.min(ceiling, Math.min(a, b)));
+  const rawEnd = Math.max(0, Math.min(ceiling, Math.max(a, b)));
+  const startQ = Math.round(rawStart * den) / den;
+  const endQ = Math.round(rawEnd * den) / den;
+  if (endQ - startQ <= 1e-6) {
+    return null;
+  }
+  return { startQ, endQ };
 }

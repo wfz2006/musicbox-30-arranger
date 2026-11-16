@@ -34,11 +34,14 @@ import {
   moveNotesOnScore,
   pasteClipboardOnScore,
   redoEditor,
+  resizeNotesOnScore,
+  setNotesVelocityOnScore,
   setSingleTempoBpmCommand,
   undoEditor,
   type EditorSession,
   type NoteClipboardItem,
 } from "./editorCommands";
+import { collectLiveMechanismHints } from "./liveMechanismHints";
 import {
   createPlayheadSource,
   WorkbenchPianoRoll,
@@ -277,6 +280,7 @@ export const App: React.FC = () => {
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [theme, setTheme] = useState<"light" | "dark">("light");
   const [isNarrowDesktop, setIsNarrowDesktop] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 1220 : false
   );
@@ -1019,6 +1023,12 @@ export const App: React.FC = () => {
         // Fallback already initialized
       });
   }, []);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme;
+    }
+  }, [theme]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -2034,7 +2044,7 @@ export const App: React.FC = () => {
   };
 
   const handleEditNote = useCallback(
-    (eventId: string, patch: { midi?: number; onset_q?: string; duration_q?: string }) => {
+    (eventId: string, patch: { midi?: number; onset_q?: string; duration_q?: string; velocity?: number }) => {
       const session = editorSessionRef.current;
       const current = session.present;
       if (!current) return;
@@ -2043,6 +2053,18 @@ export const App: React.FC = () => {
       syncSessionCommit(commitRevisionEdit(session, next));
     },
     [syncSessionCommit]
+  );
+
+  const handleCommitNoteVelocities = useCallback(
+    (patches: ReadonlyArray<{ id: string; velocity: number }>) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView || patches.length === 0) return;
+      const res = applyScoreMutationCommand(session, (sc) => setNotesVelocityOnScore(sc, patches));
+      if (res.changed) {
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, syncSessionCommit]
   );
 
   const handleCommitRollNotes = useCallback(
@@ -2164,6 +2186,23 @@ export const App: React.FC = () => {
       const deltaQ: FractionVal = normalizeFraction(BigInt(deltaUnits), BigInt(den));
       const res = applyScoreMutationCommand(session, (sc) =>
         moveNotesOnScore(sc, selectedIds, deltaQ, deltaMidi)
+      );
+      if (res.changed) {
+        syncSessionCommit(res.session);
+      }
+    },
+    [isReadOnlyView, selectedIds, syncSessionCommit]
+  );
+
+  const handleResizeSelection = useCallback(
+    (deltaUnits: number, den: number) => {
+      const session = editorSessionRef.current;
+      if (!session.present || isReadOnlyView || selectedIds.length === 0) return;
+      const safeDen = Math.max(1, Math.round(den));
+      const deltaQ: FractionVal = normalizeFraction(BigInt(deltaUnits), BigInt(safeDen));
+      const minDurQ: FractionVal = normalizeFraction(1n, BigInt(safeDen));
+      const res = applyScoreMutationCommand(session, (sc) =>
+        resizeNotesOnScore(sc, selectedIds, deltaQ, minDurQ)
       );
       if (res.changed) {
         syncSessionCommit(res.session);
@@ -2457,6 +2496,11 @@ export const App: React.FC = () => {
   const currentIssues: IssueWire[] =
     targetRevision && activeView !== "source" ? targetRevision.validation.issues : [];
 
+  const liveHints: IssueWire[] = useMemo(() => {
+    if (!targetRevision || activeView === "source") return [];
+    return collectLiveMechanismHints(targetRevision.score, profile);
+  }, [targetRevision, activeView, profile]);
+
   const effectiveStreamPart = sourceScore
     ? melodyPart || (sourceScore.parts.length === 1 ? sourceScore.parts[0] : (sourceStreamInfo?.estimatedPart ?? ""))
     : "";
@@ -2575,6 +2619,16 @@ export const App: React.FC = () => {
           </div>
 
           <div className="file-bar-actions">
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="theme-toggle-btn"
+              aria-pressed={theme === "dark"}
+              title={theme === "dark" ? "切换为象牙浅色" : "切换为暗夜深色"}
+              onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            >
+              {theme === "dark" ? "浅色" : "深色"}
+            </button>
             <button
               type="button"
               className="btn btn-compact"
@@ -2916,6 +2970,14 @@ export const App: React.FC = () => {
               <>
                 <span className="rev-badge sr-only" data-testid="revision-badge">
                   {targetRevision.revisionId}
+                </span>
+                <span
+                  className={`status-badge ${liveHints.length > 0 ? "status-warn" : "status-hint-ok"}`}
+                  data-testid="live-hints-badge"
+                  data-hint-count={liveHints.length}
+                  title="编辑期客户端快速提示（非导出正式校验）"
+                >
+                  {liveHints.length > 0 ? `编辑提示 (${liveHints.length})` : "编辑无提醒"}
                 </span>
                 <span
                   className={`status-badge status-${targetRevision.validation.status}`}
@@ -3777,16 +3839,19 @@ export const App: React.FC = () => {
               selectedId={selectedId}
               selectedIds={selectedIds}
               issues={currentIssues}
+              liveHints={liveHints}
               playheadSource={playheadSource}
               zoomPxPerQ={zoomPxPerQ}
               snapDen={snapDen}
               rollTool={rollTool}
               loopRange={{ enabled: loopEnabled, startQ: loopStartQ, endQ: loopEndQ }}
               scrollTrigger={scrollTrigger}
+              autoCenterKey={`${activeContextEpoch}:${activeView}`}
               playing={playing}
               followPlayhead={followPlayhead}
               jumpToPlayheadSeq={jumpToPlayheadSeq}
               anyModalOpen={anyModalOpen || (isNarrowDesktop && rightDrawerOpen)}
+              anyPopoverOpen={importMenuOpen || exportMenuOpen || paletteOpen}
               historicalMarker={historicalMarker}
               onFollowPlayheadChange={setFollowPlayhead}
               onTogglePlayPause={() => void handlePlayPause()}
@@ -3796,6 +3861,7 @@ export const App: React.FC = () => {
               onSeekQuarter={handleSeek}
               onPreviewPitch={(midi) => void playerRef.current?.previewNote(midi)}
               onCommitRollNotes={handleCommitRollNotes}
+              onCommitNoteVelocities={handleCommitNoteVelocities}
               onInsertNoteAtCell={handleInsertNoteAtCell}
               onRejectedUnavailablePitch={(midi) =>
                 setEditorNotice(`${midiToName(midi)} (MIDI ${midi}) 不在 30 音机芯可用音范围内，不能直接写入。`)
@@ -3806,7 +3872,9 @@ export const App: React.FC = () => {
               onUndo={handleUndo}
               onRedo={handleRedo}
               onNudgeSelection={handleNudgeSelection}
+              onResizeSelection={handleResizeSelection}
               onChangeLoopRange={(s, e) => handleLoopChange(true, s, e)}
+              onZoomPxPerQChange={setZoomPxPerQ}
             />
           )}
         </main>
@@ -3891,6 +3959,7 @@ export const App: React.FC = () => {
 
             <RuleAndExportPanel
               targetRevision={targetRevision}
+              liveHints={liveHints}
               arrangeSelection={arrangeSelection}
               onJumpToIssue={jumpToIssue}
             />

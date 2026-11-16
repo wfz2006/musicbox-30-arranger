@@ -1,6 +1,6 @@
 import { createSource, PianoRoll, Timeline, type WritableSource } from "@audio-ui/react";
 import type { Note as RollNote, NoteId } from "@audio-ui/core/piano-roll";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatFraction,
   fractionToNumber,
@@ -12,8 +12,12 @@ import {
   type ScoreWire,
 } from "./score";
 import {
+  computeAnchoredZoomScroll,
   computeDragPreviewInfo,
+  computeMeasureBeatTicks,
+  formatBeatDecimal,
   isRollWorkspaceSpaceShortcutTarget,
+  normalizeRulerLoopSelection,
   type DragPreviewSummary,
 } from "./workbenchHelpers";
 
@@ -36,16 +40,19 @@ export interface WorkbenchPianoRollProps {
   selectedId: string | null;
   selectedIds?: readonly string[];
   issues: readonly IssueWire[];
+  liveHints?: readonly IssueWire[];
   playheadSource: WritableSource<number>;
   zoomPxPerQ: number;
   snapDen?: number;
   rollTool?: "draw" | "select";
   loopRange?: { enabled: boolean; startQ: number; endQ: number } | null;
   scrollTrigger: { q: number; midi?: number | null; seq: number } | null;
+  autoCenterKey?: string;
   playing?: boolean;
   followPlayhead?: boolean;
   jumpToPlayheadSeq?: number;
   anyModalOpen?: boolean;
+  anyPopoverOpen?: boolean;
   historicalMarker?: HistoricalMarker | null;
   onFollowPlayheadChange?: (following: boolean) => void;
   onTogglePlayPause?: () => void;
@@ -55,6 +62,7 @@ export interface WorkbenchPianoRollProps {
   onSeekQuarter: (q: number) => void;
   onPreviewPitch: (midi: number) => void;
   onCommitRollNotes: (nextNotes: RollNote[], meta?: CommitRollMeta) => void;
+  onCommitNoteVelocities?: (patches: ReadonlyArray<{ id: string; velocity: number }>) => void;
   onInsertNoteAtCell?: (midi: number, onsetQ: string) => void;
   onRejectedUnavailablePitch?: (midi: number) => void;
   onDeleteSelection?: () => void;
@@ -63,7 +71,9 @@ export interface WorkbenchPianoRollProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onNudgeSelection?: (deltaBeatUnits: number, snapDenominator: number, deltaMidi: number) => void;
+  onResizeSelection?: (deltaBeatUnits: number, snapDenominator: number) => void;
   onChangeLoopRange?: (startQ: number, endQ: number) => void;
+  onZoomPxPerQChange?: (nextZoom: number) => void;
 }
 
 const DEFAULT_MIN_PITCH = 53; // F3
@@ -93,16 +103,19 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   selectedId,
   selectedIds,
   issues,
+  liveHints = [],
   playheadSource,
   zoomPxPerQ,
   snapDen = 4,
   rollTool = "draw",
   loopRange = null,
   scrollTrigger,
+  autoCenterKey,
   playing = false,
   followPlayhead = true,
   jumpToPlayheadSeq = 0,
   anyModalOpen = false,
+  anyPopoverOpen = false,
   historicalMarker = null,
   onFollowPlayheadChange,
   onTogglePlayPause,
@@ -112,6 +125,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   onSeekQuarter,
   onPreviewPitch,
   onCommitRollNotes,
+  onCommitNoteVelocities,
   onInsertNoteAtCell,
   onRejectedUnavailablePitch,
   onDeleteSelection,
@@ -120,24 +134,41 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   onUndo,
   onRedo,
   onNudgeSelection,
+  onResizeSelection,
   onChangeLoopRange,
+  onZoomPxPerQChange,
 }) => {
   const outerRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const gridRef = useRef<HTMLDivElement | null>(null);
+  const velScrollRef = useRef<HTMLDivElement | null>(null);
+  const velTrackRef = useRef<HTMLDivElement | null>(null);
   const pointerDownPosRef = useRef<{ x: number; y: number; wasEmptyGrid: boolean } | null>(null);
   const gestureRef = useRef<{
     anchorId: string | null;
     preferredEditKind: "move" | "resize";
     baselineNotes: RollNote[];
   } | null>(null);
+  const velGestureRef = useRef<{
+    id: string;
+    midi: number;
+    origVelocity: number;
+    currentVelocity: number;
+    cancelled: boolean;
+  } | null>(null);
+  const rulerSelectionActiveRef = useRef<boolean>(false);
   const pointerCancelledRef = useRef<boolean>(false);
   const isPointerGestureActiveRef = useRef<boolean>(false);
   const programmaticScrollRef = useRef<{ expectedLeft: number; untilMs: number } | null>(null);
   const prevScrollLeftRef = useRef<number>(0);
+  const pendingZoomScrollRef = useRef<number | null>(null);
+  const lastAutoCenteredKeyRef = useRef<string | null>(null);
 
   const [draftNotes, setDraftNotes] = useState<RollNote[] | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreviewSummary | null>(null);
+  const [velPreview, setVelPreview] = useState<{ id: string; midi: number; velocity: number } | null>(null);
+  const [velocityCollapsed, setVelocityCollapsed] = useState<boolean>(false);
+  const [rulerSelectionPreview, setRulerSelectionPreview] = useState<{ startQ: number; endQ: number } | null>(null);
   const dragPreviewRef = useRef<DragPreviewSummary | null>(null);
   dragPreviewRef.current = dragPreview;
 
@@ -198,6 +229,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
       dragPreviewRef.current = null;
       gestureRef.current = null;
       isPointerGestureActiveRef.current = false;
+      rulerSelectionActiveRef.current = false;
+      setRulerSelectionPreview(null);
       if (notifyParent) {
         onDragPreviewChange?.(null);
       }
@@ -213,7 +246,13 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   // Global pointercancel / pointerup safety guard so cancelled gestures never leave orphan HUDs
   useEffect(() => {
     const handleWindowPointerCancel = () => {
-      if (!gestureRef.current && !dragPreviewRef.current && !isPointerGestureActiveRef.current) {
+      const hasVel = Boolean(velGestureRef.current);
+      if (hasVel && velGestureRef.current) {
+        velGestureRef.current.cancelled = true;
+        velGestureRef.current = null;
+        setVelPreview(null);
+      }
+      if (!gestureRef.current && !dragPreviewRef.current && !isPointerGestureActiveRef.current && !rulerSelectionActiveRef.current) {
         return;
       }
       pointerCancelledRef.current = true;
@@ -223,7 +262,10 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     const handleWindowPointerUp = () => {
       isPointerGestureActiveRef.current = false;
       window.setTimeout(() => {
-        if (!isPointerGestureActiveRef.current && (dragPreviewRef.current || gestureRef.current)) {
+        if (
+          !isPointerGestureActiveRef.current &&
+          (dragPreviewRef.current || gestureRef.current || rulerSelectionActiveRef.current)
+        ) {
           clearTransientDrag(true);
         }
       }, 0);
@@ -244,7 +286,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     return map;
   }, [score.events]);
 
-  const issueEventIds = useMemo(() => {
+  const serverIssueEventIds = useMemo(() => {
     const set = new Set<string>();
     for (const issue of issues) {
       for (const id of issue.event_ids ?? []) {
@@ -253,6 +295,23 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     }
     return set;
   }, [issues]);
+
+  const liveHintCodesByEventId = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const hint of liveHints) {
+      for (const id of hint.event_ids ?? []) {
+        let codes = map.get(id);
+        if (!codes) {
+          codes = new Set<string>();
+          map.set(id, codes);
+        }
+        codes.add(hint.code);
+      }
+    }
+    return map;
+  }, [liveHints]);
+
+  const beatTicks = useMemo(() => computeMeasureBeatTicks(score.measures), [score.measures]);
 
   const scrollPlayheadIntoView = useCallback(
     (q: number, mode: "initial" | "follow-edge" | "manual-jump") => {
@@ -358,6 +417,77 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   const snapStep = 1 / Math.max(1, snapDen);
   const rollCanvasDuration = Math.max(durationQ + 4, 8);
 
+  // First-open vertical centering near first note pitch without moving viewport on routine edits
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!autoCenterKey || !vp) return;
+    if (lastAutoCenteredKeyRef.current === autoCenterKey) return;
+    lastAutoCenteredKeyRef.current = autoCenterKey;
+    if (score.events.length === 0) return;
+    const anchorMidi = score.events[0].midi;
+    const rowIdx = Math.max(0, maxPitch - anchorMidi);
+    const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const desiredTop = Math.max(0, Math.min(maxTop, rowIdx * ROW_HEIGHT_PX - vp.clientHeight * 0.4));
+    vp.scrollTo({ top: desiredTop, behavior: "auto" });
+  }, [autoCenterKey, score.events, maxPitch]);
+
+  // Cursor-anchored Ctrl+wheel zoom on the roll viewport (non-passive so browser page zoom is prevented)
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp || !onZoomPxPerQChange) return;
+    const handleNativeWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || anyModalOpen || anyPopoverOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const prevZoom = zoomRef.current;
+      const step = e.deltaY < 0 ? 4 : -4;
+      const nextZoom = Math.max(14, Math.min(64, prevZoom + step));
+      if (nextZoom === prevZoom) return;
+      const rect = vp.getBoundingClientRect();
+      const cursorGridX = Math.max(0, e.clientX - rect.left - KEYS_COL_WIDTH_PX);
+      pendingZoomScrollRef.current = computeAnchoredZoomScroll({
+        prevZoom,
+        nextZoom,
+        scrollLeft: vp.scrollLeft,
+        cursorGridX,
+      });
+      zoomRef.current = nextZoom;
+      onZoomPxPerQChange(nextZoom);
+    };
+    vp.addEventListener("wheel", handleNativeWheel, { passive: false });
+    return () => {
+      vp.removeEventListener("wheel", handleNativeWheel);
+    };
+  }, [anyModalOpen, anyPopoverOpen, onZoomPxPerQChange]);
+
+  useLayoutEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    if (pendingZoomScrollRef.current !== null) {
+      const targetLeft = pendingZoomScrollRef.current;
+      pendingZoomScrollRef.current = null;
+      const maxLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
+      const clampedLeft = Math.max(0, Math.min(maxLeft, targetLeft));
+      programmaticScrollRef.current = {
+        expectedLeft: clampedLeft,
+        untilMs: performance.now() + 200,
+      };
+      prevScrollLeftRef.current = clampedLeft;
+      vp.scrollLeft = clampedLeft;
+    }
+    if (velScrollRef.current) {
+      velScrollRef.current.scrollLeft = vp.scrollLeft;
+    }
+  }, [zoomPxPerQ, durationQ]);
+
+  const cancelActiveVelocityDrag = useCallback(() => {
+    if (!velGestureRef.current) return false;
+    velGestureRef.current.cancelled = true;
+    velGestureRef.current = null;
+    setVelPreview(null);
+    return true;
+  }, []);
+
   const clientPointToCell = (clientX: number, clientY: number): { midi: number; onsetQ: string; allowed: boolean } | null => {
     const gridEl = gridRef.current;
     if (!gridEl) return null;
@@ -374,12 +504,50 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   };
 
   const handleRollKeyDownCapture = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const targetEl = e.target instanceof HTMLElement ? e.target : null;
+    const targetRole = targetEl?.getAttribute("role")?.toLowerCase() ?? "";
+    if (targetRole === "tab" || targetRole === "menuitem") {
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (anyModalOpen || anyPopoverOpen) {
+        return;
+      }
+      const hasActiveDrag = Boolean(
+        isPointerGestureActiveRef.current ||
+          gestureRef.current ||
+          dragPreviewRef.current ||
+          rulerSelectionActiveRef.current ||
+          velGestureRef.current
+      );
+      if (hasActiveDrag) {
+        e.preventDefault();
+        e.stopPropagation();
+        pointerCancelledRef.current = true;
+        pointerDownPosRef.current = null;
+        cancelActiveVelocityDrag();
+        clearTransientDrag(true);
+        return;
+      }
+      if (effectiveSelectedIds.length > 0 && outerRef.current?.contains(targetEl)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (onSelectNotes) {
+          onSelectNotes([]);
+        } else {
+          onSelectNote(null);
+        }
+      }
+      return;
+    }
+
     if (
       (e.code === "Space" || e.key === " ") &&
       !e.ctrlKey &&
       !e.metaKey &&
       !e.altKey &&
-      isRollWorkspaceSpaceShortcutTarget(e.target, outerRef.current, anyModalOpen)
+      isRollWorkspaceSpaceShortcutTarget(e.target, outerRef.current, anyModalOpen || anyPopoverOpen)
     ) {
       e.preventDefault();
       e.stopPropagation();
@@ -441,15 +609,17 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
       }
       return;
     }
-    if (!readOnly && effectiveSelectedIds.length > 0) {
-      if (e.key === "ArrowLeft") {
+    if (!readOnly && effectiveSelectedIds.length > 0 && !mod) {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
         e.stopPropagation();
-        onNudgeSelection?.(-1, snapDen, 0);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        e.stopPropagation();
-        onNudgeSelection?.(1, snapDen, 0);
+        const dir = e.key === "ArrowLeft" ? -1 : 1;
+        const effDen = e.altKey ? snapDen * 2 : snapDen;
+        if (e.shiftKey) {
+          onResizeSelection?.(dir, effDen);
+        } else {
+          onNudgeSelection?.(dir, effDen, 0);
+        }
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         e.stopPropagation();
@@ -465,6 +635,9 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   const handleViewportScroll = () => {
     const vp = viewportRef.current;
     if (!vp) return;
+    if (velScrollRef.current && velScrollRef.current.scrollLeft !== vp.scrollLeft) {
+      velScrollRef.current.scrollLeft = vp.scrollLeft;
+    }
     const nextLeft = vp.scrollLeft;
     const deltaX = Math.abs(nextLeft - prevScrollLeftRef.current);
     prevScrollLeftRef.current = nextLeft;
@@ -481,6 +654,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   };
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || e.metaKey) return;
     if (!playingRef.current || !followRef.current) return;
     if (Math.abs(e.deltaX) > 0 || e.shiftKey) {
       programmaticScrollRef.current = null;
@@ -525,9 +699,32 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
               data-testid="timeline-ruler"
               aria-label="乐谱时间标尺"
               getAriaValueText={(q) => `第 ${q.toFixed(2)} 拍`}
-              onSelectionCommitted={
-                onChangeLoopRange ? (range) => onChangeLoopRange(range[0], range[1]) : undefined
-              }
+              onSelectionChange={(range, details) => {
+                if (!onChangeLoopRange) return;
+                if (details?.event?.type === "pointercancel" || pointerCancelledRef.current) {
+                  rulerSelectionActiveRef.current = false;
+                  setRulerSelectionPreview(null);
+                  return;
+                }
+                rulerSelectionActiveRef.current = true;
+                const s = Math.max(0, Math.min(durationQ, Math.min(range[0], range[1])));
+                const e = Math.max(0, Math.min(durationQ, Math.max(range[0], range[1])));
+                setRulerSelectionPreview({
+                  startQ: Math.round(s * snapDen) / snapDen,
+                  endQ: Math.round(e * snapDen) / snapDen,
+                });
+              }}
+              onSelectionCommitted={(range, details) => {
+                const cancelled = details?.event?.type === "pointercancel" || pointerCancelledRef.current;
+                rulerSelectionActiveRef.current = false;
+                pointerCancelledRef.current = false;
+                setRulerSelectionPreview(null);
+                if (cancelled || !onChangeLoopRange) return;
+                const normalized = normalizeRulerLoopSelection(range, durationQ, snapDen);
+                if (normalized) {
+                  onChangeLoopRange(normalized.startQ, normalized.endQ);
+                }
+              }}
             >
               {score.measures.map((m) => (
                 <Timeline.Mark
@@ -538,6 +735,30 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   <span>m{m.measure}</span>
                 </Timeline.Mark>
               ))}
+              {beatTicks.map((bt) => (
+                <div
+                  key={bt.key}
+                  className="roll-beat-mark"
+                  style={{ left: `calc(var(--timeline-unit) * ${bt.q})` }}
+                >
+                  {zoomPxPerQ >= 22 && <span className="roll-beat-label">{bt.label}</span>}
+                </div>
+              ))}
+              {rulerSelectionPreview && rulerSelectionPreview.endQ > rulerSelectionPreview.startQ && (
+                <div
+                  className="roll-ruler-loop-preview"
+                  data-testid="roll-ruler-loop-preview"
+                  style={{
+                    left: `calc(var(--timeline-unit) * ${rulerSelectionPreview.startQ})`,
+                    width: `calc(var(--timeline-unit) * ${rulerSelectionPreview.endQ - rulerSelectionPreview.startQ})`,
+                  }}
+                >
+                  <span className="roll-ruler-loop-preview-label">
+                    {formatBeatDecimal(rulerSelectionPreview.startQ)} –{" "}
+                    {formatBeatDecimal(rulerSelectionPreview.endQ)}
+                  </span>
+                </div>
+              )}
               {loopRange?.enabled && loopRange.endQ > loopRange.startQ && (
                 <div
                   className="roll-ruler-loop-band"
@@ -567,8 +788,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                 }
               }}
               onValueChange={(nextNotes, details) => {
-                if (readOnly) return;
-                pointerCancelledRef.current = false;
+                if (readOnly || pointerCancelledRef.current) return;
                 setDraftNotes(nextNotes);
                 if (
                   details?.edit === "move" ||
@@ -744,6 +964,17 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   />
                 ))}
 
+                {zoomPxPerQ >= 18 &&
+                  beatTicks.map((bt) => (
+                    <div
+                      key={`line-${bt.key}`}
+                      className="roll-beatline"
+                      style={{
+                        left: `calc(var(--timeline-unit) * ${bt.q})`,
+                      }}
+                    />
+                  ))}
+
                 <div
                   className="roll-score-end-curtain"
                   data-testid="roll-score-end-marker"
@@ -751,6 +982,16 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                     left: `calc(var(--timeline-unit) * ${durationQ})`,
                   }}
                 />
+
+                {rulerSelectionPreview && rulerSelectionPreview.endQ > rulerSelectionPreview.startQ && (
+                  <div
+                    className="roll-loop-preview-region"
+                    style={{
+                      left: `calc(var(--timeline-unit) * ${rulerSelectionPreview.startQ})`,
+                      width: `calc(var(--timeline-unit) * ${rulerSelectionPreview.endQ - rulerSelectionPreview.startQ})`,
+                    }}
+                  />
+                )}
 
                 {loopRange?.enabled && loopRange.endQ > loopRange.startQ && (
                   <div
@@ -857,9 +1098,15 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   {(note) => {
                     const idStr = String(note.id);
                     const wire = eventMap.get(idStr);
-                    const hasIssue = issueEventIds.has(idStr);
+                    const hasServerIssue = serverIssueEventIds.has(idStr);
+                    const liveCodes = liveHintCodesByEventId.get(idStr);
+                    const hasLiveOor = Boolean(liveCodes?.has("pitch_not_in_profile"));
+                    const hasLiveGap = Boolean(liveCodes?.has("repeat_gap") || liveCodes?.has("duplicate_strike"));
+                    const hasAnyIssue = hasServerIssue || hasLiveOor || hasLiveGap;
                     const isSelected = selectedIdSet.has(idStr);
                     const outOfPreset = !allowedSet.has(note.pitch);
+                    const isOorVisual = (outOfPreset && !readOnly) || hasLiveOor;
+                    const isGapVisual = !isOorVisual && hasLiveGap;
                     const isDraggingThis = Boolean(
                       dragPreview &&
                         (dragPreview.anchorId === idStr || dragPreview.ghosts.some((g) => g.id === idStr))
@@ -875,24 +1122,47 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         : wire?.role === "melody"
                           ? "roll-note--melody"
                           : "roll-note--source";
+                    const effVelocity =
+                      velPreview && velPreview.id === idStr
+                        ? velPreview.velocity
+                        : (wire?.velocity ?? Math.round((note.velocity ?? 0.78) * 127));
+                    const renderedWidthPx = note.length * zoomPxPerQ;
+                    const isNarrowNote = renderedWidthPx < 28;
+                    const pitchLabel = midiToName(note.pitch);
+                    const statusSuffix = isOorVisual
+                      ? " · 机芯不支持（导出将拦截）"
+                      : isGapVisual
+                        ? " · 同音重复或间隔 <1q"
+                        : hasServerIssue
+                          ? " · 规则错误"
+                          : "";
+                    const fullTitle = `${pitchLabel} · 起音 ${wire?.onset_q ?? formatBeatDecimal(note.start)}q · 时值 ${wire?.duration_q ?? formatBeatDecimal(note.length)}q · 力度 ${effVelocity}${statusSuffix}`;
                     return (
                       <PianoRoll.Note
                         key={idStr}
                         note={note}
+                        title={fullTitle}
+                        style={{
+                          ["--note-vel-opacity" as string]: (0.62 + 0.38 * (effVelocity / 127)).toFixed(3),
+                        }}
                         data-note-id={idStr}
                         data-testid={`roll-note-${idStr}`}
                         data-pitch={note.pitch}
                         data-onset-q={wire?.onset_q ?? String(note.start)}
                         data-duration-q={wire?.duration_q ?? String(note.length)}
+                        data-velocity={effVelocity}
                         data-selected={isSelected ? "true" : "false"}
-                        data-has-issue={hasIssue ? "true" : "false"}
+                        data-has-issue={hasAnyIssue ? "true" : "false"}
+                        data-hint-codes={liveCodes ? Array.from(liveCodes).join(",") : ""}
                         data-role={wire?.role ?? "source"}
                         className={[
                           "roll-note",
                           roleClass,
                           isSelected ? "roll-note--selected" : "",
-                          hasIssue ? "roll-note--issue" : "",
-                          outOfPreset && !readOnly ? "roll-note--out-of-range" : "",
+                          hasServerIssue && !isOorVisual && !isGapVisual ? "roll-note--issue" : "",
+                          isGapVisual ? "roll-note--hint-gap" : "",
+                          isOorVisual ? "roll-note--out-of-range" : "",
+                          isNarrowNote ? "roll-note--narrow" : "",
                           dragClass,
                         ]
                           .filter(Boolean)
@@ -910,8 +1180,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         }}
                       >
                         <span className="roll-note-label">
-                          {hasIssue ? "⚠ " : ""}
-                          {midiToName(note.pitch)}
+                          {isOorVisual ? "⚠ " : isGapVisual ? "◆ " : hasServerIssue ? "⚠ " : ""}
+                          {isNarrowNote && hasAnyIssue ? "" : pitchLabel}
                         </span>
                         {!readOnly && (
                           <PianoRoll.NoteHandle
@@ -932,6 +1202,136 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
           </div>
         </Timeline.Viewport>
       </Timeline.Root>
+
+      <div
+        className={`roll-velocity-lane ${velocityCollapsed ? "roll-velocity-lane--collapsed" : ""}`}
+        data-testid="velocity-lane"
+      >
+        <div className="roll-vel-header" style={{ width: `${KEYS_COL_WIDTH_PX}px` }}>
+          <button
+            type="button"
+            className="roll-vel-collapse-btn"
+            data-testid="toggle-velocity-lane-btn"
+            aria-expanded={!velocityCollapsed}
+            title={velocityCollapsed ? "展开力度条" : "收起力度条"}
+            onClick={() => setVelocityCollapsed((v) => !v)}
+          >
+            {velocityCollapsed ? "力度 ▴" : "力度 ▾"}
+          </button>
+        </div>
+        {!velocityCollapsed && (
+          <div className="roll-vel-scroll" ref={velScrollRef}>
+            <div
+              className="roll-vel-track"
+              ref={velTrackRef}
+              style={{ width: `${rollCanvasDuration * zoomPxPerQ}px` }}
+            >
+              {velPreview && (
+                <div
+                  className="roll-vel-hud tabular-num"
+                  data-testid="vel-drag-hud"
+                  style={{
+                    left: `${
+                      Math.max(
+                        4,
+                        fractionToNumber(parseFraction(eventMap.get(velPreview.id)?.onset_q ?? "0")) *
+                          zoomPxPerQ
+                      )
+                    }px`,
+                  }}
+                >
+                  {midiToName(velPreview.midi)} · 力度 {velPreview.velocity}
+                </div>
+              )}
+              {baseRollNotes.map((rn) => {
+                const idStr = String(rn.id);
+                const wire = eventMap.get(idStr);
+                const origVel = wire?.velocity ?? Math.round((rn.velocity ?? 0.78) * 127);
+                const effVel = velPreview && velPreview.id === idStr ? velPreview.velocity : origVel;
+                const isSel = selectedIdSet.has(idStr);
+                const roleClass =
+                  wire?.role === "accompaniment"
+                    ? "roll-vel-bar--accomp"
+                    : wire?.role === "melody"
+                      ? "roll-vel-bar--melody"
+                      : "roll-vel-bar--source";
+                return (
+                  <div
+                    key={`vel-${idStr}`}
+                    data-testid={`vel-bar-${idStr}`}
+                    data-velocity={effVel}
+                    title={`${midiToName(rn.pitch)} · 力度 ${effVel}`}
+                    className={`roll-vel-bar ${roleClass} ${isSel ? "roll-vel-bar--selected" : ""}`}
+                    style={{
+                      left: `${rn.start * zoomPxPerQ}px`,
+                      height: `${Math.round(8 + (effVel / 127) * 44)}px`,
+                    }}
+                    onPointerDown={(e) => {
+                      if (readOnly || e.button !== 0 || !velTrackRef.current) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      outerRef.current?.focus({ preventScroll: true });
+                      if (onSelectNotes) {
+                        onSelectNotes([idStr]);
+                      } else {
+                        onSelectNote(idStr);
+                      }
+                      const trackEl = velTrackRef.current;
+                      const calcVel = (clientY: number): number => {
+                        const rect = trackEl.getBoundingClientRect();
+                        const ratio = Math.max(0, Math.min(1, (rect.bottom - 4 - clientY) / Math.max(16, rect.height - 8)));
+                        return Math.max(1, Math.min(127, Math.round(1 + ratio * 126)));
+                      };
+                      const initVel = calcVel(e.clientY);
+                      velGestureRef.current = {
+                        id: idStr,
+                        midi: rn.pitch,
+                        origVelocity: origVel,
+                        currentVelocity: initVel,
+                        cancelled: false,
+                      };
+                      setVelPreview({ id: idStr, midi: rn.pitch, velocity: initVel });
+                      const onWinMove = (mv: PointerEvent) => {
+                        const g = velGestureRef.current;
+                        if (!g || g.cancelled) return;
+                        const v = calcVel(mv.clientY);
+                        g.currentVelocity = v;
+                        setVelPreview({ id: g.id, midi: g.midi, velocity: v });
+                      };
+                      const cleanup = () => {
+                        window.removeEventListener("pointermove", onWinMove);
+                        window.removeEventListener("pointerup", onWinUp);
+                        window.removeEventListener("pointercancel", onWinCancel);
+                      };
+                      const onWinUp = () => {
+                        cleanup();
+                        const g = velGestureRef.current;
+                        velGestureRef.current = null;
+                        setVelPreview(null);
+                        if (!g || g.cancelled) return;
+                        if (g.currentVelocity !== g.origVelocity) {
+                          onCommitNoteVelocities?.([{ id: g.id, velocity: g.currentVelocity }]);
+                        }
+                      };
+                      const onWinCancel = () => {
+                        cleanup();
+                        if (velGestureRef.current) {
+                          velGestureRef.current.cancelled = true;
+                          velGestureRef.current = null;
+                        }
+                        setVelPreview(null);
+                      };
+                      window.addEventListener("pointermove", onWinMove);
+                      window.addEventListener("pointerup", onWinUp, { once: true });
+                      window.addEventListener("pointercancel", onWinCancel, { once: true });
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

@@ -20,7 +20,7 @@ interface NoteInspectorPanelProps {
   onChangeOnsetDraft: (val: string) => void;
   onEditNote: (
     eventId: string,
-    patch: { midi?: number; onset_q?: string; duration_q?: string }
+    patch: { midi?: number; onset_q?: string; duration_q?: string; velocity?: number }
   ) => void;
   onInvalidOnsetExpr: (raw: string) => void;
 }
@@ -73,7 +73,29 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
               <span className="metric-label">时值</span>
               <strong className="metric-val">{selectedEvent.duration_q}q</strong>
             </div>
+            <div className="metric-chip metric-chip--span2">
+              <span className="metric-label">力度</span>
+              <strong className="metric-val" data-testid="inspector-velocity-val">
+                {selectedEvent.velocity ?? 90}
+              </strong>
+            </div>
           </div>
+
+          {!isReadOnlyView && (
+            <label className="inspector-vel-row">
+              <span>力度 (1–127)</span>
+              <input
+                type="range"
+                min={1}
+                max={127}
+                step={1}
+                value={selectedEvent.velocity ?? 90}
+                data-testid="inspector-velocity-slider"
+                aria-label="音符力度"
+                onChange={(e) => onEditNote(selectedEvent.id, { velocity: Number(e.target.value) })}
+              />
+            </label>
+          )}
 
           {dragPreview && (
             <div

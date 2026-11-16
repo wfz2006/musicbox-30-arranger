@@ -3,6 +3,7 @@ import type { IssueWire, WorkbenchRevisionState } from "./score";
 
 interface RuleAndExportPanelProps {
   targetRevision: WorkbenchRevisionState | null;
+  liveHints: readonly IssueWire[];
   arrangeSelection: {
     transpose: number;
     timeScale: string;
@@ -13,6 +14,7 @@ interface RuleAndExportPanelProps {
 
 export const RuleAndExportPanel: React.FC<RuleAndExportPanelProps> = ({
   targetRevision,
+  liveHints,
   arrangeSelection,
   onJumpToIssue,
 }) => {
@@ -40,18 +42,54 @@ export const RuleAndExportPanel: React.FC<RuleAndExportPanelProps> = ({
               </div>
             )}
 
+            <div className="live-hints-block">
+              <div className="live-hints-head">
+                <strong>编辑提示（实时）</strong>
+                <span className={`count-pill ${liveHints.length > 0 ? "count-pill--warn" : ""}`}>
+                  {liveHints.length === 0 ? "无提醒" : `${liveHints.length} 项`}
+                </span>
+              </div>
+              <div data-testid="live-hints-list" className="issues-list">
+                {liveHints.length === 0 ? (
+                  <div className="muted-copy">当前全谱音高、同音间隔 ≥1q 与速度均无实时提醒（非正式导出通过）。</div>
+                ) : (
+                  liveHints.map((hint, idx) => (
+                    <button
+                      type="button"
+                      key={`live-${hint.code}-${idx}`}
+                      data-testid="live-hint-item"
+                      data-issue-code={hint.code}
+                      className={`issue-card ${hint.code === "pitch_not_in_profile" ? "issue-card--oor" : "issue-card--gap"}`}
+                      onClick={() => onJumpToIssue(hint)}
+                    >
+                      <div className="issue-code">
+                        {hint.code === "pitch_not_in_profile" ? "⚠" : "◆"} [{hint.code}] {hint.pitch ?? ""}{" "}
+                        {hint.onset_q ? `@ ${hint.onset_q}q` : ""}
+                      </div>
+                      <div className="issue-msg">{hint.message}</div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+
             {targetRevision.validation.status === "stale" && (
               <div className="stale-box">
-                曲谱已修改，旧校验已失效；请点击「校验规则」或直接导出前重校。
+                导出校验待刷新：曲谱已修改，旧结果已失效；请点击「校验规则」或直接导出前重校。
               </div>
             )}
 
+            <div className="live-hints-head">
+              <strong>导出校验（服务器权威）</strong>
+            </div>
             <div data-testid="rule-issues-list" className="issues-list">
               {targetRevision.validation.issues.length === 0 ? (
                 <div className="muted-copy">
                   {targetRevision.validation.status === "pass"
-                    ? "全部满足 30 音、BPM 100–220 与同音 ≥1q 约束。"
-                    : "暂无问题列表。"}
+                    ? "服务器校验通过：全部满足 30 音、BPM 100–220 与同音 ≥1q 约束。"
+                    : targetRevision.validation.status === "stale"
+                      ? "尚未对当前最新改动运行服务器校验。"
+                      : "暂无问题列表。"}
                 </div>
               ) : (
                 targetRevision.validation.issues.map((issue, i) => (

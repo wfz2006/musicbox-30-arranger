@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { newScore, type ScoreWire } from "./score";
 import {
+  computeAnchoredZoomScroll,
   computeDragPreviewInfo,
+  computeMeasureBeatTicks,
   formatBeatDecimal,
   isRollWorkspaceSpaceShortcutTarget,
+  normalizeRulerLoopSelection,
   resolveDurationClampTarget,
   resolveModalCycleFocusTarget,
   resolveOctaveAdjustmentTarget,
@@ -237,5 +240,57 @@ describe("workbenchHelpers", () => {
     expect(resolveModalCycleFocusTarget(controls, outside, true)).toBe(c);
     expect(resolveModalCycleFocusTarget(controls, null, false)).toBe(a);
     expect(resolveModalCycleFocusTarget([], null, false)).toBeNull();
+  });
+
+  it("computes fractional beat ticks, anchored zoom scroll, and valid non-empty ruler loop ranges", () => {
+    // 3/4 measure starting at 0q has nominal 3q -> beat ticks at 1q and 2q (omitting bar start 0q)
+    // followed by 6/8 measure starting at 3q (nominal 3q, beat_type=8 -> 1/2q subdivisions, omitting 3q)
+    const ticks = computeMeasureBeatTicks([
+      {
+        measure_index: 0,
+        measure: "1",
+        start_q: "0",
+        end_q: "3",
+        length_q: "3",
+        nominal_q: "3",
+        beats: 3,
+        beat_type: 4,
+        implicit: false,
+      },
+      {
+        measure_index: 1,
+        measure: "2",
+        start_q: "3",
+        end_q: "6",
+        length_q: "3",
+        nominal_q: "3",
+        beats: 6,
+        beat_type: 8,
+        implicit: false,
+      },
+    ]);
+    expect(ticks.map((t) => `${t.q}:${t.label}`)).toEqual([
+      "1:2",
+      "2:3",
+      "3.5:2",
+      "4:3",
+      "4.5:4",
+      "5:5",
+      "5.5:6",
+    ]);
+
+    // Cursor at 200px into grid, scrollLeft=100px, old zoom=40 -> q=(100+200)/40=7.5q -> new zoom=48 -> scrollLeft=7.5*48-200=160
+    const nextScroll = computeAnchoredZoomScroll({
+      prevZoom: 40,
+      nextZoom: 48,
+      scrollLeft: 100,
+      cursorGridX: 200,
+    });
+    expect(nextScroll).toBe(160);
+
+    // Ruler loop range rejects empty / reversed single click and snaps/clamps valid selections
+    expect(normalizeRulerLoopSelection([4, 4], 16, 4)).toBeNull();
+    expect(normalizeRulerLoopSelection([-1, 0], 16, 4)).toBeNull();
+    expect(normalizeRulerLoopSelection([6, 2], 16, 4)).toEqual({ startQ: 2, endQ: 6 });
   });
 });

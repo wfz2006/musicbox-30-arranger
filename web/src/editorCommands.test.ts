@@ -9,6 +9,8 @@ import {
   moveNotesOnScore,
   pasteClipboardOnScore,
   redoEditor,
+  resizeNotesOnScore,
+  setNotesVelocityOnScore,
   setSingleTempoBpmCommand,
   undoEditor,
 } from "./editorCommands";
@@ -148,5 +150,51 @@ describe("manual composition editor commands & undo/redo history", () => {
 
     session = setSingleTempoBpmCommand(session, "144").session;
     expect(session.present!.score.tempos[0].quarter_bpm).toBe("144");
+  });
+
+  it("resizes selected notes by exact deltaQ, clamps safely, and updates velocities 1-127 with single undo", () => {
+    let session = createEditorSession(createRevisionState(newScore()));
+    session = applyScoreMutationCommand(session, (sc) => {
+      const r1 = insertNoteOnScore(sc, {
+        midi: 72,
+        onsetQ: parseFraction("0"),
+        durationQ: parseFraction("1/2"),
+        allowedPitches: ALLOWED_30,
+      });
+      return r1?.score ?? null;
+    }).session;
+    const noteId = session.present!.score.events[0].id;
+
+    // Resize +1/4q -> 3/4q; undo restores 1/2q
+    session = applyScoreMutationCommand(session, (sc) =>
+      resizeNotesOnScore(sc, [noteId], parseFraction("1/4"))
+    ).session;
+    expect(session.present!.score.events[0].duration_q).toBe("3/4");
+
+    session = undoEditor(session).session;
+    expect(session.present!.score.events[0].duration_q).toBe("1/2");
+
+    // Shrinking past minimum stops at minimum step (1/4q on 1/4q floor, or returns null when already at floor)
+    session = applyScoreMutationCommand(session, (sc) =>
+      resizeNotesOnScore(sc, [noteId], parseFraction("-1/4"), parseFraction("1/4"))
+    ).session;
+    expect(session.present!.score.events[0].duration_q).toBe("1/4");
+    expect(
+      resizeNotesOnScore(session.present!.score, [noteId], parseFraction("-1/4"), parseFraction("1/4"))
+    ).toBeNull();
+
+    // Update velocity clamped into 1..127 and reversible in 1 undo
+    session = applyScoreMutationCommand(session, (sc) =>
+      setNotesVelocityOnScore(sc, [{ id: noteId, velocity: 150 }])
+    ).session;
+    expect(session.present!.score.events[0].velocity).toBe(127);
+
+    session = applyScoreMutationCommand(session, (sc) =>
+      setNotesVelocityOnScore(sc, [{ id: noteId, velocity: 0 }])
+    ).session;
+    expect(session.present!.score.events[0].velocity).toBe(1);
+
+    session = undoEditor(session).session;
+    expect(session.present!.score.events[0].velocity).toBe(127);
   });
 });

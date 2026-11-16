@@ -790,7 +790,7 @@ export function maxEventsEndQ(events: readonly NoteEventWire[]): FractionVal {
 export function applyScoreEdit(
   state: WorkbenchRevisionState,
   eventId: string,
-  patch: { midi?: number; onset_q?: string; duration_q?: string }
+  patch: { midi?: number; onset_q?: string; duration_q?: string; velocity?: number }
 ): WorkbenchRevisionState {
   let changed = false;
   const nextEvents = state.score.events.map((ev) => {
@@ -803,7 +803,17 @@ export function applyScoreEdit(
       cmpFraction(rawDur, { n: 0n, d: 1n }) <= 0 ? parseFraction(ev.duration_q) : rawDur;
     const nextOnsetStr = formatFraction(clampedOnset);
     const nextDurStr = formatFraction(clampedDur);
-    if (nextMidi !== ev.midi || nextOnsetStr !== ev.onset_q || nextDurStr !== ev.duration_q) {
+    const prevVel = ev.velocity !== null && ev.velocity !== undefined ? ev.velocity : 90;
+    const nextVel =
+      patch.velocity !== undefined && Number.isFinite(patch.velocity)
+        ? Math.max(1, Math.min(127, Math.round(patch.velocity)))
+        : ev.velocity;
+    if (
+      nextMidi !== ev.midi ||
+      nextOnsetStr !== ev.onset_q ||
+      nextDurStr !== ev.duration_q ||
+      (patch.velocity !== undefined && nextVel !== prevVel)
+    ) {
       changed = true;
     }
     return {
@@ -811,6 +821,7 @@ export function applyScoreEdit(
       midi: nextMidi,
       onset_q: nextOnsetStr,
       duration_q: nextDurStr,
+      ...(patch.velocity !== undefined ? { velocity: nextVel } : {}),
     };
   });
 
