@@ -1,0 +1,230 @@
+import * as Tone from "tone";
+
+export type AuditionTimbre = "music_box" | "music_box_warm" | "piano" | "glockenspiel";
+
+export interface TimbrePresetInfo {
+  id: AuditionTimbre;
+  label: string;
+  description: string;
+}
+
+export const AUDITION_TIMBRES: readonly TimbrePresetInfo[] = [
+  {
+    id: "music_box",
+    label: "清亮八音盒",
+    description: "短拨齿清晰起音、高频泛音干脆收敛，和弦与快速重复分明（默认）",
+  },
+  {
+    id: "music_box_warm",
+    label: "柔和八音盒",
+    description: "略圆润拨齿起音与木质箱体共鸣，适合长时间试听",
+  },
+  {
+    id: "piano",
+    label: "钢琴",
+    description: "全音域均衡琴声对照，适于对比原谱与和声",
+  },
+  {
+    id: "glockenspiel",
+    label: "钟琴",
+    description: "明亮金属敲击音色，已平整高音区尖刺与响度",
+  },
+] as const;
+
+const TIMBRE_ID_SET = new Set<string>(AUDITION_TIMBRES.map((t) => t.id));
+
+export function normalizeAuditionTimbre(
+  raw: unknown,
+  fallback: AuditionTimbre = "music_box"
+): AuditionTimbre {
+  if (typeof raw === "string" && TIMBRE_ID_SET.has(raw)) {
+    return raw as AuditionTimbre;
+  }
+  return fallback;
+}
+
+export interface AuditionVoice {
+  readonly timbre: AuditionTimbre;
+  trigger(midi: number, durationSec: number, at: number, velocity: number): void;
+  releaseAll(): void;
+  dispose(): void;
+}
+
+/**
+ * Computes effective linear gain factor in (0, 1] combining expressive MIDI velocity
+ * scaling and per-timbre register balance (warming F3..G4 tines and taming C6..A6 peaks).
+ */
+export function computeEffectiveVoiceVelocity(
+  midi: number,
+  rawVelocity: number,
+  timbre: AuditionTimbre
+): number {
+  const safeVel = Number.isFinite(rawVelocity) ? Math.max(0.05, Math.min(1, rawVelocity)) : 0.75;
+  const velCurveExp =
+    timbre === "piano"
+      ? 1.45
+      : timbre === "music_box"
+        ? 1.35
+        : timbre === "music_box_warm"
+          ? 1.3
+          : 1.25;
+  const shapedVel = Math.pow(safeVel, velCurveExp);
+
+  // Subtle register loudness trim across F3 (53) .. A6 (93)
+  let registerFactor = 1.0;
+  if (timbre === "music_box" || timbre === "music_box_warm") {
+    if (midi <= 67) {
+      registerFactor = 1.06;
+    } else if (midi >= 80) {
+      registerFactor = Math.max(0.72, 1.0 - (midi - 79) * 0.02);
+    }
+  } else if (timbre === "glockenspiel") {
+    if (midi <= 67) {
+      registerFactor = 1.0;
+    } else if (midi >= 78) {
+      registerFactor = Math.max(0.68, 1.0 - (midi - 77) * 0.021);
+    }
+  } else {
+    // piano balanced across range
+    if (midi >= 84) {
+      registerFactor = Math.max(0.78, 1.0 - (midi - 83) * 0.018);
+    }
+  }
+
+  return Math.max(0.04, Math.min(1, shapedVel * registerFactor));
+}
+
+function clampDurationForTimbre(timbre: AuditionTimbre, rawSec: number): number {
+  const safeSec = Number.isFinite(rawSec) ? Math.max(0.06, rawSec) : 0.3;
+  if (timbre === "music_box") {
+    return Math.min(Math.max(safeSec, 0.12), 0.58);
+  }
+  if (timbre === "music_box_warm") {
+    return Math.min(Math.max(safeSec, 0.14), 0.68);
+  }
+  if (timbre === "glockenspiel") {
+    return Math.min(Math.max(safeSec, 0.12), 0.46);
+  }
+  return Math.max(safeSec, 0.08);
+}
+
+function safeDisconnectDispose(node: { disconnect?: () => void; dispose?: () => void } | null | undefined): void {
+  if (!node) return;
+  try {
+    node.disconnect?.();
+    node.dispose?.();
+  } catch {
+    // Ignore teardown errors during rapid switches
+  }
+}
+
+/**
+ * Shared local Tone.js voice factory used identically by both timeline playback
+ * and keyboard/note preview, and reproducible in WebAudio offline captures.
+ */
+export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode): AuditionVoice {
+  const normalized = normalizeAuditionTimbre(timbre);
+  const ownedNodes: Array<{ disconnect?: () => void; dispose?: () => void }> = [];
+
+  let synth: Tone.PolySynth;
+
+  if (normalized === "music_box_warm") {
+    const voiceGain = new Tone.Gain(0.78).connect(output);
+    const bodyPeak = new Tone.Filter({
+      type: "peaking",
+      frequency: 520,
+      Q: 0.85,
+      gain: 2.8,
+    }).connect(voiceGain);
+    const warmLp = new Tone.Filter(1650, "lowpass").connect(bodyPeak);
+    const subHp = new Tone.Filter(90, "highpass").connect(warmLp);
+    synth = new Tone.PolySynth(Tone.FMSynth, {
+      harmonicity: 2.0,
+      modulationIndex: 1.5,
+      oscillator: { type: "sine" },
+      modulation: { type: "sine" },
+      envelope: { attack: 0.009, decay: 0.90, sustain: 0.0, release: 0.44 },
+      modulationEnvelope: { attack: 0.004, decay: 0.045, sustain: 0.0, release: 0.03 },
+    }).connect(subHp);
+    synth.maxPolyphony = 24;
+    ownedNodes.push(synth, subHp, warmLp, bodyPeak, voiceGain);
+  } else if (normalized === "piano") {
+    const voiceGain = new Tone.Gain(0.92).connect(output);
+    const warmBody = new Tone.Filter({
+      type: "peaking",
+      frequency: 440,
+      Q: 0.8,
+      gain: 1.8,
+    }).connect(voiceGain);
+    const damperLp = new Tone.Filter(2600, "lowpass").connect(warmBody);
+    const rumbleHp = new Tone.Filter(75, "highpass").connect(damperLp);
+    synth = new Tone.PolySynth(Tone.FMSynth, {
+      harmonicity: 1.0,
+      modulationIndex: 1.5,
+      oscillator: { type: "triangle" },
+      modulation: { type: "sine" },
+      envelope: { attack: 0.005, decay: 0.65, sustain: 0.24, release: 0.68 },
+      modulationEnvelope: { attack: 0.002, decay: 0.14, sustain: 0.04, release: 0.2 },
+    }).connect(rumbleHp);
+    synth.maxPolyphony = 24;
+    ownedNodes.push(synth, rumbleHp, damperLp, warmBody, voiceGain);
+  } else if (normalized === "glockenspiel") {
+    const voiceGain = new Tone.Gain(1.12).connect(output);
+    const trebleLp = new Tone.Filter(6200, "lowpass").connect(voiceGain);
+    const bodyHp = new Tone.Filter(260, "highpass").connect(trebleLp);
+    synth = new Tone.PolySynth(Tone.FMSynth, {
+      harmonicity: 5.2,
+      modulationIndex: 7.2,
+      oscillator: { type: "sine" },
+      modulation: { type: "sine" },
+      envelope: { attack: 0.001, decay: 0.56, sustain: 0.03, release: 0.54 },
+      modulationEnvelope: { attack: 0.001, decay: 0.055, sustain: 0.0, release: 0.04 },
+    }).connect(bodyHp);
+    synth.maxPolyphony = 24;
+    ownedNodes.push(synth, bodyHp, trebleLp, voiceGain);
+  } else {
+    // music_box (bright default): sharp short comb pluck + decaying metallic bite + air cap
+    const voiceGain = new Tone.Gain(1.06).connect(output);
+    const tinePeak = new Tone.Filter({
+      type: "peaking",
+      frequency: 2800,
+      Q: 1.0,
+      gain: 3.8,
+    }).connect(voiceGain);
+    const airLp = new Tone.Filter(7200, "lowpass").connect(tinePeak);
+    const subHp = new Tone.Filter(120, "highpass").connect(airLp);
+    synth = new Tone.PolySynth(Tone.FMSynth, {
+      harmonicity: 3.5,
+      modulationIndex: 7.5,
+      oscillator: { type: "sine" },
+      modulation: { type: "triangle" },
+      envelope: { attack: 0.0012, decay: 0.80, sustain: 0.0, release: 0.30 },
+      modulationEnvelope: { attack: 0.001, decay: 0.055, sustain: 0.015, release: 0.03 },
+    }).connect(subHp);
+    synth.maxPolyphony = 24;
+    ownedNodes.push(synth, subHp, airLp, tinePeak, voiceGain);
+  }
+
+  return {
+    timbre: normalized,
+    trigger(midi: number, durationSec: number, at: number, velocity: number) {
+      const freq = Tone.Frequency(midi, "midi").toFrequency();
+      const effDur = clampDurationForTimbre(normalized, durationSec);
+      const effVel = computeEffectiveVoiceVelocity(midi, velocity, normalized);
+      synth.triggerAttackRelease(freq, effDur, at, effVel);
+    },
+    releaseAll() {
+      try {
+        synth.releaseAll();
+      } catch {
+        // Ignore release errors when context is closing
+      }
+    },
+    dispose() {
+      this.releaseAll();
+      for (const node of ownedNodes) {
+        safeDisconnectDispose(node);
+      }
+    },
+  };
+}

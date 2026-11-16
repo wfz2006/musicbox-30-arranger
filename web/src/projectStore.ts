@@ -1,4 +1,4 @@
-import { clampVolume, type AuditionTimbre } from "./playback";
+import { clampVolume, normalizeAuditionTimbre, type AuditionTimbre } from "./playback";
 import { cmpFraction, parseFraction, type ScoreWire } from "./score";
 
 export interface PreviewSettingsV1 {
@@ -87,7 +87,6 @@ const DB_NAME = "musicbox_workbench_v1";
 const STORE_NAME = "projects";
 const RECENT_KEY = "recent_project";
 
-const ALLOWED_TIMBRES = new Set<AuditionTimbre>(["music_box", "piano", "glockenspiel"]);
 const FORBIDDEN_PATH_KEYS = new Set([
   "source_path",
   "local_path",
@@ -206,8 +205,7 @@ function assertValidScoreWire(raw: unknown, label: string): ScoreWire {
 
 function normalizePreviewSettings(raw: unknown): PreviewSettingsV1 {
   const src = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const timbreRaw = src.timbre as AuditionTimbre;
-  const timbre: AuditionTimbre = ALLOWED_TIMBRES.has(timbreRaw) ? timbreRaw : "music_box";
+  const timbre = normalizeAuditionTimbre(src.timbre, "music_box");
   const volume = typeof src.volume === "number" ? clampVolume(src.volume) : 0.75;
   const loopEnabled = Boolean(src.loopEnabled);
   const loopStartQ =

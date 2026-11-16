@@ -8,8 +8,15 @@ import {
   type ScoreWire,
   type TempoEventWire,
 } from "./score";
+import {
+  AUDITION_TIMBRES,
+  createVoice,
+  normalizeAuditionTimbre,
+  type AuditionTimbre,
+  type AuditionVoice,
+} from "./timbres";
 
-export type AuditionTimbre = "music_box" | "piano" | "glockenspiel";
+export { AUDITION_TIMBRES, createVoice, normalizeAuditionTimbre, type AuditionTimbre, type AuditionVoice };
 export type AuditionRoleFilter = "all" | "melody" | "accompaniment";
 
 export function filterScoreEventsForAudition(
@@ -71,11 +78,6 @@ export interface WorkbenchPlayerCallbacks {
   onPositionQuarter: (q: number, sec: number) => void;
   onPlayingChange: (playing: boolean) => void;
   onSignalStats: (stats: AudioSignalStats) => void;
-}
-
-interface ActiveSynthNodes {
-  synth: Tone.PolySynth;
-  effect: Tone.ToneAudioNode | null;
 }
 
 export function clampVolume(vol: number): number {
@@ -154,12 +156,14 @@ export class WorkbenchPlayer {
   private loopEndQ = 4;
 
   private masterGain: Tone.Gain | null = null;
+  private limiter: Tone.Limiter | null = null;
   private analyser: Tone.Analyser | null = null;
-  private synthNodes: ActiveSynthNodes | null = null;
+  private voice: AuditionVoice | null = null;
   private part: Tone.Part | null = null;
   private stopEventId: number | null = null;
   private rafId: number | null = null;
   private previewProbeTimer: number | null = null;
+  private previewToken = 0;
 
   private currentScore: ScoreWire | null = null;
   private playOriginSec = 0;
@@ -219,73 +223,36 @@ export class WorkbenchPlayer {
     if (ctx.state !== "running") {
       await ctx.resume();
     }
-    if (!this.masterGain || !this.analyser) {
+    if (!this.masterGain || !this.limiter || !this.analyser) {
       this.masterGain = new Tone.Gain(volumeToLinearGain(this.volume));
+      this.limiter = new Tone.Limiter(-1.5);
       this.analyser = new Tone.Analyser("waveform", 256);
-      this.masterGain.connect(this.analyser);
+      this.masterGain.connect(this.limiter);
+      this.limiter.connect(this.analyser);
       this.analyser.toDestination();
     }
-    if (!this.synthNodes) {
-      this.synthNodes = this.buildSynthForTimbre(this.timbre);
+    if (!this.voice || this.voice.timbre !== this.timbre) {
+      this.disposeVoice();
+      this.voice = createVoice(this.timbre, this.masterGain);
     }
   }
 
-  private buildSynthForTimbre(kind: AuditionTimbre): ActiveSynthNodes {
-    if (!this.masterGain) {
-      throw new Error("Audio gain graph not initialized.");
+  private disposeVoice(): void {
+    if (!this.voice) return;
+    try {
+      this.voice.dispose();
+    } catch {
+      // Ignore cleanup errors during rapid switches
     }
-    if (kind === "piano") {
-      const filter = new Tone.Filter(2400, "lowpass").connect(this.masterGain);
-      const synth = new Tone.PolySynth(Tone.Synth, {
-        oscillator: { type: "triangle" },
-        envelope: { attack: 0.008, decay: 0.55, sustain: 0.22, release: 0.75 },
-      }).connect(filter);
-      synth.maxPolyphony = 24;
-      return { synth, effect: filter };
-    }
-    if (kind === "glockenspiel") {
-      const highpass = new Tone.Filter(480, "highpass").connect(this.masterGain);
-      const synth = new Tone.PolySynth(Tone.FMSynth, {
-        harmonicity: 7.0,
-        modulationIndex: 11.5,
-        oscillator: { type: "sine" },
-        modulation: { type: "sine" },
-        envelope: { attack: 0.001, decay: 0.42, sustain: 0.04, release: 0.65 },
-        modulationEnvelope: { attack: 0.001, decay: 0.055, sustain: 0.0, release: 0.05 },
-      }).connect(highpass);
-      synth.maxPolyphony = 24;
-      return { synth, effect: highpass };
-    }
-    // music_box default
-    const shelf = new Tone.Filter(360, "highpass").connect(this.masterGain);
-    const synth = new Tone.PolySynth(Tone.FMSynth, {
-      harmonicity: 5.5,
-      modulationIndex: 4.5,
-      oscillator: { type: "sine" },
-      modulation: { type: "triangle" },
-      envelope: { attack: 0.002, decay: 0.95, sustain: 0.0, release: 0.4 },
-      modulationEnvelope: { attack: 0.001, decay: 0.14, sustain: 0.0, release: 0.05 },
-    }).connect(shelf);
-    synth.maxPolyphony = 24;
-    return { synth, effect: shelf };
+    this.voice = null;
   }
 
-  private disposeSynthNodes(): void {
-    if (!this.synthNodes) return;
-    try {
-      this.synthNodes.synth.releaseAll();
-      this.synthNodes.synth.disconnect();
-      this.synthNodes.synth.dispose();
-    } catch {
-      // Ignore cleanup errors during rapid switches
+  private clearPreviewProbe(): void {
+    this.previewToken += 1;
+    if (this.previewProbeTimer !== null) {
+      window.clearInterval(this.previewProbeTimer);
+      this.previewProbeTimer = null;
     }
-    try {
-      this.synthNodes.effect?.disconnect();
-      this.synthNodes.effect?.dispose();
-    } catch {
-      // Ignore cleanup errors during rapid switches
-    }
-    this.synthNodes = null;
   }
 
   private stopRafLoop(): void {
@@ -356,6 +323,7 @@ export class WorkbenchPlayer {
       this.activeSessionHandle = null;
     }
     this.stopRafLoop();
+    this.clearPreviewProbe();
 
     const transport = Tone.getTransport();
     if (this.stopEventId !== null) {
@@ -377,7 +345,7 @@ export class WorkbenchPlayer {
       this.part = null;
     }
     try {
-      this.synthNodes?.synth.releaseAll();
+      this.voice?.releaseAll();
     } catch {
       // Ignore release errors
     }
@@ -397,15 +365,8 @@ export class WorkbenchPlayer {
       dur: number;
       vel: number;
     }>((time, value) => {
-      if (token !== this.playToken || sessionHandle.cancelled || !this.synthNodes) return;
-      const freq = Tone.Frequency(value.midi, "midi").toFrequency();
-      const dur =
-        this.timbre === "music_box"
-          ? Math.min(value.dur, 0.55)
-          : this.timbre === "glockenspiel"
-            ? Math.min(value.dur, 0.45)
-            : value.dur;
-      this.synthNodes.synth.triggerAttackRelease(freq, dur, time, value.vel);
+      if (token !== this.playToken || sessionHandle.cancelled || !this.voice) return;
+      this.voice.trigger(value.midi, value.dur, time, value.vel);
     }, items.map((it) => ({
       time: it.offsetSec,
       midi: it.midi,
@@ -566,8 +527,9 @@ export class WorkbenchPlayer {
   }
 
   async setTimbre(nextTimbre: AuditionTimbre): Promise<void> {
-    if (nextTimbre === this.timbre) return;
-    const wasPlaying = this.isPlaying;
+    const normalized = normalizeAuditionTimbre(nextTimbre);
+    if (normalized === this.timbre) return;
+    const wasPlaying = this.isPlaying || this.wantsPlaying;
     const resumeScore = this.currentScore;
     const resumeQ = this.playStartQ;
 
@@ -577,10 +539,10 @@ export class WorkbenchPlayer {
     if (wasPlaying) {
       this.callbacks.onPlayingChange(false);
     }
-    this.timbre = nextTimbre;
+    this.timbre = normalized;
     if (this.masterGain) {
-      this.disposeSynthNodes();
-      this.synthNodes = this.buildSynthForTimbre(nextTimbre);
+      this.disposeVoice();
+      this.voice = createVoice(normalized, this.masterGain);
     }
     this.emitStats();
 
@@ -593,7 +555,16 @@ export class WorkbenchPlayer {
     const clamped = clampVolume(nextVolume);
     this.volume = clamped;
     if (this.masterGain) {
-      this.masterGain.gain.setValueAtTime(volumeToLinearGain(clamped), Tone.now());
+      const target = volumeToLinearGain(clamped);
+      const gainParam = this.masterGain.gain as unknown as {
+        rampTo?: (val: number, rampTime: number) => void;
+        setValueAtTime?: (val: number, time: number) => void;
+      };
+      if (typeof gainParam.rampTo === "function") {
+        gainParam.rampTo(target, 0.025);
+      } else {
+        gainParam.setValueAtTime?.(target, Tone.now());
+      }
     }
     this.emitStats();
   }
@@ -631,20 +602,25 @@ export class WorkbenchPlayer {
     return this.isPlaying || this.wantsPlaying;
   }
 
-  async previewNote(midi: number): Promise<void> {
+  async previewNote(midi: number, velocity = 0.85): Promise<void> {
     const token = this.playToken;
     await this.ensureAudioReady();
-    if (token !== this.playToken || !this.synthNodes) return;
-    const freq = Tone.Frequency(midi, "midi").toFrequency();
-    this.synthNodes.synth.triggerAttackRelease(freq, 0.35, Tone.now(), 0.85);
+    if (token !== this.playToken || !this.voice) return;
+    const normVel = velocity > 1 ? Math.max(0.05, Math.min(1, velocity / 127)) : Math.max(0.05, Math.min(1, velocity));
+    this.voice.trigger(midi, 0.36, Tone.now(), normVel);
     this.emitStats();
 
-    if (this.previewProbeTimer !== null) {
-      window.clearInterval(this.previewProbeTimer);
-      this.previewProbeTimer = null;
-    }
+    this.clearPreviewProbe();
+    const myPreviewToken = this.previewToken;
     let samples = 0;
     this.previewProbeTimer = window.setInterval(() => {
+      if (myPreviewToken !== this.previewToken) {
+        if (this.previewProbeTimer !== null) {
+          window.clearInterval(this.previewProbeTimer);
+          this.previewProbeTimer = null;
+        }
+        return;
+      }
       this.sampleAnalyserRms();
       this.emitStats();
       samples += 1;
@@ -697,15 +673,18 @@ export class WorkbenchPlayer {
   dispose(): void {
     this.wantsPlaying = false;
     this.cancelAllScheduled();
-    if (this.previewProbeTimer !== null) {
-      window.clearInterval(this.previewProbeTimer);
-      this.previewProbeTimer = null;
-    }
+    this.clearPreviewProbe();
     this.isPlaying = false;
-    this.disposeSynthNodes();
+    this.disposeVoice();
     try {
       this.analyser?.disconnect();
       this.analyser?.dispose();
+    } catch {
+      // Ignore cleanup errors
+    }
+    try {
+      this.limiter?.disconnect();
+      this.limiter?.dispose();
     } catch {
       // Ignore cleanup errors
     }
@@ -716,6 +695,7 @@ export class WorkbenchPlayer {
       // Ignore cleanup errors
     }
     this.analyser = null;
+    this.limiter = null;
     this.masterGain = null;
   }
 }

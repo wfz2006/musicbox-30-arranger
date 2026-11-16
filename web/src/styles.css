@@ -499,7 +499,7 @@ summary:focus-visible,
   background: var(--surface);
   color: var(--text);
   font-size: 12px;
-  max-width: 102px;
+  max-width: 118px;
 }
 
 .volume-slider {

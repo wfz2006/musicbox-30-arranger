@@ -252,4 +252,33 @@ describe("ProjectV1 serialization, validation, and IndexedDB adapter", () => {
     expect(loaded.active_group_id).toBe("grp_1");
     expect(loaded.active_variant_key).toBe("flowing");
   });
+
+  it("persists music_box_warm and preserves legacy timbres while sanitizing invalid timbre IDs", () => {
+    const score = newScore("Warm Box");
+    const warmProj = buildProjectSnapshot({
+      projectId: "proj-warm",
+      title: "Warm Box",
+      mode: "manual",
+      source: null,
+      variants: { target: score },
+      activeScore: score,
+      previewSettings: {
+        timbre: "music_box_warm",
+        volume: 0.65,
+        loopEnabled: false,
+        loopStartQ: 0,
+        loopEndQ: 4,
+      },
+    });
+    const parsedWarm = parseProjectFile(serializeProjectFile(warmProj));
+    expect(parsedWarm.preview_settings.timbre).toBe("music_box_warm");
+
+    const invalidParsed = parseProjectFile(
+      serializeProjectFile({
+        ...warmProj,
+        preview_settings: { ...warmProj.preview_settings, timbre: "nonexistent" as unknown as "music_box" },
+      })
+    );
+    expect(invalidParsed.preview_settings.timbre).toBe("music_box");
+  });
 });

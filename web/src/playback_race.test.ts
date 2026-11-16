@@ -19,6 +19,9 @@ const mockState = {
   transportStopCalls: 0,
   partStartCalls: 0,
   releasedCount: 0,
+  limiterCreated: 0,
+  rampCalls: [] as Array<{ target: number; dur: number }>,
+  triggeredNotes: [] as Array<{ freq: number; dur: number; time: number; vel: number }>,
   triggeredFreqs: [] as number[],
   transportSeconds: 0,
   transportLoop: false,
@@ -73,7 +76,25 @@ vi.mock("tone", () => {
   };
 
   class MockGain {
-    gain = { setValueAtTime: vi.fn() };
+    gain = {
+      setValueAtTime: vi.fn((target: number) => {
+        mockState.rampCalls.push({ target, dur: 0 });
+      }),
+      rampTo: vi.fn((target: number, dur: number) => {
+        mockState.rampCalls.push({ target, dur });
+      }),
+    };
+    connect() {
+      return this;
+    }
+    disconnect() {}
+    dispose() {}
+  }
+
+  class MockLimiter {
+    constructor() {
+      mockState.limiterCreated += 1;
+    }
     connect() {
       return this;
     }
@@ -111,8 +132,9 @@ vi.mock("tone", () => {
     releaseAll() {
       mockState.releasedCount += 1;
     }
-    triggerAttackRelease(freq: number) {
+    triggerAttackRelease(freq: number, dur: number, time: number, vel: number) {
       mockState.triggeredFreqs.push(freq);
+      mockState.triggeredNotes.push({ freq, dur, time, vel });
     }
     disconnect() {}
     dispose() {}
@@ -157,6 +179,7 @@ vi.mock("tone", () => {
     })),
     getTransport: vi.fn(() => transport),
     Gain: MockGain,
+    Limiter: MockLimiter,
     Analyser: MockAnalyser,
     Filter: MockFilter,
     PolySynth: MockPolySynth,
@@ -221,6 +244,9 @@ describe("WorkbenchPlayer pending ensureAudioReady cancellation", () => {
     mockState.transportStopCalls = 0;
     mockState.partStartCalls = 0;
     mockState.releasedCount = 0;
+    mockState.limiterCreated = 0;
+    mockState.rampCalls = [];
+    mockState.triggeredNotes = [];
     mockState.triggeredFreqs = [];
     mockState.transportSeconds = 0;
     const winStub = {
@@ -346,6 +372,78 @@ describe("WorkbenchPlayer pending ensureAudioReady cancellation", () => {
     expect(mockState.transportStartCalls).toBe(1);
     expect(player.getStats().scheduledRoles).toEqual(["accompaniment"]);
     expect(player.getStats().scheduledEventIds).toEqual(["Mixed_n1", "Mixed_n2"]);
+    player.dispose();
+  });
+
+  it("wires bus limiter, smooth volume ramp, shared key preview, and stops cleanly during rapid timbre switch", async () => {
+    mockState.contextState = "running";
+    const player = new WorkbenchPlayer({
+      onPlayingChange: () => {},
+      onPositionQuarter: () => {},
+      onSignalStats: () => {},
+    });
+
+    await player.previewNote(72, 48);
+    expect(mockState.limiterCreated).toBe(1);
+    expect(mockState.triggeredNotes).toHaveLength(1);
+
+    player.setVolume(0.5);
+    expect(mockState.rampCalls.some((c) => c.dur > 0 && Math.abs(c.target - 0.35) < 1e-4)).toBe(true);
+
+    const score = makeScore("TimbreResume", 4);
+    await player.playScoreFrom(score, 1.5);
+    expect(player.getStats().playing).toBe(true);
+
+    // Switch to music_box_warm during playback -> releases old voice & resumes at current position,
+    // then immediately stop() while ensureAudioReady/start is pending -> must NOT restart playback!
+    const lateGate = deferred<void>();
+    mockState.resumeQueue.push(lateGate);
+    mockState.contextState = "suspended";
+    const switchPromise = player.setTimbre("music_box_warm");
+    await Promise.resolve();
+    player.stop();
+    lateGate.resolve();
+    await switchPromise;
+
+    expect(player.getStats().playing).toBe(false);
+    expect(player.getStats().timbre).toBe("music_box_warm");
+    expect(mockState.releasedCount).toBeGreaterThanOrEqual(2);
+    player.dispose();
+  });
+
+  it("rapid timbre switch while stopped never restarts music", async () => {
+    const player = new WorkbenchPlayer({
+      onPlayingChange: () => {},
+      onPositionQuarter: () => {},
+      onSignalStats: () => {},
+    });
+
+    await player.setTimbre("music_box_warm");
+    await player.setTimbre("piano");
+    await player.setTimbre("glockenspiel");
+
+    expect(mockState.transportStartCalls).toBe(0);
+    expect(mockState.partStartCalls).toBe(0);
+    expect(player.getStats().playing).toBe(false);
+    player.dispose();
+  });
+
+  it("cancels pending previewNote when stop() runs before audio context resumes", async () => {
+    const startGate = deferred<void>();
+    mockState.toneStartQueue.push(startGate);
+    const player = new WorkbenchPlayer({
+      onPlayingChange: () => {},
+      onPositionQuarter: () => {},
+      onSignalStats: () => {},
+    });
+
+    const p = player.previewNote(72, 100);
+    await Promise.resolve();
+    player.stop();
+    startGate.resolve();
+    await p;
+
+    expect(mockState.triggeredNotes).toHaveLength(0);
     player.dispose();
   });
 });

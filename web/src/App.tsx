@@ -57,6 +57,7 @@ import {
   type ResolvedChangeTarget,
 } from "./workbenchHelpers";
 import {
+  AUDITION_TIMBRES,
   clampVolume,
   computeLoopWindowSec,
   WorkbenchPlayer,
@@ -2892,9 +2893,11 @@ export const App: React.FC = () => {
                   aria-label="试听音色"
                   onChange={(e) => void handleTimbreChange(e.target.value as AuditionTimbre)}
                 >
-                  <option value="music_box">八音盒音色</option>
-                  <option value="piano">柔和钢琴</option>
-                  <option value="glockenspiel">钟琴</option>
+                  {AUDITION_TIMBRES.map((spec) => (
+                    <option key={spec.id} value={spec.id} title={spec.description}>
+                      {spec.label}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label className="timbre-wrap" title="试听总音量 (0–100%)">
