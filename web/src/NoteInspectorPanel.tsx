@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useState } from "react";
+import { CommittedRangeInput } from "./CommittedRangeInput";
 import type { EditorTrack } from "./editorTracks";
 import {
   addFraction,
@@ -18,6 +19,7 @@ interface NoteInspectorPanelProps {
   allowedPitches: readonly number[];
   tracks?: readonly EditorTrack[];
   selectedTrackId?: string;
+  scoreScopeKey?: string;
   onMoveSelectedToTrack?: (targetTrackId: string) => void;
   dragPreview: DragPreviewSummary | null;
   onsetDraft: string;
@@ -36,6 +38,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
   allowedPitches,
   tracks,
   selectedTrackId,
+  scoreScopeKey = "default",
   onMoveSelectedToTrack,
   dragPreview,
   onsetDraft,
@@ -43,6 +46,14 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
   onEditNote,
   onInvalidOnsetExpr,
 }) => {
+  const [velPreview, setVelPreview] = useState<{ scopeKey: string; value: number } | null>(null);
+  const velScopeKey = `${scoreScopeKey}:${selectedEvent?.id ?? "none"}`;
+  const committedVelocity = selectedEvent?.velocity ?? 90;
+  const effectiveVelocity =
+    selectedEvent && velPreview && velPreview.scopeKey === velScopeKey
+      ? velPreview.value
+      : committedVelocity;
+
   const trackLabel =
     tracks?.find((t) => t.id === selectedTrackId)?.name ??
     (selectedEvent?.role === "accompaniment" ? "伴奏" : selectedEvent?.role === "melody" ? "主旋律" : "音符");
@@ -87,7 +98,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
             <div className="metric-chip metric-chip--span2">
               <span className="metric-label">力度</span>
               <strong className="metric-val" data-testid="inspector-velocity-val">
-                {selectedEvent.velocity ?? 90}
+                {effectiveVelocity}
               </strong>
             </div>
           </div>
@@ -95,15 +106,20 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
           {!isReadOnlyView && (
             <label className="inspector-vel-row">
               <span>力度 (1–127)</span>
-              <input
-                type="range"
+              <CommittedRangeInput
                 min={1}
                 max={127}
                 step={1}
-                value={selectedEvent.velocity ?? 90}
+                value={committedVelocity}
+                scopeKey={velScopeKey}
                 data-testid="inspector-velocity-slider"
                 aria-label="音符力度"
-                onChange={(e) => onEditNote(selectedEvent.id, { velocity: Number(e.target.value) })}
+                onPreviewValue={(val) => setVelPreview({ scopeKey: velScopeKey, value: val })}
+                onCancelPreview={() => setVelPreview(null)}
+                onCommitValue={(finalVel) => {
+                  setVelPreview(null);
+                  onEditNote(selectedEvent.id, { velocity: finalVel });
+                }}
               />
             </label>
           )}

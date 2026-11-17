@@ -255,6 +255,41 @@ describe("WorkbenchPlayer multi-track live mix without transport restart", () =>
     await player.previewNote(74, 100, "melody");
     expect(warmVoice.triggers.length).toBe(prevWarmLen);
 
+    // Live track volume preview + rollback leaves transport/part running & restores committed gain cleanly
+    let latestStats: Record<string, unknown> | undefined;
+    const player2 = new WorkbenchPlayer({
+      onPlayingChange: () => {},
+      onPositionQuarter: () => {},
+      onSignalStats: (s) => {
+        latestStats = s as unknown as Record<string, unknown>;
+      },
+    });
+    const prevTransportStarts = mockState.transportStarts;
+    const prevPartStarts = mockState.partStarts;
+    const gainsOffset = mockState.gainsCreated.length;
+    await player2.setTrackMix(buildAuditionMix(score, "music_box"), "melody");
+    await player2.playScoreFrom(score, 0);
+    expect(mockState.transportStarts).toBe(prevTransportStarts + 1);
+    expect(mockState.partStarts).toBe(prevPartStarts + 1);
+
+    const p2Gains = mockState.gainsCreated.slice(gainsOffset);
+    const melodyGainRec = p2Gains.find((g) => g.initial === 1)!;
+    const accompGainRec = p2Gains.find((g) => g.initial === 0.7)!;
+    const accRampsBefore = accompGainRec.ramps.length;
+
+    player2.previewTrackVolume("melody", 0.2);
+    expect(melodyGainRec.ramps[melodyGainRec.ramps.length - 1]).toBe(0.2);
+    expect(accompGainRec.ramps.length).toBe(accRampsBefore);
+    expect((latestStats?.trackGains as Record<string, number>)?.melody).toBe(0.2);
+    expect(mockState.transportStarts).toBe(prevTransportStarts + 1);
+    expect(mockState.partStarts).toBe(prevPartStarts + 1);
+
+    player2.clearTrackVolumePreview("melody");
+    expect(melodyGainRec.ramps[melodyGainRec.ramps.length - 1]).toBe(1);
+    expect(accompGainRec.ramps.length).toBe(accRampsBefore);
+    expect((latestStats?.trackGains as Record<string, number>)?.melody).toBe(1);
+    player2.dispose();
+
     // Fallback to null frees track channels cleanly
     await player.setTrackMix(null);
     expect(warmVoice.disposed).toBe(true);

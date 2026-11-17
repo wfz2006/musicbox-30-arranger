@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { CommittedRangeInput } from "./CommittedRangeInput";
 import {
   ACCOMP_TRACK_ID,
   MAX_EDITOR_TRACKS,
@@ -14,6 +15,7 @@ interface TrackMixerPanelProps {
   activeTrackId: string;
   selectedCount: number;
   isReadOnlyView: boolean;
+  scoreScopeKey?: string;
   onSelectActiveTrack: (trackId: string) => void;
   onAddTrack: () => void;
   onRenameTrack: (trackId: string, nextName: string) => void;
@@ -22,6 +24,8 @@ interface TrackMixerPanelProps {
     trackId: string,
     patch: Partial<Pick<EditorTrack, "timbre" | "volume" | "mute" | "solo">>
   ) => void;
+  onPreviewTrackVolume?: (trackId: string, volume: number) => void;
+  onCancelTrackVolumePreview?: (trackId: string) => void;
   onMoveSelectedToTrack: (targetTrackId: string) => void;
 }
 
@@ -31,11 +35,14 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
   activeTrackId,
   selectedCount,
   isReadOnlyView,
+  scoreScopeKey = "default",
   onSelectActiveTrack,
   onAddTrack,
   onRenameTrack,
   onDeleteTrack,
   onUpdateTrackSettings,
+  onPreviewTrackVolume,
+  onCancelTrackVolumePreview,
   onMoveSelectedToTrack,
 }) => {
   const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
@@ -197,18 +204,20 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
                   ))}
                 </select>
 
-                <input
-                  type="range"
+                <CommittedRangeInput
                   className="track-vol-slider"
                   min={0}
                   max={1}
                   step={0.05}
                   value={track.volume}
+                  scopeKey={`${scoreScopeKey}:${track.id}`}
                   data-testid={`track-volume-${track.id}`}
                   aria-label={`${track.name} 音量`}
-                  title={`音量 ${Math.round(track.volume * 100)}%`}
-                  onChange={(e) =>
-                    onUpdateTrackSettings(track.id, { volume: Number(e.target.value) })
+                  formatTitle={(v) => `音量 ${Math.round(v * 100)}%`}
+                  onPreviewValue={(val) => onPreviewTrackVolume?.(track.id, val)}
+                  onCancelPreview={() => onCancelTrackVolumePreview?.(track.id)}
+                  onCommitValue={(finalVolume) =>
+                    onUpdateTrackSettings(track.id, { volume: finalVolume })
                   }
                 />
 

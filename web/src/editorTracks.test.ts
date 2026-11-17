@@ -10,6 +10,7 @@ import {
   moveNotesToTrackOnScore,
   normalizeEditorTracks,
   renameTrackOnScore,
+  resolveValidActiveTrackId,
   stripEditorTracks,
   updateTrackSettingsOnScore,
 } from "./editorTracks";
@@ -123,5 +124,16 @@ describe("editorTracks normalization, isolation, mix routing and stripping", () 
     expect("editor_tracks_v1" in stripped).toBe(false);
     expect(stripped.events).toEqual(sc.events);
     expect(stripped.tempos).toEqual(sc.tempos);
+  });
+
+  it("resolveValidActiveTrackId preserves valid track and falls back to melody when track disappears", () => {
+    const base = sampleScore();
+    const withCustom = addTrackOnScore(base, "点缀")!;
+    const customId = withCustom.editor_tracks_v1!.tracks[2].id;
+
+    expect(resolveValidActiveTrackId(withCustom, customId)).toBe(customId);
+    expect(resolveValidActiveTrackId(withCustom, ACCOMP_TRACK_ID)).toBe(ACCOMP_TRACK_ID);
+    expect(resolveValidActiveTrackId(base, customId)).toBe(MELODY_TRACK_ID);
+    expect(resolveValidActiveTrackId(null, customId)).toBe(MELODY_TRACK_ID);
   });
 });

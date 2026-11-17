@@ -58,6 +58,7 @@ export interface AudioSignalStats {
   trackCount?: number;
   activeTrackId?: string;
   audibleTracks?: string[];
+  trackGains?: Record<string, number>;
 }
 
 export interface LoopWindowSec {
@@ -188,6 +189,7 @@ export class WorkbenchPlayer {
   private scheduledEventIds: string[] = [];
   private trackMix: AuditionMix | null = null;
   private activeTrackId = "melody";
+  private previewTrackVolumes = new Map<string, number>();
   private trackChannels = new Map<
     string,
     { trackGain: Tone.Gain; voice: AuditionVoice; timbre: AuditionTimbre }
@@ -200,6 +202,14 @@ export class WorkbenchPlayer {
 
   private emitStats(): void {
     const contextState = this.masterGain ? Tone.getContext().rawContext.state : "suspended";
+    const trackGains: Record<string, number> | undefined = this.trackMix
+      ? Object.fromEntries(
+          this.trackMix.tracks.map((t) => [
+            t.id,
+            t.audible ? (this.previewTrackVolumes.get(t.id) ?? clampVolume(t.volume)) : 0,
+          ])
+        )
+      : undefined;
     const stats: AudioSignalStats = {
       timbre: this.timbre,
       playing: this.isPlaying,
@@ -220,6 +230,7 @@ export class WorkbenchPlayer {
       audibleTracks: this.trackMix
         ? this.trackMix.tracks.filter((t) => t.audible).map((t) => t.id)
         : undefined,
+      trackGains,
     };
     if (typeof window !== "undefined") {
       const win = window as unknown as {
@@ -306,7 +317,8 @@ export class WorkbenchPlayer {
     }
 
     for (const track of mix.tracks) {
-      const targetGain = track.audible ? clampVolume(track.volume) : 0;
+      const baseVol = this.previewTrackVolumes.get(track.id) ?? clampVolume(track.volume);
+      const targetGain = track.audible ? baseVol : 0;
       const existing = this.trackChannels.get(track.id);
       if (!existing) {
         const trackGain = new Tone.Gain(targetGain).connect(this.masterGain);
@@ -693,6 +705,7 @@ export class WorkbenchPlayer {
     if (activeTrackId) {
       this.activeTrackId = activeTrackId;
     }
+    this.previewTrackVolumes.clear();
     this.trackMix = mix;
     if (!mix) {
       this.disposeAllTrackChannels();
@@ -705,6 +718,49 @@ export class WorkbenchPlayer {
     }
     if (this.masterGain) {
       this.syncTrackChannels(mix);
+    }
+    this.emitStats();
+  }
+
+  /**
+   * Previews a single track's live audition volume smoothly without touching transport,
+   * other tracks, or committed mix state.
+   */
+  previewTrackVolume(trackId: string, volume: number): void {
+    const clamped = clampVolume(volume);
+    this.previewTrackVolumes.set(trackId, clamped);
+    if (!this.trackMix) {
+      this.emitStats();
+      return;
+    }
+    const track = this.trackMix.tracks.find((t) => t.id === trackId);
+    const ch = this.trackChannels.get(trackId);
+    if (track && ch) {
+      const targetGain = track.audible ? clamped : 0;
+      this.rampAudioParam(ch.trackGain.gain, targetGain);
+    }
+    this.emitStats();
+  }
+
+  /** Restores live channel gain back to committed track volume after cancelled/reverted preview. */
+  clearTrackVolumePreview(trackId?: string): void {
+    if (trackId !== undefined) {
+      this.previewTrackVolumes.delete(trackId);
+    } else {
+      this.previewTrackVolumes.clear();
+    }
+    if (!this.trackMix) {
+      this.emitStats();
+      return;
+    }
+    for (const track of this.trackMix.tracks) {
+      if (trackId !== undefined && track.id !== trackId) continue;
+      if (this.previewTrackVolumes.has(track.id)) continue;
+      const ch = this.trackChannels.get(track.id);
+      if (ch) {
+        const targetGain = track.audible ? clampVolume(track.volume) : 0;
+        this.rampAudioParam(ch.trackGain.gain, targetGain);
+      }
     }
     this.emitStats();
   }

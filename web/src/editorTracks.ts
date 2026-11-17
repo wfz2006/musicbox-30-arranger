@@ -398,3 +398,16 @@ export function moveNotesToTrackOnScore<T extends TrackHostScore>(
     },
   };
 }
+
+/**
+ * Ensures the UI active track ID points to an existing track on the score,
+ * falling back to the fixed melody track when removed (e.g. via Undo/Redo).
+ */
+export function resolveValidActiveTrackId(
+  score: TrackHostScore | null | undefined,
+  candidateTrackId: string
+): string {
+  if (!score) return MELODY_TRACK_ID;
+  const meta = getNormalizedTracksForScore(score);
+  return meta.tracks.some((t) => t.id === candidateTrackId) ? candidateTrackId : MELODY_TRACK_ID;
+}

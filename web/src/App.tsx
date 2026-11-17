@@ -52,6 +52,7 @@ import {
   moveNotesToTrackOnScore,
   renameTrackOnScore,
   resolveNoteTrackIdFromNormalized,
+  resolveValidActiveTrackId,
   updateTrackSettingsOnScore,
   type EditorTrack,
 } from "./editorTracks";
@@ -1301,6 +1302,20 @@ export const App: React.FC = () => {
     return resolveNoteTrackIdFromNormalized(normalizedTracksMeta, selectedEvent);
   }, [normalizedTracksMeta, selectedEvent]);
 
+  const scoreScopeIdentityRef = useRef<WeakMap<object, number>>(new WeakMap());
+  const nextScoreScopeIdRef = useRef<number>(1);
+  const editorScopeKey = useMemo(() => {
+    const score = targetRevision?.score;
+    const modalTag = anyModalOpen ? "modal" : "open";
+    if (!score) return `${activeView}:none:${modalTag}`;
+    let id = scoreScopeIdentityRef.current.get(score);
+    if (!id) {
+      id = nextScoreScopeIdRef.current++;
+      scoreScopeIdentityRef.current.set(score, id);
+    }
+    return `${activeView}:${id}:${modalTag}`;
+  }, [targetRevision?.score, activeView, anyModalOpen]);
+
   const outOfRangeEvents = useMemo(() => {
     if (!targetRevision) return [];
     return targetRevision.score.events.filter((ev) => !allowedSet.has(ev.midi));
@@ -1358,12 +1373,23 @@ export const App: React.FC = () => {
         boxSessionRef.current = nextSession;
       }
 
+      const resolvedActiveTrackId = resolveValidActiveTrackId(
+        present.score,
+        activeTrackIdRef.current
+      );
+      if (resolvedActiveTrackId !== activeTrackIdRef.current) {
+        activeTrackIdRef.current = resolvedActiveTrackId;
+        setActiveTrackId(resolvedActiveTrackId);
+      }
+
       playerRef.current?.updateScoreMetadata(present.score);
       if (activeViewRef.current !== "source" && playerRef.current) {
         void playerRef.current.setTrackMix(
           buildAuditionMix(present.score, timbreRef.current),
-          activeTrackIdRef.current
+          resolvedActiveTrackId
         );
+      } else {
+        playerRef.current?.setActiveTrackId(resolvedActiveTrackId);
       }
       updateHasUnsavedChanges(true);
       setEditorNotice(null);
@@ -2481,9 +2507,10 @@ export const App: React.FC = () => {
   };
 
   const handleSelectActiveTrack = useCallback((trackId: string) => {
-    activeTrackIdRef.current = trackId;
-    setActiveTrackId(trackId);
-    playerRef.current?.setActiveTrackId(trackId);
+    const resolved = resolveValidActiveTrackId(targetRevisionRef.current?.score, trackId);
+    activeTrackIdRef.current = resolved;
+    setActiveTrackId(resolved);
+    playerRef.current?.setActiveTrackId(resolved);
   }, []);
 
   const handleAddTrack = useCallback(() => {
@@ -2556,6 +2583,14 @@ export const App: React.FC = () => {
     },
     [isReadOnlyView, syncSessionCommit]
   );
+
+  const handlePreviewTrackVolume = useCallback((trackId: string, nextVolume: number) => {
+    playerRef.current?.previewTrackVolume(trackId, nextVolume);
+  }, []);
+
+  const handleCancelTrackVolumePreview = useCallback((trackId: string) => {
+    playerRef.current?.clearTrackVolumePreview(trackId);
+  }, []);
 
   const handleMoveSelectionToTrack = useCallback(
     (targetTrackId: string) => {
@@ -3701,11 +3736,14 @@ export const App: React.FC = () => {
               activeTrackId={activeTrackId}
               selectedCount={selectedIds.length}
               isReadOnlyView={isReadOnlyView}
+              scoreScopeKey={editorScopeKey}
               onSelectActiveTrack={handleSelectActiveTrack}
               onAddTrack={handleAddTrack}
               onRenameTrack={handleRenameTrack}
               onDeleteTrack={handleDeleteTrack}
               onUpdateTrackSettings={handleUpdateTrackSettings}
+              onPreviewTrackVolume={handlePreviewTrackVolume}
+              onCancelTrackVolumePreview={handleCancelTrackVolumePreview}
               onMoveSelectedToTrack={handleMoveSelectionToTrack}
             />
           )}
@@ -4101,6 +4139,7 @@ export const App: React.FC = () => {
               allowedPitches={profile.pitches}
               tracks={activeTracks}
               selectedTrackId={selectedTrackId}
+              scoreScopeKey={editorScopeKey}
               onMoveSelectedToTrack={handleMoveSelectionToTrack}
               dragPreview={dragPreview}
               onsetDraft={onsetDraft}
