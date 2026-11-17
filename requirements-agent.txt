@@ -1,0 +1,6 @@
+# Minimal pinned dependencies for the standalone W8 loopback MCP stdio adapter.
+# Keep separate from requirements-web.txt / requirements-desktop.txt so external AI
+# clients only need lightweight MCP + HTTP/schema runtime packages.
+mcp==2.3.0
+httpx==0.28.1
+pydantic==2.14.3

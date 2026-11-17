@@ -1,0 +1,241 @@
+"""MCP stdio server exposing the fixed 6 W8 Thirty-Note Music Box Workbench tools."""
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal, Union
+
+from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, ConfigDict, Field
+
+from .client import LoopbackAgentClient
+
+_SERVER_INSTRUCTIONS = (
+    "你正在通过本地回环 MCP 适配器协同编辑「三十音八音盒（30-Note Music Box）」工作台的当前乐谱。\n"
+    "严格遵守以下规则：\n"
+    "1. 先调用 musicbox_connect(pair_code) 配对用户提供的一次性配对码。\n"
+    "2. 每次读取或修改前先调用 musicbox_get_context 获取最新 revision、权限（editable / paused / allow_source_read）、音域/机制档位和轨道列表。\n"
+    "3. 使用 musicbox_inspect_score 分段检查需要的小节（单次最多 8 小节，必要时用 next_cursor 翻页），不要忽略现有 note_id。\n"
+    "4. 提交编辑时使用 musicbox_apply_batch，必须携带最新 expected_revision、唯一的 request_id、简短中文 reason 和不超过 32 条 operations。"
+    "若工作台处于暂停/只读/版本冲突，请先向用户说明或重新 get_context 获取新 revision。\n"
+    "5. 完成编配或大改动后，务必调用 musicbox_validate(expected_revision) 确认机芯规范问题状态，再向用户汇报修改前后对照。"
+)
+
+
+class NoteUpdateChanges(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    midi: int | None = Field(default=None, ge=0, le=127, description="可选新 MIDI 音高（0..127）。")
+    onset_q: str | None = Field(
+        default=None,
+        description="可选新起拍位置，精确有理数拍字符串（以四分音符为 1q，如 '16'、'33/2'、'67/4'）。",
+    )
+    duration_q: str | None = Field(
+        default=None,
+        description="可选新时值，精确有理数拍字符串（如 '1/4'、'1/2'、'3/4'、'1'）。",
+    )
+    velocity: int | None = Field(default=None, ge=1, le=127, description="可选新试听力度（1..127）。")
+
+
+class AddNoteOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["add_note"]
+    midi: int = Field(ge=0, le=127, description="MIDI 音高，须在工作台支持机芯音高列表内。")
+    onset_q: str = Field(description="精确分数拍起点（如 '16'、'33/2'、'67/4'）。")
+    duration_q: str = Field(description="精确分数拍时值（如 '1/2'、'3/4'、'1'）。")
+    velocity: int | None = Field(default=None, ge=1, le=127, description="可选力度（1..127，默认 80）。")
+    track_id: str | None = Field(
+        default=None,
+        description="可选试听音轨 ID（如 'melody'、'accompaniment' 或自定义轨 ID；省略时使用工作台当前目标轨）。",
+    )
+
+
+class UpdateNoteOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["update_note"]
+    note_id: str = Field(min_length=1, description="要更新的已有音符 ID。")
+    changes: NoteUpdateChanges = Field(description="要变更的字段（至少包含一项）。")
+
+
+class DeleteNoteOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["delete_note"]
+    note_id: str = Field(min_length=1, description="要删除的已有音符 ID。")
+
+
+class AssignTrackOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["assign_track"]
+    note_id: str = Field(min_length=1, description="要变更试听音轨归属的已有音符 ID。")
+    track_id: str = Field(min_length=1, description="目标试听音轨 ID（如 'melody'、'accompaniment'）。")
+
+
+class AppendMeasuresOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["append_measures"]
+    count: int = Field(ge=1, le=4, description="在谱尾追加空小节数量（单次 1..4）。")
+
+
+AgentOperation = Union[
+    AddNoteOp,
+    UpdateNoteOp,
+    DeleteNoteOp,
+    AssignTrackOp,
+    AppendMeasuresOp,
+]
+
+
+def build_mcp_server(client: LoopbackAgentClient) -> MCPServer:
+    """Create and configure an MCPServer bound exclusively to the given loopback client."""
+    mcp = MCPServer(
+        name="musicbox-workbench",
+        instructions=_SERVER_INSTRUCTIONS,
+        version="0.1.0",
+    )
+
+    @mcp.tool(
+        name="musicbox_connect",
+        title="连接三十音八音盒工作台",
+        description=(
+            "使用工作台「AI 协作」面板显示的一次性配对码连接当前活跃的工作台窗口。"
+            "会话凭据仅保留在本机适配器进程内存中，不会回传或落盘。"
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+    )
+    async def musicbox_connect(
+        pair_code: Annotated[str, Field(min_length=1, max_length=32, description="工作台显示的一次性配对码（如 XXXXX-XXXXX）。")],
+    ) -> dict[str, Any]:
+        return await client.connect(pair_code)
+
+    @mcp.tool(
+        name="musicbox_get_context",
+        title="获取工作台当前上下文",
+        description=(
+            "读取当前协作窗口的实时状态、最新 revision、协作权限（editable / paused / allow_source_read / auth_epoch）、"
+            "总小节数、拍号、速度、可用试听音轨、机芯 30 音支持表、当前机芯问题摘要及最近一次请求回执。"
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def musicbox_get_context() -> dict[str, Any]:
+        return await client.invoke_tool("get_context", {})
+
+    @mcp.tool(
+        name="musicbox_inspect_score",
+        title="分段读取乐谱音符",
+        description=(
+            "按小节范围分页读取工作草稿（working）或关联原谱（source，需用户明确勾选授权）的音符列表。"
+            "单次跨度最多 8 小节、每页最多 128 个音符；超出时返回 next_cursor 供同一 revision 下翻页。"
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def musicbox_inspect_score(
+        from_measure: Annotated[int, Field(ge=1, description="起始小节号（从 1 开始）。")],
+        to_measure: Annotated[int, Field(ge=1, description="结束小节号（须 >= from_measure，且单次最多查询 8 小节）。")],
+        target: Annotated[
+            Literal["working", "source"],
+            Field(description="'working' 读取当前可编辑工作草稿；'source' 读取关联参考原谱（需用户授权）。"),
+        ] = "working",
+        track_id: Annotated[str | None, Field(description="可选音轨 ID 过滤，如 'melody' 或 'accompaniment'。")] = None,
+        cursor: Annotated[str | None, Field(description="上一页返回的 next_cursor 分页令牌。")] = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "target": target,
+            "from_measure": from_measure,
+            "to_measure": to_measure,
+        }
+        if track_id is not None:
+            payload["track_id"] = track_id
+        if cursor is not None:
+            payload["cursor"] = cursor
+        return await client.invoke_tool("inspect_score", payload)
+
+    @mcp.tool(
+        name="musicbox_apply_batch",
+        title="原子提交乐谱编辑批次",
+        description=(
+            "将一批针对真实音符事件与试听音轨的操作（最多 32 条）作为单次可撤销事务提交到工作台当前草稿。"
+            "必须携带最新 expected_revision 与唯一 request_id（同 request_id 相同内容可幂等重放）。"
+            "仅支持 add_note / update_note / delete_note / assign_track / append_measures。"
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def musicbox_apply_batch(
+        request_id: Annotated[str, Field(min_length=1, max_length=128, description="本次批量请求的唯一幂等 ID。")],
+        expected_revision: Annotated[str, Field(min_length=1, description="基于其作改动的当前协作 revision 令牌。")],
+        reason: Annotated[str, Field(min_length=1, max_length=200, description="向用户展示的简短中文操作说明。")],
+        operations: Annotated[
+            list[AgentOperation],
+            Field(description="原子编辑操作数组（最多 32 条），任一条失败整批回滚。"),
+        ],
+    ) -> dict[str, Any]:
+        serialized_ops = [op.model_dump(exclude_none=True) for op in operations]
+        return await client.invoke_tool(
+            "apply_batch",
+            {
+                "request_id": request_id,
+                "expected_revision": expected_revision,
+                "reason": reason,
+                "operations": serialized_ops,
+            },
+        )
+
+    @mcp.tool(
+        name="musicbox_validate",
+        title="运行后端权威机芯校验",
+        description=(
+            "基于当前工作草稿触发后端 30 音机芯权威校验，返回最新机芯问题列表（issues）与问题计数。"
+            "导出 MIDI / MusicXML 仍以所有音轨全谱合流后的后端权威校验为准。"
+        ),
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def musicbox_validate(
+        expected_revision: Annotated[str, Field(min_length=1, description="要校验的当前协作 revision 令牌。")],
+    ) -> dict[str, Any]:
+        return await client.invoke_tool("validate", {"expected_revision": expected_revision})
+
+    @mcp.tool(
+        name="musicbox_request_status",
+        title="查询批量提交回执状态",
+        description="当 apply_batch 返回等待超时时，按 request_id 查询该批次在工作台中的最终执行回执。",
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def musicbox_request_status(
+        request_id: Annotated[str, Field(min_length=1, max_length=128, description="此前传给 musicbox_apply_batch 的 request_id。")],
+    ) -> dict[str, Any]:
+        return await client.invoke_tool("request_status", {"request_id": request_id})
+
+    return mcp
