@@ -15,51 +15,99 @@ python musicbox.py arrange --input path/to/piano.musicxml --out new-output-dir -
 
 ## 实时 AI 编曲协作（MCP stdio 本地回环适配器）
 
-自 W8 起，外部 MCP 客户端可通过独立控制台进程 `musicbox_agent_mcp`（stdio 协议）实时连接正在运行的三十音八音盒工作台窗口，读取音符、提交可一键撤销的原子编配批次，并在工作台查看改动记录与机芯验证。
+自 W8 起，外部 MCP 客户端可通过独立控制台适配器（stdio 协议）实时连接正在运行的三十音八音盒工作台窗口，读取音符、提交可一键撤销的原子编配批次，并在工作台查看改动记录与机芯验证。
 
-### 1. 安装轻量依赖（可选独立虚拟环境）
+三个组件职责与所需环境互不混同：
 
-工作台主 `.venv` 已包含所需依赖；若要给外部 Agent 使用最小独立环境：
+1. **工作台（`MusicBoxWorkbench.exe` 或 `.\start-musicbox.ps1`）**：提供图形界面与本机回环 HTTP 协作桥。独立桌面版为无控制台窗口，不需本机 Python；脚本版运行于 `http://127.0.0.1:41735`。
+2. **本机 MCP 适配器（`MusicBoxAgent.exe` 或 `musicbox-agent-mcp`）**：独立控制台 stdio 进程，只把 MCP `stdout` JSON-RPC 暴露给客户端，诊断日志写向 `stderr`，并通过本机回环接口与工作台通信。默认指向 `http://127.0.0.1:41745`，可通过 `--workbench-url` 或环境变量 `MUSICBOX_WORKBENCH_URL` 指定为 `http://127.0.0.1:41735`。
+3. **外部 MCP 客户端（由用户自备）**：如 Claude Desktop、Claude Code、Cursor、Codex 或本地大模型 MCP 客户端。
 
-```bash
-pip install -r requirements-agent.txt
-```
+---
 
-### 2. 配置本地 MCP 客户端
+### 方案 A · 便携桌面包启动（推荐终版用户，从任意当前目录启动，无需 Python / 无需仓库）
 
-- **连接脚本启动的网页工作台**（`.\start-musicbox.ps1` 默认端口 `41735`）：
-  - 命令：`D:\...\musicbox-web-dev\.venv\Scripts\python.exe`（或已安装 `requirements-agent.txt` 的 Python）
-  - 参数：`["-B", "-m", "musicbox_agent_mcp", "--workbench-url", "http://127.0.0.1:41735"]`
-- **连接 Windows 独立桌面端**（`MusicBoxWorkbench.exe` 默认端口 `41745`，适配无控制台窗口模式）：
-  - 参数：`["-B", "-m", "musicbox_agent_mcp", "--workbench-url", "http://127.0.0.1:41745"]`
-  - 也可通过环境变量 `MUSICBOX_WORKBENCH_URL` 指定，但适配器强制仅接受 `127.0.0.1` / `localhost` / `[::1]` 的 `http://` 本地回环地址。
+Windows 桌面压缩包解压后，目录内会同时包含 `MusicBoxWorkbench.exe`、`MusicBoxAgent.exe` 与共享运行时 `_internal\`。
 
-标准 `mcpServers` JSON 配置示例（适用于 Claude Code / Claude Desktop / Cursor / Codex 等支持 stdio MCP 的客户端）：
+在你的 MCP 客户端中，**将 `command` 设为解压目录里 `MusicBoxAgent.exe` 的绝对路径**（无论外部客户端的工作目录在 `C:\` 还是任何其他目录都可直接拉起，也不依赖仓库 `.venv`）：
 
 ```json
 {
   "mcpServers": {
     "musicbox": {
-      "command": "D:\\workc\\music\\musicbox-web-dev\\.venv\\Scripts\\python.exe",
-      "args": ["-B", "-m", "musicbox_agent_mcp", "--workbench-url", "http://127.0.0.1:41745"]
+      "command": "D:\\你的解压目录\\MusicBoxWorkbench\\MusicBoxAgent.exe",
+      "args": []
     }
   }
 }
 ```
 
+- 默认连接独立桌面窗口 `http://127.0.0.1:41745`。若要改为连接脚本启动的网页工作台，仅需传入参数：`"args": ["--workbench-url", "http://127.0.0.1:41735"]`。
+- 从解包目录之外快速自检：`D:\你的解压目录\MusicBoxWorkbench\MusicBoxAgent.exe --help` 应正常打印参数说明。
+
+---
+
+### 方案 B · 源码开发安装启动（无需先 `cd` 进仓库目录）
+
+如果你正在源码仓库 `D:\...\musicbox-web-dev` 中开发，希望在**任意工作目录**下从 `.venv` 或系统脚本启动适配器，可任选其一：
+
+1. **推荐：先将本仓库安装到你的 Python 环境中**（主工作台 `.venv` 或最小代理独立环境）：
+
+```bash
+pip install -r D:\path\to\musicbox-web-dev\requirements-agent.txt
+pip install --no-deps -e D:\path\to\musicbox-web-dev
+```
+
+安装后（无论当前工作目录在哪），可直接使用控制台入口或 `-m`：
+
+```json
+{
+  "mcpServers": {
+    "musicbox": {
+      "command": "D:\\path\\to\\musicbox-web-dev\\.venv\\Scripts\\musicbox-agent-mcp.exe",
+      "args": ["--workbench-url", "http://127.0.0.1:41735"]
+    }
+  }
+}
+```
+
+（也可用 `"command": "D:\\path\\to\\musicbox-web-dev\\.venv\\Scripts\\python.exe"`, `"args": ["-B", "-m", "musicbox_agent_mcp", "--workbench-url", "http://127.0.0.1:41735"]`。）
+
+2. **免安装兜底（直接指定入口脚本绝对路径，不依赖工作目录）**：
+
+```json
+{
+  "mcpServers": {
+    "musicbox": {
+      "command": "D:\\path\\to\\musicbox-web-dev\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-B",
+        "D:\\path\\to\\musicbox-web-dev\\musicbox_agent_mcp\\__main__.py",
+        "--workbench-url",
+        "http://127.0.0.1:41735"
+      ]
+    }
+  }
+}
+```
+
+> 若连接独立桌面端 `MusicBoxWorkbench.exe`，将 `--workbench-url` 改为 `http://127.0.0.1:41745`（或省略以使用默认值）。
+
+---
+
 ### 3. 日常配对与协作操作
 
-1. 在工作台左侧「AI 协作」面板点击 **开启 AI 配对**（会生成 3 分钟内有效的一次性配对码，形如 `XXXXX-XXXXX`）。
+1. 在工作台左侧「AI 协作」面板点击 **开启 AI 配对**（生成 3 分钟内有效的一次性配对码，形如 `XXXXX-XXXXX`）。
 2. 在你的 MCP 客户端用自然语言下发指令（例如：`配对码 ABCDE-FGHIJ，保留第 1–4 小节和全部主旋律，给第 5–8 小节伴奏减密度`）。
-3. 适配器仅将这 6 个固定工具暴露给模型：`musicbox_connect`、`musicbox_get_context`、`musicbox_inspect_score`、`musicbox_apply_batch`、`musicbox_validate`、`musicbox_request_status`。
+3. 适配器固定只将 6 个工具暴露给模型：`musicbox_connect`、`musicbox_get_context`、`musicbox_inspect_score`、`musicbox_apply_batch`、`musicbox_validate`、`musicbox_request_status`。
 4. 工作台支持随时介入：
-   - **暂停 / 恢复 AI**：暂停后拒收新写入，恢复后模型必须重新调用 `musicbox_get_context` 获取新 `revision`；
-   - **一键撤销（Ctrl+Z 或工具栏撤销）**：每批 `apply_batch` 仅记一条撤销历史，撤销同时自动暂停 AI 以防迟到写入覆盖用户操作；
-   - **断开会话**：立即吊销当前连接凭据；旧标签页关闭、切换工程/版本也会作废旧凭据。
+   - **暂停 / 恢复 AI**：暂停后后端拒收未获写入许可的指令，窗口提交前同步再验授权，恢复后模型须先重新调用 `musicbox_get_context` 获取新 `revision`；
+   - **一键撤销（Ctrl+Z 或工具栏撤销）**：每批 `apply_batch` 仅记一条撤销历史，撤销同时递增授权代次并自动暂停 AI；已过期或会话已失效的迟到命令不得落谱或改历史；
+   - **断开 / 切版 / 切换工程**：立即吊销会话并中止待处理轮询与写入授权。
 
 ### 4. 安全与隐私提示
 
 - 适配器所有诊断日志仅输出到 `stderr`，`stdout` 严格保留给 MCP JSON-RPC；`agent_token` 仅保存在适配器进程内存中，不落盘、不写入模型对话返回值。
-- 本地桥接强制校验请求 `Host` 与浏览器 `Origin` 同源回环，忽略系统代理变量（`trust_env=False`），且**不会**读取未勾选「允许读取关联原谱」时的原谱数据。
-- 若你使用的是连接云端大模型的 MCP 客户端，模型读取到的小节工作草稿音符数据取决于客户端自身的模型传输策略；若需全链路离线不联网，请配合本地大模型客户端使用。
+- 适配器强制仅接受 `127.0.0.1` / `localhost` / `[::1]` 的 `http://` 本地回环地址；本地桥接强制校验 `Host` 与 `Origin` 同源回环，忽略系统代理变量（`trust_env=False`），且**不会**读取未勾选「允许读取关联原谱」时的原谱数据。
+- 若你使用的是连接云端大模型的 MCP 客户端，模型读取到的小节工作草稿音符数据取决于客户端自身的传输策略；若需全链路离线运行，请配合本地大模型 MCP 客户端使用。
 

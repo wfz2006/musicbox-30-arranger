@@ -16,6 +16,7 @@ import {
   openAgentWindowSession,
   pollAgentWindowCommand,
   postAgentWindowAuth,
+  postAgentWindowAuthorize,
   postAgentWindowHeartbeat,
   postAgentWindowResult,
   regenerateAgentPairCode,
@@ -460,6 +461,8 @@ export const App: React.FC = () => {
   const collabWindowIdRef = useRef<string>(makeCollabWindowId());
   const collabAuthEpochRef = useRef<number>(1);
   const collabPausedRef = useRef<boolean>(false);
+  const activePollAbortRef = useRef<AbortController | null>(null);
+  const appliedAgentRequestsRef = useRef<Map<string, Record<string, unknown>>>(new Map());
   const collabBindingRef = useRef<CollabRevisionBinding>(
     mintCollabRevisionBinding({
       windowId: collabWindowIdRef.current,
@@ -523,6 +526,11 @@ export const App: React.FC = () => {
       const curr = collabSessionRef.current;
       collabAuthEpochRef.current += 1;
       collabPausedRef.current = false;
+      appliedAgentRequestsRef.current.clear();
+      if (activePollAbortRef.current) {
+        activePollAbortRef.current.abort();
+        activePollAbortRef.current = null;
+      }
       if (clearFeed) {
         setAgentActivityFeed([]);
       }
@@ -3084,28 +3092,58 @@ export const App: React.FC = () => {
   );
 
   const executePolledAgentCommand = useCallback(
-    async (sessionToken: string, cmd: PolledAgentCommand) => {
-      const failResult = (code: string, message: string, extra?: Record<string, unknown>) => ({
-        ok: false,
-        error: { code, message, ...extra },
+    async (
+      sessionToken: string,
+      cmd: PolledAgentCommand,
+      pollStartedAtMs: number,
+      signal: AbortSignal
+    ): Promise<{
+      resultPayload: { ok: boolean; data?: Record<string, unknown>; error?: Record<string, unknown> };
+      commitLeaseToken?: string;
+      sessionTerminated: boolean;
+    }> => {
+      const failResult = (
+        code: string,
+        message: string,
+        extra?: Record<string, unknown>,
+        sessionTerminated = false
+      ) => ({
+        resultPayload: {
+          ok: false,
+          error: { code, message, ...extra },
+        },
+        sessionTerminated,
+      });
+
+      const okResult = (data: Record<string, unknown>, commitLeaseToken?: string) => ({
+        resultPayload: { ok: true, data },
+        commitLeaseToken,
+        sessionTerminated: false,
       });
 
       const activeSess = collabSessionRef.current;
       if (!activeSess || activeSess.windowToken !== sessionToken) {
-        return failResult("SESSION_CLOSED", "协作会话已结束或已切换工程。");
+        return failResult("SESSION_CLOSED", "协作会话已结束或已切换工程。", undefined, true);
       }
       if (cmd.auth_epoch !== collabAuthEpochRef.current) {
         return failResult("AUTH_EPOCH_MISMATCH", "授权代次已改变，请重新读取工作台上下文。", {
           revision: collabBindingRef.current.token,
         });
       }
+      if (typeof cmd.expires_in_ms === "number") {
+        const elapsedSincePollStart = performance.now() - pollStartedAtMs;
+        if (cmd.expires_in_ms <= 200 || elapsedSincePollStart > cmd.expires_in_ms - 250) {
+          return failResult("COMMAND_EXPIRED", "命令到达工作台时已超过有效期限，拒绝继续执行。", {
+            revision: collabBindingRef.current.token,
+          });
+        }
+      }
 
       if (cmd.kind === "get_context") {
         const grp =
           arrangementGroupsRef.current.find((g) => g.groupId === activeGroupIdRef.current) ?? null;
-        return {
-          ok: true,
-          data: buildAgentContextData({
+        return okResult(
+          buildAgentContextData({
             collabBinding: collabBindingRef.current,
             activeView: activeViewRef.current,
             slotLabel: formatSlotDisplayLabel(activeViewRef.current, grp),
@@ -3118,8 +3156,8 @@ export const App: React.FC = () => {
             activeTrackId: activeTrackIdRef.current,
             profile: profileRef.current,
             liveHints: liveHintsRef.current,
-          }),
-        };
+          })
+        );
       }
 
       if (cmd.kind === "inspect_score") {
@@ -3129,7 +3167,7 @@ export const App: React.FC = () => {
         const trackId = typeof cmd.payload.track_id === "string" ? cmd.payload.track_id : undefined;
         const cursor = typeof cmd.payload.cursor === "string" ? cmd.payload.cursor : undefined;
         const pageLimit = Number(cmd.payload.page_limit ?? 128);
-        return inspectScoreSlice({
+        const slicePayload = inspectScoreSlice({
           target,
           fromMeasure,
           toMeasure,
@@ -3149,6 +3187,10 @@ export const App: React.FC = () => {
           sourceScore: sourceScoreRef.current,
           sourceRevision: `src_${ownershipRef.current.contextEpoch}_${ownershipRef.current.importSeq}`,
         });
+        return {
+          resultPayload: slicePayload as { ok: boolean; data?: Record<string, unknown>; error?: Record<string, unknown> },
+          sessionTerminated: false,
+        };
       }
 
       if (cmd.kind === "validate") {
@@ -3207,16 +3249,13 @@ export const App: React.FC = () => {
             }
             return nextSession;
           });
-          return {
-            ok: true,
-            data: {
-              revision: capturedToken,
-              physical_revision_id: val.revision_id,
-              passed: val.passed,
-              issue_count: val.issues.length,
-              issues: val.issues,
-            },
-          };
+          return okResult({
+            revision: capturedToken,
+            physical_revision_id: val.revision_id,
+            passed: val.passed,
+            issue_count: val.issues.length,
+            issues: val.issues,
+          });
         } catch (err) {
           const msg = err instanceof ApiError ? err.message : String(err);
           const code = err instanceof ApiError ? err.code : "VALIDATE_FAILED";
@@ -3225,6 +3264,16 @@ export const App: React.FC = () => {
       }
 
       if (cmd.kind === "apply_batch") {
+        const isEditorBusyNow = () => {
+          const isAuditionActive = playingRef.current || (playerRef.current?.isPlayingOrPending() ?? false);
+          return (
+            isAuditionActive ||
+            anyModalOpenRef.current ||
+            controlsBusyRef.current ||
+            activeBusyGesturesRef.current.size > 0
+          );
+        };
+
         if (collabPausedRef.current || collabSessionRef.current?.status === "paused") {
           return failResult("COLLAB_PAUSED", "用户已暂停 AI 协作，需点击「恢复写入」后再读取新版本。", {
             revision: collabBindingRef.current.token,
@@ -3235,24 +3284,136 @@ export const App: React.FC = () => {
             revision: collabBindingRef.current.token,
           });
         }
-        const isAuditionActive = playingRef.current || (playerRef.current?.isPlayingOrPending() ?? false);
-        const isEditorBusy =
-          isAuditionActive ||
-          anyModalOpenRef.current ||
-          controlsBusyRef.current ||
-          activeBusyGesturesRef.current.size > 0;
-        if (isEditorBusy) {
+        if (isEditorBusyNow()) {
           return failResult(
             "EDITOR_BUSY",
             "用户正在试听、拖动交互或处理弹窗，本次 AI 编辑未提交（用户操作优先）。",
             { revision: collabBindingRef.current.token }
           );
         }
+        if ((activeViewRef.current as string) === "source" || !targetRevisionRef.current) {
+          return failResult("NO_EDITABLE_SCORE", "当前视图不可编辑，未执行写谱。");
+        }
 
         const expectedRevision = String(cmd.payload.expected_revision ?? "");
         const reason = String(cmd.payload.reason ?? "").trim();
         const requestId = String(cmd.payload.request_id ?? "");
         const operations = (Array.isArray(cmd.payload.operations) ? cmd.payload.operations : []) as AgentEditOp[];
+
+        if (collabBindingRef.current.token !== expectedRevision) {
+          return failResult(
+            "REVISION_CONFLICT",
+            "协作版本已变化，请先重新读取上下文后再提交。",
+            { revision: collabBindingRef.current.token }
+          );
+        }
+
+        // Belt-and-suspenders idempotency check: never re-execute an already committed requestId in this session.
+        if (requestId) {
+          const priorReceipt = appliedAgentRequestsRef.current.get(requestId);
+          if (priorReceipt) {
+            return {
+              resultPayload: priorReceipt as { ok: boolean; data?: Record<string, unknown>; error?: Record<string, unknown> },
+              sessionTerminated: false,
+            };
+          }
+        }
+
+        // Ask backend broker to confirm command validity & mint a short-lived non-extending write lease.
+        const authStartMs = performance.now();
+        let authHttp = 0;
+        let authBody: Record<string, unknown>;
+        try {
+          const authResp = await postAgentWindowAuthorize(
+            sessionToken,
+            {
+              command_id: cmd.command_id,
+              auth_epoch: cmd.auth_epoch,
+              expected_revision: expectedRevision,
+            },
+            signal
+          );
+          authHttp = authResp.httpStatus;
+          authBody = authResp.body;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return failResult("SESSION_CLOSED", "等待写入授权期间协作窗口已断开或切换。", undefined, true);
+          }
+          return failResult("SESSION_CLOSED", `向工作台服务申请写入授权失败: ${String(err)}`);
+        }
+
+        if (authHttp === 401) {
+          const errObj = (authBody.error ?? {}) as Record<string, unknown>;
+          return failResult(
+            String(errObj.code ?? "SESSION_CLOSED"),
+            String(errObj.message ?? "协作会话已关闭或失效，拒绝改谱。"),
+            undefined,
+            true
+          );
+        }
+        const authData =
+          authBody.ok === true && typeof authBody.data === "object" && authBody.data
+            ? (authBody.data as Record<string, unknown>)
+            : null;
+        if (!authData || authData.authorized !== true) {
+          const errObj = (authBody.error ?? {}) as Record<string, unknown>;
+          return failResult(
+            String(errObj.code ?? "COMMAND_EXPIRED"),
+            String(errObj.message ?? "后端拒绝授予写入授权，未修改当前谱面。"),
+            { revision: collabBindingRef.current.token }
+          );
+        }
+
+        const leaseToken = typeof authData.lease_token === "string" ? authData.lease_token : "";
+        const grantTtlMs = Number(authData.grant_ttl_ms ?? 0);
+        const serverAuthEpoch = Number(authData.auth_epoch ?? -1);
+        const elapsedSinceAuthStartMs = performance.now() - authStartMs;
+        if (
+          !leaseToken ||
+          !Number.isFinite(grantTtlMs) ||
+          grantTtlMs < 250 ||
+          elapsedSinceAuthStartMs > grantTtlMs - 150
+        ) {
+          return failResult(
+            "COMMAND_EXPIRED",
+            "短时写入授权已超出有效时限，未修改当前谱面。",
+            { revision: collabBindingRef.current.token }
+          );
+        }
+
+        // Synchronous pre-commit guard immediately before agentBatchHandlerRef.current (ZERO awaits between check and commit).
+        const latestSess = collabSessionRef.current;
+        if (!latestSess || latestSess.windowToken !== sessionToken) {
+          return failResult("SESSION_CLOSED", "等待写入授权期间协作会话已断开或切版。", undefined, true);
+        }
+        if (collabPausedRef.current || latestSess.status === "paused") {
+          return failResult("COLLAB_PAUSED", "用户已暂停 AI 协作，拒绝改谱。", {
+            revision: collabBindingRef.current.token,
+          });
+        }
+        if (cmd.auth_epoch !== collabAuthEpochRef.current || serverAuthEpoch !== collabAuthEpochRef.current) {
+          return failResult("AUTH_EPOCH_MISMATCH", "授权代次在最终提交前已变化，命令已作废。", {
+            revision: collabBindingRef.current.token,
+          });
+        }
+        if (isEditorBusyNow()) {
+          return failResult(
+            "EDITOR_BUSY",
+            "用户正在试听、拖动交互或处理弹窗，本次 AI 编辑未提交（用户操作优先）。",
+            { revision: collabBindingRef.current.token }
+          );
+        }
+        if ((activeViewRef.current as string) === "source" || !targetRevisionRef.current) {
+          return failResult("NO_EDITABLE_SCORE", "当前视图不可编辑，未执行写谱。");
+        }
+        if (collabBindingRef.current.token !== expectedRevision) {
+          return failResult(
+            "REVISION_CONFLICT",
+            "等待写入授权期间谱面修订已发生变化，已拒绝提交。",
+            { revision: collabBindingRef.current.token }
+          );
+        }
+
         const commitRes = agentBatchHandlerRef.current(expectedRevision, operations);
 
         const nowLabel = new Date().toLocaleTimeString("zh-CN", {
@@ -3281,9 +3442,8 @@ export const App: React.FC = () => {
           const liveHintCount = updatedScore
             ? collectLiveMechanismHints(updatedScore, profileRef.current).length
             : 0;
-          return {
-            ok: true,
-            data: {
+          const out = okResult(
+            {
               status: "applied",
               request_id: requestId,
               reason,
@@ -3294,7 +3454,17 @@ export const App: React.FC = () => {
               live_hint_count: liveHintCount,
               summary_text: summaryText,
             },
-          };
+            leaseToken
+          );
+          if (requestId) {
+            appliedAgentRequestsRef.current.set(requestId, out.resultPayload);
+            while (appliedAgentRequestsRef.current.size > 128) {
+              const oldest = appliedAgentRequestsRef.current.keys().next().value;
+              if (oldest === undefined) break;
+              appliedAgentRequestsRef.current.delete(oldest);
+            }
+          }
+          return out;
         }
 
         if (commitRes.ok && commitRes.status === "no_change") {
@@ -3316,9 +3486,8 @@ export const App: React.FC = () => {
               ...prev,
             ].slice(0, 20)
           );
-          return {
-            ok: true,
-            data: {
+          const out = okResult(
+            {
               status: "no_change",
               code: "NO_CHANGE",
               request_id: requestId,
@@ -3328,7 +3497,12 @@ export const App: React.FC = () => {
               created_note_ids: [],
               stats: commitRes.stats,
             },
-          };
+            leaseToken
+          );
+          if (requestId) {
+            appliedAgentRequestsRef.current.set(requestId, out.resultPayload);
+          }
+          return out;
         }
 
         return failResult(commitRes.code, commitRes.message, {
@@ -3364,6 +3538,33 @@ export const App: React.FC = () => {
     if (!activeCollabWindowToken) return;
     let disposed = false;
     const ac = new AbortController();
+    activePollAbortRef.current = ac;
+
+    // Periodic heartbeat keeps session alive even while a poll or result POST is slow, without delaying poll expiry.
+    const heartbeatTimer = window.setInterval(() => {
+      if (disposed) return;
+      const currentSession = collabSessionRef.current;
+      if (!currentSession || currentSession.windowToken !== activeCollabWindowToken) return;
+      const grp = arrangementGroupsRef.current.find((g) => g.groupId === activeGroupIdRef.current) ?? null;
+      void postAgentWindowHeartbeat(activeCollabWindowToken, {
+        slot_label: formatSlotDisplayLabel(activeViewRef.current, grp),
+        editable: collabBindingRef.current.editable,
+        collab_revision: collabBindingRef.current.token,
+      })
+        .then((hbRes) => {
+          if (disposed) return;
+          if (hbRes.ok === false) {
+            const errObj = (hbRes.error ?? {}) as Record<string, unknown>;
+            const code = String(errObj.code ?? "");
+            if (code === "UNAUTHORIZED" || code === "SESSION_CLOSED") {
+              appliedAgentRequestsRef.current.clear();
+              collabSessionRef.current = null;
+              setCollabSession(null);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 4000);
 
     const loop = async () => {
       while (!disposed) {
@@ -3372,6 +3573,7 @@ export const App: React.FC = () => {
           break;
         }
         try {
+          const pollStartedAtMs = performance.now();
           const { httpStatus, body } = await pollAgentWindowCommand(
             activeCollabWindowToken,
             ac.signal,
@@ -3382,6 +3584,7 @@ export const App: React.FC = () => {
             const errObj = (body.error ?? {}) as Record<string, unknown>;
             const code = String(errObj.code ?? "SESSION_CLOSED");
             if (code === "UNAUTHORIZED" || code === "SESSION_CLOSED") {
+              appliedAgentRequestsRef.current.clear();
               collabSessionRef.current = null;
               setCollabSession(null);
               break;
@@ -3420,11 +3623,26 @@ export const App: React.FC = () => {
           const cmds = Array.isArray(data.commands) ? (data.commands as PolledAgentCommand[]) : [];
           for (const cmd of cmds) {
             if (disposed) break;
-            const resPayload = await executePolledAgentCommand(activeCollabWindowToken, cmd);
-            if (disposed) break;
-            await postAgentWindowResult(activeCollabWindowToken, cmd.command_id, resPayload).catch(
-              () => {}
+            const outcome = await executePolledAgentCommand(
+              activeCollabWindowToken,
+              cmd,
+              pollStartedAtMs,
+              ac.signal
             );
+            if (disposed) break;
+            await postAgentWindowResult(
+              activeCollabWindowToken,
+              cmd.command_id,
+              outcome.resultPayload,
+              outcome.commitLeaseToken
+            ).catch(() => {});
+            if (outcome.sessionTerminated) {
+              appliedAgentRequestsRef.current.clear();
+              collabSessionRef.current = null;
+              setCollabSession(null);
+              disposed = true;
+              break;
+            }
           }
         } catch (err) {
           if (disposed || (err instanceof DOMException && err.name === "AbortError")) {
@@ -3438,6 +3656,10 @@ export const App: React.FC = () => {
     void loop();
     return () => {
       disposed = true;
+      window.clearInterval(heartbeatTimer);
+      if (activePollAbortRef.current === ac) {
+        activePollAbortRef.current = null;
+      }
       ac.abort();
     };
   }, [activeCollabWindowToken, executePolledAgentCommand]);

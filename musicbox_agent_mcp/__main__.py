@@ -2,7 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
+
+if __package__ in (None, ""):
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    __package__ = "musicbox_agent_mcp"
 
 from . import configure_stderr_logging
 from .client import DEFAULT_WORKBENCH_URL, LoopbackAgentClient, resolve_workbench_url

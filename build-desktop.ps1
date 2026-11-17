@@ -97,6 +97,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $RequiredPaths = @(
     (Join-Path $AppDir "MusicBoxWorkbench.exe"),
+    (Join-Path $AppDir "MusicBoxAgent.exe"),
     (Join-Path $AppDir "README-试用.txt"),
     (Join-Path $AppDir "THIRD-PARTY-LICENSES.txt"),
     (Join-Path $AppDir "_internal\web\dist\index.html"),

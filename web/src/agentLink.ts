@@ -58,6 +58,8 @@ export interface PolledAgentCommand {
   auth_epoch: number;
   allow_source_read: boolean;
   expires_at: number;
+  expires_in_ms?: number;
+  command_ttl_ms?: number;
   payload: Record<string, unknown>;
 }
 
@@ -544,20 +546,46 @@ export async function postAgentWindowHeartbeat(
   return parseAgentApiJson(res);
 }
 
+export async function postAgentWindowAuthorize(
+  windowToken: string,
+  params: {
+    command_id: string;
+    auth_epoch: number;
+    expected_revision?: string;
+  },
+  signal?: AbortSignal
+): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
+  const res = await fetch("/api/v1/agent/window/authorize", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Musicbox-Window-Token": windowToken,
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+  return { httpStatus: res.status, body: await parseAgentApiJson(res) };
+}
+
 export async function postAgentWindowResult(
   windowToken: string,
   commandId: string,
-  result: { ok: boolean; data?: Record<string, unknown>; error?: Record<string, unknown> }
-): Promise<Record<string, unknown>> {
+  result: { ok: boolean; data?: Record<string, unknown>; error?: Record<string, unknown> },
+  commitLeaseToken?: string
+): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
+  const payload: Record<string, unknown> = { command_id: commandId, result };
+  if (commitLeaseToken) {
+    payload.commit_lease_token = commitLeaseToken;
+  }
   const res = await fetch("/api/v1/agent/window/result", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Musicbox-Window-Token": windowToken,
     },
-    body: JSON.stringify({ command_id: commandId, result }),
+    body: JSON.stringify(payload),
   });
-  return parseAgentApiJson(res);
+  return { httpStatus: res.status, body: await parseAgentApiJson(res) };
 }
 
 export async function closeAgentWindowSession(

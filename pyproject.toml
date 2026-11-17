@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "musicbox-workbench"
+version = "0.1.0"
+description = "Thirty-Note Music Box Workbench and local loopback MCP stdio adapter."
+readme = "agent/USAGE.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3.0,<3",
+    "httpx>=0.28.1,<1",
+    "pydantic>=2.10,<3",
+]
+
+[project.scripts]
+musicbox-agent-mcp = "musicbox_agent_mcp.__main__:main"
+
+[tool.setuptools]
+packages = [
+    "musicbox_agent_mcp",
+    "musicbox_core",
+    "musicbox_web",
+    "musicbox_desktop",
+]

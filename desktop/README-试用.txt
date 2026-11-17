@@ -1,5 +1,5 @@
 ====================================================================
-三十音八音盒工作台 Windows 本地试用版 (v0.1.0-w8-rc.1)
+三十音八音盒工作台 Windows 本地试用版 (v0.1.0-w8-rc.2)
 ====================================================================
 
 1. 运行环境要求
@@ -7,16 +7,27 @@
 - 必需组件：Microsoft Edge WebView2 Runtime（Windows 11 通常已自带）。
   若启动提示缺少 WebView2，可按提示打开微软官方下载页安装 Evergreen Runtime：
   https://developer.microsoft.com/en-us/microsoft-edge/webview2/
-- 无需预先安装 Python、Node.js 或启动浏览器/终端，全部功能均可在离线状态下本地运行。
+- 工作台界面、音频合成、规则校验与双格式导出均可在不安装 Python、Node.js 且完全离线环境下运行；随包附带的 `MusicBoxAgent.exe` 为本机 MCP stdio 适配器（同样免 Python），需配合用户自备的外部 MCP 客户端（如 Claude Code / Cursor / Claude Desktop / 本地大模型客户端）使用。
 
 2. 使用方法
-1) 将本压缩包完整解压到一个可写目录（例如桌面或 D:\MusicBoxWorkbench；请勿直接在压缩包预览窗口中双击运行，且保持 MusicBoxWorkbench.exe 与 _internal 文件夹在同一目录下）。
-2) 双击目录中的 `MusicBoxWorkbench.exe` 启动独立桌面窗口。
-3) 可执行的操作：
+1) 将本压缩包完整解压到一个可写目录（例如桌面或 D:\MusicBoxWorkbench；支持中文和空格路径；请勿直接在压缩包预览窗口中双击运行，且保持 MusicBoxWorkbench.exe、MusicBoxAgent.exe 与 _internal 文件夹在同一目录下）。
+2) 双击目录中的 `MusicBoxWorkbench.exe` 启动独立桌面窗口（无控制台黑窗）。
+3) 若需启用外部 AI 实时编曲协作：
+   - 在外部 MCP 客户端的 `mcpServers` 配置中，直接将 `command` 设为本解压目录中 `MusicBoxAgent.exe` 的**绝对路径**，例如：
+     {
+       "mcpServers": {
+         "musicbox": {
+           "command": "D:\\MusicBoxWorkbench\\MusicBoxAgent.exe",
+           "args": []
+         }
+       }
+     }
+   - 默认通过本机回环连接 `http://127.0.0.1:41745`（若需连仓库脚本工作台可传 `--workbench-url http://127.0.0.1:41735`），无论外部客户端的当前工作目录在哪里都可直接启动；`stdout` 仅输出 MCP 协议，日志输出到 `stderr`。
+   - 在工作台左侧「AI 协作」面板点击「开启 AI 配对」获取一次性配对码并发送给你的 MCP 客户端，即可实时读写工作草稿，并随时暂停/恢复、Ctrl+Z 撤销整批或断开会话。
+4) 工作台常规操作：
    - 直接从空白画布手工写音（支持 Shift+←/→ 改时值、Alt 微调、Shift+标尺拖选循环、Ctrl+滚轮缩放、底栏力度条与实时机芯提醒），切换四种本地合成音色（清亮/柔和八音盒、钢琴、钟琴）并调节音量；
    - 在左侧音轨栏新建、重命名、设置逐轨音色/音量/静音/独听并跨轨移动所选音符；试听设置存工程，主导出仍输出完整 30 音机芯谱；
    - 通过「导入」菜单导入钢琴 MIDI (.mid) 或 MusicXML (.musicxml / .mxl) 原谱，选择主旋律声部并生成「简洁版 / 流动版」，在卷帘中对照试听与局部改编；
-   - 在左侧「AI 协作」面板点击「开启 AI 配对」可生成一次性配对码，配合本机独立 MCP stdio 适配器（`python -B -m musicbox_agent_mcp --workbench-url http://127.0.0.1:41745`，详见仓库 `agent/USAGE.md`）实时读写工作草稿，支持随时暂停/恢复、整批 Ctrl+Z 撤销与断开连接。
    - 点击「保存工程」将工程保存为 `.musicbox.json` 文件，或从菜单导出验证通过的 `.mid` / `.musicxml`；桌面端均会弹出 Windows 原生文件保存对话框。
 
 3. 数据保存与路径说明

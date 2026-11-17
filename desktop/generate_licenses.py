@@ -20,6 +20,8 @@ PYTHON_ROOT_PACKAGES = (
     "pythonnet",
     "clr_loader",
     "bottle",
+    "mcp",
+    "httpx",
 )
 
 

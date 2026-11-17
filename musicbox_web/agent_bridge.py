@@ -21,6 +21,9 @@ API_VERSION = 1
 DEFAULT_PAIR_TTL_S = 180.0
 DEFAULT_HEARTBEAT_TTL_S = 12.0
 DEFAULT_COMMAND_TTL_S = 15.0
+MIN_COMMIT_LEASE_REMAINING_S = 0.25
+MAX_COMMIT_LEASE_TTL_S = 2.0
+LEASE_RECEIPT_GRACE_S = 12.0
 MAX_QUEUE_DEPTH = 16
 MAX_REQUEST_RECORDS = 256
 MAX_CONNECT_FAILURES = 5
@@ -221,17 +224,27 @@ class PendingCommand:
     delivered: bool = False
     finished: bool = False
     request_id: str | None = None
+    lease_token: str | None = None
+    lease_auth_epoch: int | None = None
+    lease_expected_revision: str | None = None
+    lease_expires_at: float | None = None
+    receipt_grace_until: float | None = None
     response_payload: dict[str, Any] | None = None
     done_event: asyncio.Event | None = None
     done_loop: asyncio.AbstractEventLoop | None = None
 
-    def to_wire(self) -> dict[str, Any]:
+    def to_wire(self, now: float | None = None) -> dict[str, Any]:
+        cur = self.created_at if now is None else now
+        expires_in_ms = max(0, int((self.expires_at - cur) * 1000))
+        command_ttl_ms = max(0, int((self.expires_at - self.created_at) * 1000))
         return {
             "command_id": self.command_id,
             "kind": self.kind,
             "auth_epoch": self.auth_epoch,
             "allow_source_read": self.allow_source_read,
             "expires_at": self.expires_at,
+            "expires_in_ms": expires_in_ms,
+            "command_ttl_ms": command_ttl_ms,
             "payload": self.payload,
         }
 
@@ -334,10 +347,21 @@ class AgentBridgeManager:
 
     def _expire_stale_commands_locked(self, sess: AgentSession, now: float) -> None:
         for cmd in list(sess.commands_by_id.values()):
-            if not cmd.finished and now >= cmd.expires_at:
+            if cmd.finished:
+                continue
+            if cmd.lease_token is not None:
+                grace_deadline = cmd.receipt_grace_until if cmd.receipt_grace_until is not None else cmd.expires_at
+                if now >= grace_deadline:
+                    err_body = _err_payload(
+                        "RECEIPT_UNCONFIRMED",
+                        "已授权写入命令未收到窗口回执，状态尚未确认，请调用 musicbox_get_context 核对最新谱面。",
+                    )
+                    self._finish_command_locked(sess, cmd, err_body, "rejected")
+                continue
+            if now >= cmd.expires_at:
                 err_body = _err_payload(
-                    "COMMAND_TIMEOUT",
-                    "工作台窗口未在有效期内确认该命令（可能忙或已离开）。",
+                    "COMMAND_EXPIRED",
+                    "工作台窗口未在有效期内授权并执行该命令，命令已过期失效。",
                 )
                 self._finish_command_locked(sess, cmd, err_body, "expired")
 
@@ -575,6 +599,9 @@ class AgentBridgeManager:
                 for cmd in list(sess.commands_by_id.values()):
                     if cmd.finished:
                         continue
+                    if cmd.lease_token is not None and cmd.kind == "apply_batch":
+                        # Do not discard an already-leased commit receipt that may already have applied synchronously before pause/undo.
+                        continue
                     if cmd.auth_epoch != sess.auth_epoch:
                         code = "COLLAB_PAUSED" if sess.paused and cmd.kind == "apply_batch" else "AUTH_EPOCH_MISMATCH"
                         msg = (
@@ -664,11 +691,12 @@ class AgentBridgeManager:
             try:
                 queued = self._pop_next_deliverable_locked(sess)
                 if queued is not None:
+                    now_wire = self._clock()
                     return (
                         200,
                         _ok_payload(
                             {
-                                "commands": [queued.to_wire()],
+                                "commands": [queued.to_wire(now_wire)],
                                 "connected": sess.agent_token is not None,
                                 "paused": sess.paused,
                                 "auth_epoch": sess.auth_epoch,
@@ -692,11 +720,12 @@ class AgentBridgeManager:
                     return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭。")
                 sess2.last_seen_at = self._clock()
                 queued = self._pop_next_deliverable_locked(sess2)
+                now_wire = self._clock()
                 return (
                     200,
                     _ok_payload(
                         {
-                            "commands": [queued.to_wire()] if queued is not None else [],
+                            "commands": [queued.to_wire(now_wire)] if queued is not None else [],
                             "connected": sess2.agent_token is not None,
                             "paused": sess2.paused,
                             "auth_epoch": sess2.auth_epoch,
@@ -719,12 +748,106 @@ class AgentBridgeManager:
                 return cmd
         return None
 
+    def authorize_window_command(
+        self,
+        window_token: str | None,
+        *,
+        command_id: str,
+        auth_epoch: int,
+        expected_revision: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            sess = self._require_window_locked(window_token)
+            if sess is None:
+                return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭、已断开或因心跳超时失效。")
+            sess.last_seen_at = now
+            if sess.agent_token is None:
+                return 409, _err_payload("UNAUTHORIZED", "外部 agent 连接已断开。")
+
+            cmd = sess.commands_by_id.get(command_id)
+            if cmd is None:
+                return 404, _err_payload("UNKNOWN_COMMAND", f"未找到命令 '{command_id}' 或已不属于当前会话。")
+            if cmd.finished:
+                existing_code = str(((cmd.response_payload or {}).get("error") or {}).get("code") or "COMMAND_ALREADY_FINISHED")
+                err_code = "COMMAND_EXPIRED" if existing_code == "COMMAND_EXPIRED" else "COMMAND_ALREADY_FINISHED"
+                return 409, _err_payload(err_code, "该命令已结束（过期、取消或已执行），不可再修改谱面。")
+            if cmd.lease_token is not None:
+                return 409, _err_payload("COMMAND_ALREADY_LEASED", "该命令已领取一次性写入授权，禁止重复执行。")
+
+            remaining_s = cmd.expires_at - now
+            if remaining_s < MIN_COMMIT_LEASE_REMAINING_S:
+                err_body = _err_payload(
+                    "COMMAND_EXPIRED",
+                    "工作台命令已超过有效期限，拒绝授出写入许可。",
+                )
+                self._finish_command_locked(sess, cmd, err_body, "expired")
+                return 409, err_body
+
+            if sess.paused:
+                err_body = _err_payload(
+                    "COLLAB_PAUSED",
+                    "AI 协作当前处于暂停状态，未执行本次写入。",
+                    revision=sess.collab_revision or None,
+                )
+                self._finish_command_locked(sess, cmd, err_body, "rejected")
+                return 409, err_body
+
+            if int(auth_epoch) != sess.auth_epoch or cmd.auth_epoch != sess.auth_epoch:
+                err_body = _err_payload(
+                    "AUTH_EPOCH_MISMATCH",
+                    "授权代次已变更（如暂停/撤销/切版），命令已作废。",
+                    revision=sess.collab_revision or None,
+                )
+                self._finish_command_locked(sess, cmd, err_body, "rejected")
+                return 409, err_body
+
+            cmd_exp_rev = cmd.payload.get("expected_revision")
+            if expected_revision is not None and isinstance(cmd_exp_rev, str) and cmd_exp_rev != expected_revision:
+                err_body = _err_payload(
+                    "REVISION_CONFLICT",
+                    "协作版本已变更，已拒绝提交。",
+                    revision=expected_revision,
+                )
+                self._finish_command_locked(sess, cmd, err_body, "rejected")
+                return 409, err_body
+
+            if sess.collab_revision and isinstance(cmd_exp_rev, str) and sess.collab_revision != cmd_exp_rev:
+                err_body = _err_payload(
+                    "REVISION_CONFLICT",
+                    "工作台最新修订已变更，请先重新读取上下文。",
+                    revision=sess.collab_revision,
+                )
+                self._finish_command_locked(sess, cmd, err_body, "rejected")
+                return 409, err_body
+
+            grant_s = min(MAX_COMMIT_LEASE_TTL_S, remaining_s)
+            cmd.lease_token = secrets.token_urlsafe(24)
+            cmd.lease_auth_epoch = sess.auth_epoch
+            cmd.lease_expected_revision = cmd_exp_rev if isinstance(cmd_exp_rev, str) else expected_revision
+            cmd.lease_expires_at = now + grant_s
+            cmd.receipt_grace_until = max(cmd.expires_at, cmd.lease_expires_at) + LEASE_RECEIPT_GRACE_S
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "authorized": True,
+                        "command_id": cmd.command_id,
+                        "lease_token": cmd.lease_token,
+                        "auth_epoch": sess.auth_epoch,
+                        "expected_revision": cmd.lease_expected_revision,
+                        "grant_ttl_ms": int(grant_s * 1000),
+                    }
+                ),
+            )
+
     def submit_window_result(
         self,
         window_token: str | None,
         *,
         command_id: str,
         result_payload: dict[str, Any],
+        commit_lease_token: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         now = self._clock()
         with self._lock:
@@ -740,9 +863,21 @@ class AgentBridgeManager:
 
             clean_result = _sanitize_plain(result_payload)
             ok_flag = bool(clean_result.get("ok"))
+            if cmd.kind == "apply_batch" and ok_flag:
+                if (
+                    not cmd.lease_token
+                    or not commit_lease_token
+                    or not hmac.compare_digest(cmd.lease_token, commit_lease_token)
+                ):
+                    return 409, _err_payload(
+                        "MISSING_WRITE_LEASE",
+                        "写入回执缺少有效的一次性写入授权令牌，拒绝确认。",
+                    )
+
             data_obj = clean_result.get("data", {}) if ok_flag and isinstance(clean_result.get("data"), dict) else {}
             if ok_flag and isinstance(data_obj.get("revision"), str):
-                sess.collab_revision = data_obj["revision"]
+                if cmd.kind != "apply_batch" or cmd.lease_auth_epoch == sess.auth_epoch:
+                    sess.collab_revision = data_obj["revision"]
             wrapped = {
                 "api_version": API_VERSION,
                 "ok": ok_flag,
@@ -779,10 +914,18 @@ class AgentBridgeManager:
                 rec = sess.requests_by_id.get(req_id)
                 if rec is None:
                     return 200, _err_payload("UNKNOWN_REQUEST", f"未查询到请求 '{req_id}'。")
+                cmd_obj = sess.commands_by_id.get(rec.command_id)
                 data: dict[str, Any] = {
                     "request_id": rec.request_id,
                     "status": rec.status,
                 }
+                if rec.status == "pending":
+                    is_leased = bool(cmd_obj is not None and cmd_obj.lease_token is not None)
+                    data["unconfirmed"] = True
+                    data["authorized"] = is_leased
+                    data["delivery_state"] = (
+                        "authorized_awaiting_receipt" if is_leased else "queued_or_in_flight"
+                    )
                 if rec.receipt is not None:
                     data["receipt"] = rec.receipt
                 return 200, _ok_payload(data)
@@ -1060,6 +1203,29 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
         )
         return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
 
+    @router.post("/window/authorize")
+    async def window_authorize(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
+        if not isinstance(body, dict) or not isinstance(body.get("command_id"), str):
+            return _err_response(400, "INVALID_OPERATION", "window/authorize requires command_id string.")
+        auth_epoch_raw = body.get("auth_epoch")
+        if not isinstance(auth_epoch_raw, int) or isinstance(auth_epoch_raw, bool):
+            return _err_response(400, "INVALID_OPERATION", "window/authorize requires integer auth_epoch.")
+        exp_rev = body.get("expected_revision")
+        status_code, payload = manager.authorize_window_command(
+            request.headers.get("x-musicbox-window-token"),
+            command_id=body["command_id"],
+            auth_epoch=auth_epoch_raw,
+            expected_revision=str(exp_rev) if isinstance(exp_rev, str) else None,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
     @router.post("/window/result")
     async def window_result(request: Request) -> JSONResponse:
         guard = _validate_loopback_and_origin(request)
@@ -1071,10 +1237,12 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
         if not isinstance(body, dict) or not isinstance(body.get("command_id"), str):
             return _err_response(400, "INVALID_OPERATION", "window/result requires command_id string.")
+        lease_raw = body.get("commit_lease_token")
         status_code, payload = manager.submit_window_result(
             request.headers.get("x-musicbox-window-token"),
             command_id=body["command_id"],
             result_payload=body.get("result") if isinstance(body.get("result"), dict) else body,
+            commit_lease_token=str(lease_raw) if isinstance(lease_raw, str) else None,
         )
         return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
 

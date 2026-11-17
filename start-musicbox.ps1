@@ -807,10 +807,16 @@ $stateObj = [ordered]@{
 $stateJson = $stateObj | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($StateFile, $stateJson, [System.Text.UTF8Encoding]::new($false))
 
+$McpAgentExe = Join-Path $RootDir ".venv\Scripts\musicbox-agent-mcp.exe"
+$McpMainScript = Join-Path $RootDir "musicbox_agent_mcp\__main__.py"
 Write-Output "[完成] 三十音八音盒本机工作台已就绪："
 Write-Output ("  访问地址: {0}" -f $BaseUrl)
 Write-Output ("  启动进程 PID: {0} -> 实际监听 PID: {1}" -f $launchedPid, $verifiedListenerPid)
-Write-Output ("  AI 协作(MCP stdio): .\.venv\Scripts\python.exe -B -m musicbox_agent_mcp --workbench-url {0}" -f $BaseUrl)
+if (Test-Path -LiteralPath $McpAgentExe) {
+    Write-Output ("  AI 协作(MCP stdio): `"{0}`" --workbench-url {1}" -f $McpAgentExe, $BaseUrl)
+} else {
+    Write-Output ("  AI 协作(MCP stdio): `"{0}`" -B `"{1}`" --workbench-url {2}" -f $PythonExe, $McpMainScript, $BaseUrl)
+}
 Write-Output "  在工作台左栏点击「开启 AI 配对」即可获得一次性配对码（说明见 agent/USAGE.md）"
 Write-Output ("  停止命令: .\start-musicbox.ps1 -Stop")
 

@@ -289,11 +289,23 @@ class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
                     cmds = p.json()["data"]["commands"]
                     self.assertEqual(len(cmds), 1)
                     cmd = cmds[0]
+                    auth = await client.post(
+                        "/api/v1/agent/window/authorize",
+                        headers={"x-musicbox-window-token": wt},
+                        json={
+                            "command_id": cmd["command_id"],
+                            "auth_epoch": cmd["auth_epoch"],
+                            "expected_revision": cmd["payload"]["expected_revision"],
+                        },
+                    )
+                    self.assertEqual(auth.status_code, 200)
+                    lease_tok = auth.json()["data"]["lease_token"]
                     await client.post(
                         "/api/v1/agent/window/result",
                         headers={"x-musicbox-window-token": wt},
                         json={
                             "command_id": cmd["command_id"],
+                            "commit_lease_token": lease_tok,
                             "result": {"ok": True, "data": {"status": "applied", "revision": "r2"}},
                         },
                     )
@@ -344,6 +356,165 @@ class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
                 self.assertEqual(pre_res.status_code, 200)
                 self.assertFalse(pre_res.json()["ok"])
                 self.assertEqual(pre_res.json()["error"]["code"], "COLLAB_PAUSED")
+
+        asyncio.run(run())
+
+    def test_write_lease_expiry_late_result_and_pause_after_delivery(self) -> None:
+        async def run() -> None:
+            now = [300.0]
+            mgr = AgentBridgeManager(
+                clock=lambda: now[0],
+                pair_ttl_s=60.0,
+                heartbeat_ttl_s=12.0,
+                command_ttl_s=15.0,
+            )
+            app = create_app(agent_bridge=mgr)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50001)),
+                base_url="http://127.0.0.1:41745",
+            ) as client:
+                opened = (
+                    await client.post(
+                        "/api/v1/agent/window/open",
+                        headers={"origin": "http://127.0.0.1:41745"},
+                        json={"window_id": "w_r1", "slot_label": "盒谱编辑", "editable": True, "collab_revision": "rev0", "auth_epoch": 1},
+                    )
+                ).json()["data"]
+                wt, pc = opened["window_token"], opened["pair_code"]
+                agent_tok = (await client.post("/api/v1/agent/connect", json={"pair_code": pc})).json()["data"]["agent_token"]
+                auth_hdr = {"authorization": f"Bearer {agent_tok}"}
+                win_hdr = {"x-musicbox-window-token": wt}
+
+                # 1) Deliver command, keep heartbeat alive, expire command TTL -> authorize MUST reject COMMAND_EXPIRED
+                req_exp = {
+                    "request_id": "req-exp-1",
+                    "expected_revision": "rev0",
+                    "reason": "expiry test",
+                    "operations": [{"op": "append_measures", "count": 1}],
+                }
+                batch_task = asyncio.create_task(
+                    client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=req_exp)
+                )
+                poll1 = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers=win_hdr)
+                cmd1 = poll1.json()["data"]["commands"][0]
+                self.assertEqual(cmd1["expires_in_ms"], 15000)
+
+                now[0] += 8.0
+                await client.post("/api/v1/agent/window/heartbeat", headers=win_hdr, json={"collab_revision": "rev0"})
+                now[0] += 8.0  # t=16s past command 15s TTL while session still alive
+                await client.post("/api/v1/agent/window/heartbeat", headers=win_hdr, json={"collab_revision": "rev0"})
+
+                auth_expired = await client.post(
+                    "/api/v1/agent/window/authorize",
+                    headers=win_hdr,
+                    json={"command_id": cmd1["command_id"], "auth_epoch": 1, "expected_revision": "rev0"},
+                )
+                self.assertEqual(auth_expired.status_code, 409)
+                self.assertEqual(auth_expired.json()["error"]["code"], "COMMAND_EXPIRED")
+
+                st_exp = await client.post("/api/v1/agent/tools/request_status", headers=auth_hdr, json={"request_id": "req-exp-1"})
+                self.assertEqual(st_exp.json()["data"]["status"], "expired")
+                batch_res1 = await batch_task
+                self.assertEqual(batch_res1.json()["error"]["code"], "COMMAND_EXPIRED")
+
+                # 2) Authorized write lease cannot be replayed, refuses unleased result, and delayed receipt stays pending/unconfirmed (not expired)
+                req_late_res = {
+                    "request_id": "req-late-res",
+                    "expected_revision": "rev0",
+                    "reason": "delayed receipt",
+                    "operations": [{"op": "append_measures", "count": 1}],
+                }
+                batch_task2 = asyncio.create_task(
+                    client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=req_late_res)
+                )
+                poll2 = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers=win_hdr)
+                cmd2 = poll2.json()["data"]["commands"][0]
+
+                auth_ok = await client.post(
+                    "/api/v1/agent/window/authorize",
+                    headers=win_hdr,
+                    json={"command_id": cmd2["command_id"], "auth_epoch": 1, "expected_revision": "rev0"},
+                )
+                self.assertEqual(auth_ok.status_code, 200)
+                lease2 = auth_ok.json()["data"]["lease_token"]
+                self.assertLessEqual(auth_ok.json()["data"]["grant_ttl_ms"], 2000)
+
+                auth_replay = await client.post(
+                    "/api/v1/agent/window/authorize",
+                    headers=win_hdr,
+                    json={"command_id": cmd2["command_id"], "auth_epoch": 1, "expected_revision": "rev0"},
+                )
+                self.assertEqual(auth_replay.status_code, 409)
+                self.assertEqual(auth_replay.json()["error"]["code"], "COMMAND_ALREADY_LEASED")
+
+                bad_res = await client.post(
+                    "/api/v1/agent/window/result",
+                    headers=win_hdr,
+                    json={"command_id": cmd2["command_id"], "result": {"ok": True, "data": {"status": "applied", "revision": "rev1"}}},
+                )
+                self.assertEqual(bad_res.status_code, 409)
+                self.assertEqual(bad_res.json()["error"]["code"], "MISSING_WRITE_LEASE")
+
+                # Advance past command 15s TTL (still inside receipt grace) -> MUST remain pending+unconfirmed, NEVER expired!
+                now[0] += 8.0
+                await client.post("/api/v1/agent/window/heartbeat", headers=win_hdr, json={})
+                now[0] += 8.0
+                await client.post("/api/v1/agent/window/heartbeat", headers=win_hdr, json={})
+                st_unconfirmed = await client.post("/api/v1/agent/tools/request_status", headers=auth_hdr, json={"request_id": "req-late-res"})
+                st_data = st_unconfirmed.json()["data"]
+                self.assertEqual(st_data["status"], "pending")
+                self.assertTrue(st_data["unconfirmed"])
+                self.assertTrue(st_data["authorized"])
+
+                # Same-ID retry attaches to existing leased command instead of creating duplicate, then completes cleanly when late result arrives
+                async def send_delayed_receipt() -> None:
+                    await asyncio.sleep(0.05)
+                    r = await client.post(
+                        "/api/v1/agent/window/result",
+                        headers=win_hdr,
+                        json={
+                            "command_id": cmd2["command_id"],
+                            "commit_lease_token": lease2,
+                            "result": {"ok": True, "data": {"status": "applied", "revision": "rev1"}},
+                        },
+                    )
+                    self.assertEqual(r.status_code, 200)
+                    self.assertTrue(r.json()["data"]["accepted"])
+
+                retry_res, _ = await asyncio.gather(
+                    client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=req_late_res),
+                    send_delayed_receipt(),
+                )
+                self.assertTrue(retry_res.json()["ok"])
+                self.assertEqual(retry_res.json()["data"]["status"], "applied")
+                self.assertEqual(retry_res.json()["data"]["revision"], "rev1")
+                batch_res2 = await batch_task2
+                self.assertEqual(batch_res2.json()["data"]["revision"], "rev1")
+
+                # 3) Command delivered -> paused before authorize -> authorize rejects COLLAB_PAUSED
+                req_pause = {
+                    "request_id": "req-delivered-pause",
+                    "expected_revision": "rev1",
+                    "reason": "pause after deliver",
+                    "operations": [{"op": "append_measures", "count": 1}],
+                }
+                batch_task3 = asyncio.create_task(
+                    client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=req_pause)
+                )
+                poll3 = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers=win_hdr)
+                cmd3 = poll3.json()["data"]["commands"][0]
+                await client.post("/api/v1/agent/window/auth", headers=win_hdr, json={"paused": True, "auth_epoch": 2})
+
+                auth_paused = await client.post(
+                    "/api/v1/agent/window/authorize",
+                    headers=win_hdr,
+                    json={"command_id": cmd3["command_id"], "auth_epoch": 1, "expected_revision": "rev1"},
+                )
+                self.assertEqual(auth_paused.status_code, 409)
+                res3 = await batch_task3
+                self.assertFalse(res3.json()["ok"])
+                self.assertEqual(res3.json()["error"]["code"], "COLLAB_PAUSED")
 
         asyncio.run(run())
 

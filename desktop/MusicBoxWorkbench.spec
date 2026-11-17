@@ -6,6 +6,7 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_dyn
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 ENTRY_SCRIPT = REPO_ROOT / "musicbox_desktop" / "__main__.py"
+AGENT_ENTRY_SCRIPT = REPO_ROOT / "musicbox_desktop" / "agent_cli.py"
 WEB_DIST = REPO_ROOT / "web" / "dist"
 TOOLS_DIR = REPO_ROOT / "tools"
 
@@ -167,7 +168,56 @@ def _keep_toc_entry(entry: tuple) -> bool:
 a.datas = [entry for entry in a.datas if _keep_toc_entry(entry)]
 a.binaries = [entry for entry in a.binaries if _keep_toc_entry(entry)]
 
+a_agent = Analysis(
+    [str(AGENT_ENTRY_SCRIPT)],
+    pathex=[str(REPO_ROOT)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[
+        "musicbox_agent_mcp",
+        "musicbox_agent_mcp.__main__",
+        "musicbox_agent_mcp.client",
+        "musicbox_agent_mcp.server",
+        "mcp",
+        "mcp.server",
+        "mcp.types",
+        "httpx",
+        "httpcore",
+        "h11",
+        "anyio",
+        "pydantic",
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "playwright",
+        "pytest",
+        "PyQt5",
+        "PyQt6",
+        "PySide2",
+        "PySide6",
+        "tkinter",
+        "_tkinter",
+        "matplotlib",
+        "IPython",
+        "music21",
+        "numpy",
+        "webview",
+        "pythonnet",
+        "clr_loader",
+        "fastapi",
+        "uvicorn",
+        "PIL",
+    ],
+    noarchive=False,
+    optimize=0,
+)
+a_agent.datas = [entry for entry in a_agent.datas if _keep_toc_entry(entry)]
+a_agent.binaries = [entry for entry in a_agent.binaries if _keep_toc_entry(entry)]
+
 pyz = PYZ(a.pure)
+pyz_agent = PYZ(a_agent.pure)
 
 exe = EXE(
     pyz,
@@ -187,10 +237,31 @@ exe = EXE(
     entitlements_file=None,
 )
 
+exe_agent = EXE(
+    pyz_agent,
+    a_agent.scripts,
+    [],
+    exclude_binaries=True,
+    name="MusicBoxAgent",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    exe_agent,
+    a_agent.binaries,
+    a_agent.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

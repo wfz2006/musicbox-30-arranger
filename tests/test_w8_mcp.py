@@ -136,11 +136,35 @@ class _FakeWindowDriver:
                 except Exception:
                     continue
                 for cmd in commands:
+                    lease_token: str | None = None
+                    if cmd["kind"] == "apply_batch":
+                        auth_resp = client.post(
+                            "/api/v1/agent/window/authorize",
+                            headers=headers,
+                            json={
+                                "command_id": cmd["command_id"],
+                                "auth_epoch": cmd["auth_epoch"],
+                                "expected_revision": (cmd.get("payload") or {}).get("expected_revision"),
+                            },
+                        )
+                        auth_body = auth_resp.json()
+                        if auth_resp.status_code != 200 or not auth_body.get("ok"):
+                            client.post(
+                                "/api/v1/agent/window/result",
+                                headers=headers,
+                                json={"command_id": cmd["command_id"], "result": auth_body},
+                            )
+                            continue
+                        lease_token = auth_body["data"]["lease_token"]
                     result = self._handle_command(cmd)
                     client.post(
                         "/api/v1/agent/window/result",
                         headers=headers,
-                        json={"command_id": cmd["command_id"], "result": result},
+                        json={
+                            "command_id": cmd["command_id"],
+                            "result": result,
+                            **({"commit_lease_token": lease_token} if lease_token else {}),
+                        },
                     )
 
     def _handle_command(self, cmd: dict) -> dict:
