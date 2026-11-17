@@ -20,6 +20,7 @@ export interface CommittedRangeInputProps {
   formatTitle?: (displayValue: number) => string;
   onPreviewValue?: (val: number) => void;
   onCancelPreview?: () => void;
+  onDragActiveChange?: (active: boolean) => void;
   onCommitValue: (finalVal: number) => void;
 }
 
@@ -41,6 +42,7 @@ export const CommittedRangeInput: React.FC<CommittedRangeInputProps> = ({
   formatTitle,
   onPreviewValue,
   onCancelPreview,
+  onDragActiveChange,
   onCommitValue,
 }) => {
   const [preview, setPreview] = useState<{ scopeKey: string; value: number } | null>(null);
@@ -55,6 +57,8 @@ export const CommittedRangeInput: React.FC<CommittedRangeInputProps> = ({
   onPreviewRef.current = onPreviewValue;
   const onCancelRef = useRef(onCancelPreview);
   onCancelRef.current = onCancelPreview;
+  const onDragActiveRef = useRef(onDragActiveChange);
+  onDragActiveRef.current = onDragActiveChange;
   const onCommitRef = useRef(onCommitValue);
   onCommitRef.current = onCommitValue;
 
@@ -78,6 +82,7 @@ export const CommittedRangeInput: React.FC<CommittedRangeInputProps> = ({
       if (!g.cancelled) {
         onCancelRef.current?.();
       }
+      onDragActiveRef.current?.(false);
       if (preservePointerLockUntilUp && cleanupListenersRef.current) {
         gestureRef.current = { ...g, cancelled: true };
         return;
@@ -111,6 +116,7 @@ export const CommittedRangeInput: React.FC<CommittedRangeInputProps> = ({
 
     cleanupListeners();
     gestureRef.current = startRangeGesture(scopeKeyRef.current, valueRef.current, e.pointerId);
+    onDragActiveRef.current?.(true);
 
     const matchesPointer = (ev: PointerEvent): boolean => {
       const g = gestureRef.current;
@@ -124,6 +130,7 @@ export const CommittedRangeInput: React.FC<CommittedRangeInputProps> = ({
       const g = gestureRef.current;
       gestureRef.current = null;
       setPreview(null);
+      onDragActiveRef.current?.(false);
       const domVal = inputRef.current ? Number(inputRef.current.value) : undefined;
       const res = finishRangeGesture(g, scopeKeyRef.current, domVal);
       if (res.commitValue !== null) {

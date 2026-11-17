@@ -2,6 +2,7 @@
 """W8 agent transaction, cross-track rule enforcement, and loopback bridge tests."""
 from __future__ import annotations
 
+import asyncio
 from fractions import Fraction as F
 import io
 from pathlib import Path
@@ -14,9 +15,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import httpx  # noqa: E402
 import mido  # noqa: E402
 
 from musicbox_core import MeasureSpan, NoteEvent, ScoreIR, TempoEvent  # noqa: E402
+from musicbox_web.agent_bridge import AgentBridgeManager  # noqa: E402
+from musicbox_web.app import create_app  # noqa: E402
 from musicbox_web.contracts import score_to_wire  # noqa: E402
 from musicbox_web.service import ValidationFailedError, export_wire_revision, validate_wire_revision  # noqa: E402
 
@@ -116,6 +120,232 @@ class TestW8CrossTrackAndBatchContracts(unittest.TestCase):
         self.assertEqual(xml_report["status"], "pass")
         self.assertIn(b"<step>C</step>", xml_bytes)
         self.assertGreaterEqual(xml_bytes.count(b"<note"), 2)
+
+
+class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
+    def test_rejects_non_loopback_host_and_cross_origin_and_enforces_single_window(self) -> None:
+        async def run() -> None:
+            now = [100.0]
+            mgr = AgentBridgeManager(clock=lambda: now[0], pair_ttl_s=30.0, heartbeat_ttl_s=5.0)
+            app = create_app(agent_bridge=mgr)
+
+            # Non-loopback client IP rejected
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("192.168.1.25", 50000)),
+                base_url="http://127.0.0.1:41745",
+            ) as remote_client:
+                r = await remote_client.post("/api/v1/agent/window/open", json={"window_id": "w1"})
+                self.assertEqual(r.status_code, 403)
+                self.assertEqual(r.json()["error"]["code"], "FORBIDDEN_CLIENT")
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1:41745",
+            ) as client:
+                # Bad Host rejected
+                r_host = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"host": "evil.example:41745"},
+                    json={"window_id": "w1"},
+                )
+                self.assertEqual(r_host.status_code, 403)
+                self.assertEqual(r_host.json()["error"]["code"], "FORBIDDEN_HOST")
+
+                # Cross-origin rejected (external domain & wrong local port)
+                r_origin = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"origin": "https://evil.example"},
+                    json={"window_id": "w1"},
+                )
+                self.assertEqual(r_origin.status_code, 403)
+                self.assertEqual(r_origin.json()["error"]["code"], "FORBIDDEN_ORIGIN")
+
+                r_port = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"origin": "http://127.0.0.1:9999"},
+                    json={"window_id": "w1"},
+                )
+                self.assertEqual(r_port.status_code, 403)
+
+                # Unpaired tool calls fail
+                r_unauth = await client.post("/api/v1/agent/tools/get_context", json={})
+                self.assertEqual(r_unauth.status_code, 401)
+
+                # Window 1 opens cleanly with same-origin
+                open1 = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"origin": "http://127.0.0.1:41745"},
+                    json={"window_id": "w1", "slot_label": "简洁版", "editable": True, "collab_revision": "r1"},
+                )
+                self.assertEqual(open1.status_code, 200)
+                w1_data = open1.json()["data"]
+                pair_code = w1_data["pair_code"]
+                win_token = w1_data["window_token"]
+
+                # Second window rejected while Window 1 active
+                open2 = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"origin": "http://127.0.0.1:41745"},
+                    json={"window_id": "w2", "slot_label": "简洁版", "editable": True},
+                )
+                self.assertEqual(open2.status_code, 409)
+                self.assertEqual(open2.json()["error"]["code"], "WINDOW_ALREADY_ACTIVE")
+
+                # Window 1 token cannot act as agent Bearer token
+                bad_bearer = await client.post(
+                    "/api/v1/agent/tools/get_context",
+                    headers={"authorization": f"Bearer {win_token}"},
+                    json={},
+                )
+                self.assertEqual(bad_bearer.status_code, 401)
+
+                # Wrong pair code burned/rate-limited cleanly; expired pair code fails
+                wrong_conn = await client.post("/api/v1/agent/connect", json={"pair_code": "WRONG-CODE1"})
+                self.assertEqual(wrong_conn.status_code, 401)
+
+                now[0] += 31.0  # past pair TTL + heartbeat TTL -> lease expires & pair code invalid
+                expired_conn = await client.post("/api/v1/agent/connect", json={"pair_code": pair_code})
+                self.assertEqual(expired_conn.status_code, 401)
+
+                # Open again and verify single-use burn + rate lock on repeated bad attempts
+                open_fresh = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"origin": "http://127.0.0.1:41745"},
+                    json={"window_id": "w1", "slot_label": "盒谱编辑", "editable": True},
+                )
+                self.assertEqual(open_fresh.status_code, 200)
+                d2 = open_fresh.json()["data"]
+                pc2 = d2["pair_code"]
+                wt2 = d2["window_token"]
+
+                conn_ok = await client.post("/api/v1/agent/connect", json={"pair_code": pc2})
+                self.assertEqual(conn_ok.status_code, 200)
+                agent_tok = conn_ok.json()["data"]["agent_token"]
+                self.assertNotEqual(agent_tok, wt2)
+
+                # Reusing same pair code fails
+                conn_reuse = await client.post("/api/v1/agent/connect", json={"pair_code": pc2})
+                self.assertEqual(conn_reuse.status_code, 401)
+                self.assertEqual(conn_reuse.json()["error"]["code"], "PAIR_CODE_USED")
+
+                # Closing invalidates both agent_token and unknown commands
+                await client.post("/api/v1/agent/window/close", headers={"x-musicbox-window-token": wt2}, json={})
+                after_close = await client.post(
+                    "/api/v1/agent/tools/get_context",
+                    headers={"authorization": f"Bearer {agent_tok}"},
+                    json={},
+                )
+                self.assertEqual(after_close.status_code, 401)
+
+        asyncio.run(run())
+
+    def test_idempotency_auth_epoch_invalidation_and_unknown_tool_rejection(self) -> None:
+        async def run() -> None:
+            now = [200.0]
+            mgr = AgentBridgeManager(clock=lambda: now[0], pair_ttl_s=60.0, heartbeat_ttl_s=15.0)
+            app = create_app(agent_bridge=mgr)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1:41745",
+            ) as client:
+                open_res = await client.post(
+                    "/api/v1/agent/window/open",
+                    headers={"origin": "http://127.0.0.1:41745"},
+                    json={"window_id": "w1", "slot_label": "简洁版", "editable": True, "collab_revision": "r1", "auth_epoch": 1},
+                )
+                d = open_res.json()["data"]
+                wt, pc = d["window_token"], d["pair_code"]
+
+                conn = await client.post("/api/v1/agent/connect", json={"pair_code": pc})
+                agent_tok = conn.json()["data"]["agent_token"]
+                auth_hdr = {"authorization": f"Bearer {agent_tok}"}
+
+                # Unknown tool / path rejected cleanly
+                unk = await client.post("/api/v1/agent/tools/eval_js", headers=auth_hdr, json={})
+                self.assertEqual(unk.status_code, 404)
+                self.assertEqual(unk.json()["error"]["code"], "UNKNOWN_TOOL")
+
+                # source inspect without permission fails immediately
+                src_denied = await client.post(
+                    "/api/v1/agent/tools/inspect_score",
+                    headers=auth_hdr,
+                    json={"target": "source", "from_measure": 1, "to_measure": 1},
+                )
+                self.assertEqual(src_denied.status_code, 200)
+                self.assertFalse(src_denied.json()["ok"])
+                self.assertEqual(src_denied.json()["error"]["code"], "SOURCE_READ_NOT_ALLOWED")
+
+                # Dispatch apply_batch while window polls and completes it
+                batch_payload = {
+                    "request_id": "req-001",
+                    "expected_revision": "r1",
+                    "reason": "test add",
+                    "operations": [{"op": "append_measures", "count": 1}],
+                }
+
+                async def simulate_window_once() -> str:
+                    p = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers={"x-musicbox-window-token": wt})
+                    cmds = p.json()["data"]["commands"]
+                    self.assertEqual(len(cmds), 1)
+                    cmd = cmds[0]
+                    await client.post(
+                        "/api/v1/agent/window/result",
+                        headers={"x-musicbox-window-token": wt},
+                        json={
+                            "command_id": cmd["command_id"],
+                            "result": {"ok": True, "data": {"status": "applied", "revision": "r2"}},
+                        },
+                    )
+                    return cmd["command_id"]
+
+                res_batch, delivered_cmd_id = await asyncio.gather(
+                    client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=batch_payload),
+                    simulate_window_once(),
+                )
+                self.assertTrue(delivered_cmd_id.startswith("cmd_"))
+                self.assertEqual(res_batch.status_code, 200)
+                self.assertTrue(res_batch.json()["ok"])
+                self.assertEqual(res_batch.json()["data"]["revision"], "r2")
+
+                # Retrying exact same request_id + payload returns cached receipt WITHOUT queuing another poll command
+                retry_res = await client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=batch_payload)
+                self.assertEqual(retry_res.status_code, 200)
+                self.assertEqual(retry_res.json(), res_batch.json())
+                poll_empty = await client.get("/api/v1/agent/window/poll?timeout_ms=100", headers={"x-musicbox-window-token": wt})
+                self.assertEqual(poll_empty.json()["data"]["commands"], [])
+
+                # Same request_id with DIFFERENT payload raises 409 REQUEST_ID_CONFLICT
+                conflict_payload = {**batch_payload, "reason": "different reason"}
+                conflict_res = await client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=conflict_payload)
+                self.assertEqual(conflict_res.status_code, 409)
+                self.assertEqual(conflict_res.json()["error"]["code"], "REQUEST_ID_CONFLICT")
+
+                # Pre-issued queued command is invalidated immediately when window pauses/rotates auth_epoch
+                pending_req = {
+                    "request_id": "req-002",
+                    "expected_revision": "r2",
+                    "reason": "pre-issued write",
+                    "operations": [{"op": "append_measures", "count": 1}],
+                }
+
+                async def pause_after_enqueue() -> None:
+                    await asyncio.sleep(0.05)
+                    await client.post(
+                        "/api/v1/agent/window/auth",
+                        headers={"x-musicbox-window-token": wt},
+                        json={"paused": True, "auth_epoch": 2},
+                    )
+
+                pre_res, _ = await asyncio.gather(
+                    client.post("/api/v1/agent/tools/apply_batch", headers=auth_hdr, json=pending_req),
+                    pause_after_enqueue(),
+                )
+                self.assertEqual(pre_res.status_code, 200)
+                self.assertFalse(pre_res.json()["ok"])
+                self.assertEqual(pre_res.json()["error"]["code"], "COLLAB_PAUSED")
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

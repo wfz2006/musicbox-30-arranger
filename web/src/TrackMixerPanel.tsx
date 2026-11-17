@@ -26,6 +26,7 @@ interface TrackMixerPanelProps {
   ) => void;
   onPreviewTrackVolume?: (trackId: string, volume: number) => void;
   onCancelTrackVolumePreview?: (trackId: string) => void;
+  onVolumeDragActiveChange?: (active: boolean) => void;
   onMoveSelectedToTrack: (targetTrackId: string) => void;
 }
 
@@ -43,6 +44,7 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
   onUpdateTrackSettings,
   onPreviewTrackVolume,
   onCancelTrackVolumePreview,
+  onVolumeDragActiveChange,
   onMoveSelectedToTrack,
 }) => {
   const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
@@ -216,6 +218,7 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
                   formatTitle={(v) => `音量 ${Math.round(v * 100)}%`}
                   onPreviewValue={(val) => onPreviewTrackVolume?.(track.id, val)}
                   onCancelPreview={() => onCancelTrackVolumePreview?.(track.id)}
+                  onDragActiveChange={onVolumeDragActiveChange}
                   onCommitValue={(finalVolume) =>
                     onUpdateTrackSettings(track.id, { volume: finalVolume })
                   }

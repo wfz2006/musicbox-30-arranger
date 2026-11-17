@@ -63,6 +63,7 @@ export interface WorkbenchPianoRollProps {
   onFollowPlayheadChange?: (following: boolean) => void;
   onTogglePlayPause?: () => void;
   onDragPreviewChange?: (preview: DragPreviewSummary | null) => void;
+  onGestureBusyChange?: (busy: boolean) => void;
   onSelectNote: (eventId: string | null) => void;
   onSelectNotes?: (ids: string[]) => void;
   onSeekQuarter: (q: number) => void;
@@ -126,6 +127,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   onFollowPlayheadChange,
   onTogglePlayPause,
   onDragPreviewChange,
+  onGestureBusyChange,
   onSelectNote,
   onSelectNotes,
   onSeekQuarter,
@@ -177,6 +179,22 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   const [rulerSelectionPreview, setRulerSelectionPreview] = useState<{ startQ: number; endQ: number } | null>(null);
   const dragPreviewRef = useRef<DragPreviewSummary | null>(null);
   dragPreviewRef.current = dragPreview;
+  const onGestureBusyRef = useRef(onGestureBusyChange);
+  onGestureBusyRef.current = onGestureBusyChange;
+  const gestureBusyActiveRef = useRef<boolean>(false);
+  const setGestureBusy = useCallback((next: boolean) => {
+    if (gestureBusyActiveRef.current === next) return;
+    gestureBusyActiveRef.current = next;
+    onGestureBusyRef.current?.(next);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (gestureBusyActiveRef.current) {
+        gestureBusyActiveRef.current = false;
+        onGestureBusyRef.current?.(false);
+      }
+    };
+  }, []);
 
   const playingRef = useRef<boolean>(playing);
   playingRef.current = playing;
@@ -241,12 +259,13 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
       gestureRef.current = null;
       isPointerGestureActiveRef.current = false;
       rulerSelectionActiveRef.current = false;
+      setGestureBusy(false);
       setRulerSelectionPreview(null);
       if (notifyParent) {
         onDragPreviewChange?.(null);
       }
     },
-    [onDragPreviewChange]
+    [onDragPreviewChange, setGestureBusy]
   );
 
   // Clear local drag preview whenever committed score events change
@@ -263,6 +282,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
         velGestureRef.current = null;
         setVelPreview(null);
       }
+      setGestureBusy(false);
       if (!gestureRef.current && !dragPreviewRef.current && !isPointerGestureActiveRef.current && !rulerSelectionActiveRef.current) {
         return;
       }
@@ -272,6 +292,9 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     };
     const handleWindowPointerUp = () => {
       isPointerGestureActiveRef.current = false;
+      if (!velGestureRef.current && !rulerSelectionActiveRef.current) {
+        setGestureBusy(false);
+      }
       window.setTimeout(() => {
         if (
           !isPointerGestureActiveRef.current &&
@@ -287,7 +310,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
       window.removeEventListener("pointercancel", handleWindowPointerCancel, true);
       window.removeEventListener("pointerup", handleWindowPointerUp);
     };
-  }, [clearTransientDrag]);
+  }, [clearTransientDrag, setGestureBusy]);
 
   const eventMap = useMemo(() => {
     const map = new Map<string, NoteEventWire>();
@@ -714,10 +737,12 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                 if (!onChangeLoopRange) return;
                 if (details?.event?.type === "pointercancel" || pointerCancelledRef.current) {
                   rulerSelectionActiveRef.current = false;
+                  setGestureBusy(false);
                   setRulerSelectionPreview(null);
                   return;
                 }
                 rulerSelectionActiveRef.current = true;
+                setGestureBusy(true);
                 const s = Math.max(0, Math.min(durationQ, Math.min(range[0], range[1])));
                 const e = Math.max(0, Math.min(durationQ, Math.max(range[0], range[1])));
                 setRulerSelectionPreview({
@@ -728,6 +753,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
               onSelectionCommitted={(range, details) => {
                 const cancelled = details?.event?.type === "pointercancel" || pointerCancelledRef.current;
                 rulerSelectionActiveRef.current = false;
+                setGestureBusy(false);
                 pointerCancelledRef.current = false;
                 setRulerSelectionPreview(null);
                 if (cancelled || !onChangeLoopRange) return;
@@ -889,6 +915,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   const noteEl = targetEl?.closest("[data-note-id]") as HTMLElement | null;
                   if (noteEl && !readOnly) {
                     isPointerGestureActiveRef.current = true;
+                    setGestureBusy(true);
                     const isHandle = Boolean(targetEl?.closest(".roll-note-handle"));
                     gestureRef.current = {
                       anchorId: noteEl.getAttribute("data-note-id"),
@@ -897,6 +924,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                     };
                   } else {
                     isPointerGestureActiveRef.current = true;
+                    setGestureBusy(true);
                     gestureRef.current = null;
                   }
                 }}
@@ -918,6 +946,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   const down = pointerDownPosRef.current;
                   pointerDownPosRef.current = null;
                   isPointerGestureActiveRef.current = false;
+                  setGestureBusy(false);
                   if (readOnly || !down || !down.wasEmptyGrid || e.button !== 0) return;
                   const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
                   if (dist >= 5) return;
@@ -1324,6 +1353,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         currentVelocity: initVel,
                         cancelled: false,
                       };
+                      setGestureBusy(true);
                       setVelPreview({ id: idStr, midi: rn.pitch, velocity: initVel });
                       const onWinMove = (mv: PointerEvent) => {
                         const g = velGestureRef.current;
@@ -1342,6 +1372,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         const g = velGestureRef.current;
                         velGestureRef.current = null;
                         setVelPreview(null);
+                        setGestureBusy(false);
                         if (!g || g.cancelled) return;
                         if (g.currentVelocity !== g.origVelocity) {
                           onCommitNoteVelocities?.([{ id: g.id, velocity: g.currentVelocity }]);
@@ -1354,6 +1385,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                           velGestureRef.current = null;
                         }
                         setVelPreview(null);
+                        setGestureBusy(false);
                       };
                       window.addEventListener("pointermove", onWinMove);
                       window.addEventListener("pointerup", onWinUp, { once: true });

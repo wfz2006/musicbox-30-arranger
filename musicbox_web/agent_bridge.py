@@ -1,0 +1,1140 @@
+"""Loopback-only HTTP collaboration bridge between external local AI agents and active workbench window."""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import ipaddress
+import json
+import secrets
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+API_VERSION = 1
+DEFAULT_PAIR_TTL_S = 180.0
+DEFAULT_HEARTBEAT_TTL_S = 12.0
+DEFAULT_COMMAND_TTL_S = 15.0
+MAX_QUEUE_DEPTH = 16
+MAX_REQUEST_RECORDS = 256
+MAX_CONNECT_FAILURES = 5
+CONNECT_RATE_WINDOW_S = 60.0
+CONNECT_RATE_MAX_FAILURES = 8
+MAX_BATCH_OPS = 32
+MAX_INSPECT_SPAN = 8
+MAX_INSPECT_PAGE_NOTES = 128
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_FORBIDDEN_RESULT_KEYS = frozenset({"__proto__", "constructor", "prototype", "source_path", "file_path"})
+
+
+def _is_loopback_ip(raw_ip: str | None) -> bool:
+    if not raw_ip:
+        return False
+    cleaned = raw_ip.split("%", 1)[0].strip()
+    if not cleaned:
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            return ip.ipv4_mapped.is_loopback
+        return False
+    except ValueError:
+        return cleaned.lower() == "localhost"
+
+
+def _parse_host_header(raw_host: str | None) -> tuple[str, int | None] | None:
+    if not raw_host:
+        return None
+    val = raw_host.strip()
+    if not val or "/" in val or "@" in val:
+        return None
+    if val.startswith("["):
+        end_bracket = val.find("]")
+        if end_bracket == -1:
+            return None
+        host = val[1:end_bracket].lower()
+        rest = val[end_bracket + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+            port = int(rest[1:])
+        else:
+            port = None
+    else:
+        if ":" in val:
+            host_part, port_part = val.rsplit(":", 1)
+            if not port_part.isdigit():
+                return None
+            host = host_part.lower()
+            port = int(port_part)
+        else:
+            host = val.lower()
+            port = None
+    if host not in _LOOPBACK_HOSTS:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def _validate_loopback_and_origin(request: Request) -> JSONResponse | None:
+    client_host = request.client.host if request.client else None
+    if not _is_loopback_ip(client_host):
+        return _err_response(
+            403,
+            "FORBIDDEN_CLIENT",
+            f"Only local loopback clients may access agent collaboration endpoints (got {client_host!r}).",
+        )
+
+    parsed_host = _parse_host_header(request.headers.get("host"))
+    if parsed_host is None:
+        return _err_response(
+            403,
+            "FORBIDDEN_HOST",
+            "Rejected non-loopback or malformed Host header.",
+        )
+
+    origin = request.headers.get("origin")
+    if origin is not None:
+        if origin.strip().lower() == "null":
+            return _err_response(403, "FORBIDDEN_ORIGIN", "Rejected null Origin header.")
+        try:
+            parts = urlsplit(origin.strip())
+        except ValueError:
+            return _err_response(403, "FORBIDDEN_ORIGIN", "Malformed Origin header.")
+        origin_host = (parts.hostname or "").lower()
+        try:
+            origin_port = parts.port
+        except ValueError:
+            return _err_response(403, "FORBIDDEN_ORIGIN", "Malformed Origin port.")
+        if (
+            parts.scheme != "http"
+            or origin_host not in _LOOPBACK_HOSTS
+            or origin_host != parsed_host[0]
+            or (origin_port or 80) != (parsed_host[1] or 80)
+        ):
+            return _err_response(
+                403,
+                "FORBIDDEN_ORIGIN",
+                f"Rejected cross-origin request from {origin!r}.",
+            )
+
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+        return _err_response(
+            403,
+            "FORBIDDEN_ORIGIN",
+            f"Rejected request with Sec-Fetch-Site={sec_fetch_site!r}.",
+        )
+    return None
+
+
+def _ok_payload(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "api_version": API_VERSION,
+        "ok": True,
+        "data": data,
+    }
+
+
+def _err_payload(
+    code: str,
+    message: str,
+    *,
+    op_index: int | None = None,
+    revision: str | None = None,
+) -> dict[str, Any]:
+    err: dict[str, Any] = {
+        "code": code,
+        "message": message,
+    }
+    if op_index is not None:
+        err["op_index"] = op_index
+    if revision is not None:
+        err["revision"] = revision
+    return {
+        "api_version": API_VERSION,
+        "ok": False,
+        "error": err,
+    }
+
+
+def _err_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    op_index: int | None = None,
+    revision: str | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=_err_payload(code, message, op_index=op_index, revision=revision),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _ok_response(data: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=_ok_payload(data),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _sanitize_plain(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(k): _sanitize_plain(v)
+            for k, v in value.items()
+            if str(k) not in _FORBIDDEN_RESULT_KEYS
+        }
+    if isinstance(value, list):
+        return [_sanitize_plain(item) for item in value]
+    return value
+
+
+def _mint_pair_code() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    chars = [secrets.choice(alphabet) for _ in range(10)]
+    return f"{''.join(chars[:5])}-{''.join(chars[5:])}"
+
+
+@dataclass
+class PendingCommand:
+    command_id: str
+    kind: str
+    auth_epoch: int
+    allow_source_read: bool
+    payload: dict[str, Any]
+    created_at: float
+    expires_at: float
+    delivered: bool = False
+    finished: bool = False
+    request_id: str | None = None
+    response_payload: dict[str, Any] | None = None
+    done_event: asyncio.Event | None = None
+    done_loop: asyncio.AbstractEventLoop | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "command_id": self.command_id,
+            "kind": self.kind,
+            "auth_epoch": self.auth_epoch,
+            "allow_source_read": self.allow_source_read,
+            "expires_at": self.expires_at,
+            "payload": self.payload,
+        }
+
+
+@dataclass
+class RequestRecord:
+    request_id: str
+    fingerprint: str
+    command_id: str
+    status: str  # "pending" | "completed" | "rejected" | "expired"
+    receipt: dict[str, Any] | None = None
+    done_event: asyncio.Event | None = None
+    done_loop: asyncio.AbstractEventLoop | None = None
+
+
+@dataclass
+class AgentSession:
+    window_id: str
+    window_token: str
+    pair_code: str | None
+    pair_created_at: float
+    pair_expires_at: float
+    pair_failed_attempts: int = 0
+    pair_used: bool = False
+    agent_token: str | None = None
+    connected_at: float | None = None
+    slot_label: str = "target"
+    editable: bool = False
+    allow_source_read: bool = False
+    paused: bool = False
+    auth_epoch: int = 1
+    collab_revision: str = ""
+    last_seen_at: float = 0.0
+    active_polls: int = 0
+    closed: bool = False
+    queue: list[PendingCommand] = field(default_factory=list)
+    commands_by_id: dict[str, PendingCommand] = field(default_factory=dict)
+    requests_by_id: OrderedDict[str, RequestRecord] = field(default_factory=OrderedDict)
+    poll_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = field(default_factory=list)
+
+
+def _signal_event(loop: asyncio.AbstractEventLoop | None, evt: asyncio.Event | None) -> None:
+    if loop is None or evt is None or loop.is_closed():
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        evt.set()
+    else:
+        loop.call_soon_threadsafe(evt.set)
+
+
+class AgentBridgeManager:
+    """Thread-safe / asyncio-safe single-window loopback collaboration coordinator."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        pair_ttl_s: float = DEFAULT_PAIR_TTL_S,
+        heartbeat_ttl_s: float = DEFAULT_HEARTBEAT_TTL_S,
+        command_ttl_s: float = DEFAULT_COMMAND_TTL_S,
+    ) -> None:
+        self._clock = clock or time.monotonic
+        self._pair_ttl_s = pair_ttl_s
+        self._heartbeat_ttl_s = heartbeat_ttl_s
+        self._command_ttl_s = command_ttl_s
+        self._lock = threading.RLock()
+        self._session: AgentSession | None = None
+        self._connect_failure_timestamps: list[float] = []
+
+    def _wake_pollers(self, sess: AgentSession) -> None:
+        waiters = list(sess.poll_waiters)
+        sess.poll_waiters.clear()
+        for loop, evt in waiters:
+            _signal_event(loop, evt)
+
+    def _finish_command_locked(
+        self,
+        sess: AgentSession,
+        cmd: PendingCommand,
+        payload: dict[str, Any],
+        req_status: str,
+    ) -> None:
+        if cmd.finished:
+            return
+        cmd.finished = True
+        cmd.response_payload = payload
+        if cmd in sess.queue:
+            sess.queue.remove(cmd)
+        _signal_event(cmd.done_loop, cmd.done_event)
+
+        if cmd.request_id and cmd.request_id in sess.requests_by_id:
+            rec = sess.requests_by_id[cmd.request_id]
+            rec.status = req_status
+            rec.receipt = payload
+            _signal_event(rec.done_loop, rec.done_event)
+
+    def _expire_stale_commands_locked(self, sess: AgentSession, now: float) -> None:
+        for cmd in list(sess.commands_by_id.values()):
+            if not cmd.finished and now >= cmd.expires_at:
+                err_body = _err_payload(
+                    "COMMAND_TIMEOUT",
+                    "工作台窗口未在有效期内确认该命令（可能忙或已离开）。",
+                )
+                self._finish_command_locked(sess, cmd, err_body, "expired")
+
+    def _evict_dead_session_if_needed_locked(self, now: float) -> AgentSession | None:
+        sess = self._session
+        if sess is None:
+            return None
+        if sess.closed:
+            self._session = None
+            return None
+        if sess.active_polls == 0 and (now - sess.last_seen_at) > self._heartbeat_ttl_s:
+            self._terminate_session_locked(
+                sess,
+                code="WINDOW_OFFLINE",
+                message="工作台窗口心跳超时或已关闭，原 AI 协作会话已失效。",
+            )
+            self._session = None
+            return None
+        self._expire_stale_commands_locked(sess, now)
+        return sess
+
+    def _terminate_session_locked(self, sess: AgentSession, *, code: str, message: str) -> None:
+        sess.closed = True
+        sess.pair_code = None
+        sess.agent_token = None
+        for cmd in list(sess.commands_by_id.values()):
+            if not cmd.finished:
+                self._finish_command_locked(sess, cmd, _err_payload(code, message), "rejected")
+        self._wake_pollers(sess)
+
+    def open_window_session(
+        self,
+        *,
+        window_id: str,
+        slot_label: str,
+        editable: bool,
+        allow_source_read: bool,
+        collab_revision: str,
+        auth_epoch: int,
+    ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            existing = self._evict_dead_session_if_needed_locked(now)
+            if existing is not None:
+                return (
+                    409,
+                    _err_payload(
+                        "WINDOW_ALREADY_ACTIVE",
+                        "本服务实例已有一个激活中的 AI 协作窗口，一次最多只允许一个配对窗口。",
+                    ),
+                )
+            pair_code = _mint_pair_code()
+            sess = AgentSession(
+                window_id=window_id,
+                window_token=secrets.token_urlsafe(32),
+                pair_code=pair_code,
+                pair_created_at=now,
+                pair_expires_at=now + self._pair_ttl_s,
+                slot_label=slot_label,
+                editable=editable,
+                allow_source_read=allow_source_read,
+                paused=False,
+                auth_epoch=max(1, int(auth_epoch)),
+                collab_revision=collab_revision,
+                last_seen_at=now,
+            )
+            self._session = sess
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "window_id": sess.window_id,
+                        "window_token": sess.window_token,
+                        "pair_code": pair_code,
+                        "pair_expires_in_s": int(self._pair_ttl_s),
+                        "auth_epoch": sess.auth_epoch,
+                        "paused": sess.paused,
+                        "allow_source_read": sess.allow_source_read,
+                    }
+                ),
+            )
+
+    def _require_window_locked(self, window_token: str | None) -> AgentSession | None:
+        now = self._clock()
+        sess = self._evict_dead_session_if_needed_locked(now)
+        if sess is None or not window_token:
+            return None
+        if not hmac.compare_digest(sess.window_token, window_token):
+            return None
+        return sess
+
+    def regenerate_pair_code(self, window_token: str | None) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            sess = self._require_window_locked(window_token)
+            if sess is None:
+                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+            if sess.agent_token is not None:
+                return 409, _err_payload("ALREADY_CONNECTED", "已连接外部 agent；如需重配请先断开当前会话。")
+            pair_code = _mint_pair_code()
+            sess.pair_code = pair_code
+            sess.pair_created_at = now
+            sess.pair_expires_at = now + self._pair_ttl_s
+            sess.pair_failed_attempts = 0
+            sess.pair_used = False
+            sess.last_seen_at = now
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "pair_code": pair_code,
+                        "pair_expires_in_s": int(self._pair_ttl_s),
+                    }
+                ),
+            )
+
+    def connect_with_pair_code(self, raw_pair_code: str) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        candidate = raw_pair_code.strip().upper()
+        with self._lock:
+            self._connect_failure_timestamps = [
+                ts for ts in self._connect_failure_timestamps if (now - ts) < CONNECT_RATE_WINDOW_S
+            ]
+            if len(self._connect_failure_timestamps) >= CONNECT_RATE_MAX_FAILURES:
+                return (
+                    429,
+                    _err_payload("RATE_LIMITED", "配对失败次数过多，请稍后并在工作台刷新配对码后再试。"),
+                )
+
+            sess = self._evict_dead_session_if_needed_locked(now)
+            if sess is None:
+                self._connect_failure_timestamps.append(now)
+                return 401, _err_payload("SESSION_NOT_OPEN", "工作台尚未开启 AI 协作配对。")
+
+            if sess.pair_used or sess.agent_token is not None:
+                self._connect_failure_timestamps.append(now)
+                return 401, _err_payload("PAIR_CODE_USED", "该配对码已使用或会话已被其他适配器连接。")
+
+            if not sess.pair_code:
+                self._connect_failure_timestamps.append(now)
+                return 401, _err_payload("PAIR_CODE_INVALID", "当前没有有效的配对码，请在工作台重新生成。")
+
+            if now > sess.pair_expires_at:
+                sess.pair_code = None
+                self._connect_failure_timestamps.append(now)
+                return 401, _err_payload("PAIR_CODE_EXPIRED", "配对码已过期，请在工作台重新生成。")
+
+            if not candidate or not hmac.compare_digest(sess.pair_code, candidate):
+                sess.pair_failed_attempts += 1
+                self._connect_failure_timestamps.append(now)
+                if sess.pair_failed_attempts >= MAX_CONNECT_FAILURES:
+                    sess.pair_code = None
+                    return (
+                        429,
+                        _err_payload("PAIR_CODE_LOCKED", "配对码连续错误过多已作废，请在工作台刷新配对码。"),
+                    )
+                return 401, _err_payload("PAIR_CODE_INVALID", "配对码不正确。")
+
+            # Single-use burn and distinct adapter credential issuance
+            sess.pair_code = None
+            sess.pair_used = True
+            sess.agent_token = secrets.token_urlsafe(32)
+            sess.connected_at = now
+            self._wake_pollers(sess)
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "agent_token": sess.agent_token,
+                        "window_id": sess.window_id,
+                        "slot_label": sess.slot_label,
+                        "editable": sess.editable,
+                        "allow_source_read": sess.allow_source_read,
+                        "paused": sess.paused,
+                        "auth_epoch": sess.auth_epoch,
+                        "collab_revision": sess.collab_revision,
+                        "capabilities": [
+                            "musicbox_get_context",
+                            "musicbox_inspect_score",
+                            "musicbox_apply_batch",
+                            "musicbox_validate",
+                            "musicbox_request_status",
+                        ],
+                    }
+                ),
+            )
+
+    def update_window_auth_and_state(
+        self,
+        window_token: str | None,
+        *,
+        paused: bool | None = None,
+        auth_epoch: int | None = None,
+        allow_source_read: bool | None = None,
+        slot_label: str | None = None,
+        editable: bool | None = None,
+        collab_revision: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            sess = self._require_window_locked(window_token)
+            if sess is None:
+                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+
+            sess.last_seen_at = now
+            explicit_epoch_bumped = False
+            epoch_advanced = False
+            perm_changed = False
+
+            if auth_epoch is not None and int(auth_epoch) > sess.auth_epoch:
+                sess.auth_epoch = int(auth_epoch)
+                explicit_epoch_bumped = True
+                epoch_advanced = True
+            if paused is not None and bool(paused) != sess.paused:
+                sess.paused = bool(paused)
+                if not explicit_epoch_bumped:
+                    sess.auth_epoch += 1
+                    explicit_epoch_bumped = True
+                epoch_advanced = True
+            if allow_source_read is not None and bool(allow_source_read) != sess.allow_source_read:
+                sess.allow_source_read = bool(allow_source_read)
+                perm_changed = True
+                if not explicit_epoch_bumped:
+                    sess.auth_epoch += 1
+                    explicit_epoch_bumped = True
+                epoch_advanced = True
+            if slot_label is not None:
+                sess.slot_label = slot_label
+            if editable is not None:
+                sess.editable = bool(editable)
+            if collab_revision is not None:
+                sess.collab_revision = collab_revision
+
+            if epoch_advanced or sess.paused or perm_changed:
+                for cmd in list(sess.commands_by_id.values()):
+                    if cmd.finished:
+                        continue
+                    if cmd.auth_epoch != sess.auth_epoch:
+                        code = "COLLAB_PAUSED" if sess.paused and cmd.kind == "apply_batch" else "AUTH_EPOCH_MISMATCH"
+                        msg = (
+                            "用户已暂停或撤销，待提交写入命令已作废。"
+                            if code == "COLLAB_PAUSED"
+                            else "授权代次或权限已变更，旧命令已失效。"
+                        )
+                        if cmd.kind == "apply_batch" or code == "AUTH_EPOCH_MISMATCH":
+                            self._finish_command_locked(sess, cmd, _err_payload(code, msg), "rejected")
+
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "window_id": sess.window_id,
+                        "connected": sess.agent_token is not None,
+                        "paused": sess.paused,
+                        "auth_epoch": sess.auth_epoch,
+                        "allow_source_read": sess.allow_source_read,
+                        "slot_label": sess.slot_label,
+                        "editable": sess.editable,
+                    }
+                ),
+            )
+
+    def window_heartbeat(
+        self,
+        window_token: str | None,
+        *,
+        slot_label: str | None = None,
+        editable: bool | None = None,
+        collab_revision: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            sess = self._require_window_locked(window_token)
+            if sess is None:
+                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+            sess.last_seen_at = now
+            if slot_label is not None:
+                sess.slot_label = slot_label
+            if editable is not None:
+                sess.editable = bool(editable)
+            if collab_revision is not None:
+                sess.collab_revision = collab_revision
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "connected": sess.agent_token is not None,
+                        "paused": sess.paused,
+                        "auth_epoch": sess.auth_epoch,
+                        "allow_source_read": sess.allow_source_read,
+                    }
+                ),
+            )
+
+    def close_window_session(
+        self,
+        window_token: str | None,
+        *,
+        reason: str = "会话已由工作台断开或关闭。",
+    ) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            sess = self._session
+            if sess is None or not window_token or not hmac.compare_digest(sess.window_token, window_token):
+                return 200, _ok_payload({"closed": True})
+            self._terminate_session_locked(sess, code="SESSION_CLOSED", message=reason)
+            self._session = None
+            return 200, _ok_payload({"closed": True})
+
+    async def poll_next_command(
+        self,
+        window_token: str | None,
+        timeout_ms: int = 8000,
+    ) -> tuple[int, dict[str, Any]]:
+        wait_s = max(0.05, min(10.0, float(timeout_ms) / 1000.0))
+        loop = asyncio.get_running_loop()
+        evt: asyncio.Event | None = None
+
+        with self._lock:
+            sess = self._require_window_locked(window_token)
+            if sess is None:
+                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+            sess.last_seen_at = self._clock()
+            sess.active_polls += 1
+            try:
+                queued = self._pop_next_deliverable_locked(sess)
+                if queued is not None:
+                    return (
+                        200,
+                        _ok_payload(
+                            {
+                                "commands": [queued.to_wire()],
+                                "connected": sess.agent_token is not None,
+                                "paused": sess.paused,
+                                "auth_epoch": sess.auth_epoch,
+                            }
+                        ),
+                    )
+                evt = asyncio.Event()
+                sess.poll_waiters.append((loop, evt))
+            except BaseException:
+                sess.active_polls = max(0, sess.active_polls - 1)
+                raise
+
+        try:
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=wait_s)
+            except asyncio.TimeoutError:
+                pass
+            with self._lock:
+                sess2 = self._session
+                if sess2 is None or sess2 is not sess or sess2.closed:
+                    return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭。")
+                sess2.last_seen_at = self._clock()
+                queued = self._pop_next_deliverable_locked(sess2)
+                return (
+                    200,
+                    _ok_payload(
+                        {
+                            "commands": [queued.to_wire()] if queued is not None else [],
+                            "connected": sess2.agent_token is not None,
+                            "paused": sess2.paused,
+                            "auth_epoch": sess2.auth_epoch,
+                        }
+                    ),
+                )
+        finally:
+            with self._lock:
+                sess.active_polls = max(0, sess.active_polls - 1)
+                if evt is not None:
+                    sess.poll_waiters = [(l, e) for (l, e) in sess.poll_waiters if e is not evt]
+                if not sess.closed:
+                    sess.last_seen_at = self._clock()
+
+    def _pop_next_deliverable_locked(self, sess: AgentSession) -> PendingCommand | None:
+        self._expire_stale_commands_locked(sess, self._clock())
+        for cmd in sess.queue:
+            if not cmd.delivered and not cmd.finished:
+                cmd.delivered = True
+                return cmd
+        return None
+
+    def submit_window_result(
+        self,
+        window_token: str | None,
+        *,
+        command_id: str,
+        result_payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            sess = self._require_window_locked(window_token)
+            if sess is None:
+                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+            sess.last_seen_at = now
+            cmd = sess.commands_by_id.get(command_id)
+            if cmd is None:
+                return 404, _err_payload("UNKNOWN_COMMAND", f"未找到命令 '{command_id}'。")
+            if cmd.finished:
+                return 200, _ok_payload({"accepted": False, "already_finished": True})
+
+            clean_result = _sanitize_plain(result_payload)
+            ok_flag = bool(clean_result.get("ok"))
+            data_obj = clean_result.get("data", {}) if ok_flag and isinstance(clean_result.get("data"), dict) else {}
+            if ok_flag and isinstance(data_obj.get("revision"), str):
+                sess.collab_revision = data_obj["revision"]
+            wrapped = {
+                "api_version": API_VERSION,
+                "ok": ok_flag,
+                **({"data": data_obj} if ok_flag else {"error": clean_result.get("error", {"code": "UNKNOWN_ERROR", "message": "操作失败"})}),
+            }
+            self._finish_command_locked(sess, cmd, wrapped, "completed" if ok_flag else "rejected")
+            return 200, _ok_payload({"accepted": True, "already_finished": False})
+
+    def _require_agent_locked(self, bearer_token: str | None) -> tuple[AgentSession | None, tuple[int, dict[str, Any]] | None]:
+        now = self._clock()
+        sess = self._evict_dead_session_if_needed_locked(now)
+        if sess is None:
+            return None, (401, _err_payload("SESSION_CLOSED", "工作台协作会话未开启、已断开或已超时失效。"))
+        if not sess.agent_token or not bearer_token or not hmac.compare_digest(sess.agent_token, bearer_token):
+            return None, (401, _err_payload("UNAUTHORIZED", "无效或已失效的 AI 会话凭据。"))
+        return sess, None
+
+    async def invoke_agent_tool(
+        self,
+        bearer_token: str | None,
+        tool_kind: str,
+        args: dict[str, Any],
+        *,
+        wait_timeout_s: float = 10.0,
+    ) -> tuple[int, dict[str, Any]]:
+        if tool_kind == "request_status":
+            req_id = str(args.get("request_id") or "").strip()
+            if not req_id or len(req_id) > 128:
+                return 400, _err_payload("INVALID_OPERATION", "request_status 需要有效的 request_id。")
+            with self._lock:
+                sess, auth_err = self._require_agent_locked(bearer_token)
+                if auth_err is not None or sess is None:
+                    return auth_err  # type: ignore[return-value]
+                rec = sess.requests_by_id.get(req_id)
+                if rec is None:
+                    return 200, _err_payload("UNKNOWN_REQUEST", f"未查询到请求 '{req_id}'。")
+                data: dict[str, Any] = {
+                    "request_id": rec.request_id,
+                    "status": rec.status,
+                }
+                if rec.receipt is not None:
+                    data["receipt"] = rec.receipt
+                return 200, _ok_payload(data)
+
+        loop = asyncio.get_running_loop()
+        wait_cmd: PendingCommand | None = None
+        wait_rec: RequestRecord | None = None
+
+        with self._lock:
+            sess, auth_err = self._require_agent_locked(bearer_token)
+            if auth_err is not None or sess is None:
+                return auth_err  # type: ignore[return-value]
+            now = self._clock()
+
+            if tool_kind == "apply_batch":
+                req_id = args.get("request_id")
+                exp_rev = args.get("expected_revision")
+                reason = args.get("reason")
+                ops = args.get("operations")
+                if not isinstance(req_id, str) or not req_id.strip() or len(req_id.strip()) > 128:
+                    return 400, _err_payload("INVALID_OPERATION", "apply_batch 需要 1..128 字符的 request_id。")
+                req_id = req_id.strip()
+                if not isinstance(exp_rev, str) or not exp_rev.strip():
+                    return 400, _err_payload("INVALID_OPERATION", "apply_batch 需要 expected_revision。")
+                if not isinstance(reason, str):
+                    return 400, _err_payload("INVALID_OPERATION", "apply_batch 需要字符串 reason。")
+                if not isinstance(ops, list):
+                    return 400, _err_payload("INVALID_OPERATION", "apply_batch.operations 必须是数组。")
+                if len(ops) > MAX_BATCH_OPS:
+                    return 200, _err_payload("TOO_MANY_OPERATIONS", f"单批最多 {MAX_BATCH_OPS} 条操作。")
+
+                clean_reason = reason.strip()[:200]
+                payload_obj = {
+                    "request_id": req_id,
+                    "expected_revision": exp_rev,
+                    "reason": clean_reason,
+                    "operations": ops,
+                }
+                fingerprint = hashlib.sha256(
+                    json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+
+                existing_rec = sess.requests_by_id.get(req_id)
+                if existing_rec is not None:
+                    if existing_rec.fingerprint != fingerprint:
+                        return (
+                            409,
+                            _err_payload(
+                                "REQUEST_ID_CONFLICT",
+                                f"request_id '{req_id}' 已被用于不同的编辑内容，请更换新 ID。",
+                            ),
+                        )
+                    sess.requests_by_id.move_to_end(req_id)
+                    if existing_rec.status != "pending" and existing_rec.receipt is not None:
+                        return 200, existing_rec.receipt
+                    wait_rec = existing_rec
+                    if existing_rec.done_event is None:
+                        existing_rec.done_event = asyncio.Event()
+                        existing_rec.done_loop = loop
+                elif sess.paused:
+                    return (
+                        200,
+                        _err_payload(
+                            "COLLAB_PAUSED",
+                            "AI 协作当前处于暂停状态，需用户在工作台点击「恢复」后再读取最新版本并提交。",
+                            revision=sess.collab_revision or None,
+                        ),
+                    )
+            elif tool_kind == "inspect_score":
+                target = str(args.get("target") or "working")
+                if target not in ("working", "source"):
+                    return 200, _err_payload("INVALID_OPERATION", "inspect_score.target 必须是 'working' 或 'source'。")
+                if target == "source" and not sess.allow_source_read:
+                    return (
+                        200,
+                        _err_payload(
+                            "SOURCE_READ_NOT_ALLOWED",
+                            "当前协作连接未授权读取关联原谱，请在工作台勾选「允许读取关联原谱」。",
+                        ),
+                    )
+                from_m = args.get("from_measure")
+                to_m = args.get("to_measure")
+                if not isinstance(from_m, int) or isinstance(from_m, bool) or from_m < 1:
+                    return 200, _err_payload("INVALID_OPERATION", "from_measure 必须是 >= 1 的整数。")
+                if not isinstance(to_m, int) or isinstance(to_m, bool) or to_m < from_m:
+                    return 200, _err_payload("INVALID_OPERATION", "to_measure 必须是 >= from_measure 的整数。")
+                if (to_m - from_m + 1) > MAX_INSPECT_SPAN:
+                    return 200, _err_payload("INVALID_OPERATION", f"单次最多查询 {MAX_INSPECT_SPAN} 小节。")
+                track_id = args.get("track_id")
+                if track_id is not None and (not isinstance(track_id, str) or not track_id.strip() or len(track_id) > 64):
+                    return 200, _err_payload("INVALID_OPERATION", "track_id 必须是非空字符串（<=64字符）。")
+                cursor = args.get("cursor")
+                if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 256):
+                    return 200, _err_payload("INVALID_OPERATION", "cursor 必须是有效分页令牌。")
+                payload_obj = {
+                    "target": target,
+                    "from_measure": from_m,
+                    "to_measure": to_m,
+                    **({"track_id": track_id.strip()} if isinstance(track_id, str) else {}),
+                    **({"cursor": cursor} if isinstance(cursor, str) else {}),
+                    "page_limit": MAX_INSPECT_PAGE_NOTES,
+                }
+            elif tool_kind == "validate":
+                exp_rev = args.get("expected_revision")
+                if not isinstance(exp_rev, str) or not exp_rev.strip():
+                    return 200, _err_payload("INVALID_OPERATION", "validate 需要 expected_revision。")
+                payload_obj = {"expected_revision": exp_rev}
+            elif tool_kind == "get_context":
+                payload_obj = {}
+            else:
+                return 404, _err_payload("UNKNOWN_TOOL", f"不支持的协作工具 '{tool_kind}'。")
+
+            if wait_rec is None:
+                active_pending = sum(1 for c in sess.queue if not c.finished)
+                if active_pending >= MAX_QUEUE_DEPTH:
+                    return 429, _err_payload("QUEUE_FULL", "工作台待处理 AI 命令队列已满，请稍后重试。")
+
+                cmd_id = f"cmd_{secrets.token_hex(8)}"
+                req_id_opt = payload_obj.get("request_id") if tool_kind == "apply_batch" else None
+                cmd = PendingCommand(
+                    command_id=cmd_id,
+                    kind=tool_kind,
+                    auth_epoch=sess.auth_epoch,
+                    allow_source_read=sess.allow_source_read,
+                    payload=payload_obj,
+                    created_at=now,
+                    expires_at=now + self._command_ttl_s,
+                    request_id=req_id_opt,
+                    done_event=asyncio.Event(),
+                    done_loop=loop,
+                )
+                sess.queue.append(cmd)
+                sess.commands_by_id[cmd_id] = cmd
+                # Trim old finished commands outside bounded window to avoid memory growth
+                if len(sess.commands_by_id) > MAX_REQUEST_RECORDS * 2:
+                    finished_ids = [cid for cid, c in sess.commands_by_id.items() if c.finished]
+                    for cid in finished_ids[: len(finished_ids) // 2]:
+                        sess.commands_by_id.pop(cid, None)
+
+                if tool_kind == "apply_batch" and req_id_opt:
+                    rec = RequestRecord(
+                        request_id=req_id_opt,
+                        fingerprint=fingerprint,
+                        command_id=cmd_id,
+                        status="pending",
+                        done_event=cmd.done_event,
+                        done_loop=loop,
+                    )
+                    sess.requests_by_id[req_id_opt] = rec
+                    while len(sess.requests_by_id) > MAX_REQUEST_RECORDS:
+                        sess.requests_by_id.popitem(last=False)
+
+                wait_cmd = cmd
+                self._wake_pollers(sess)
+
+        evt_to_wait = wait_rec.done_event if wait_rec is not None else wait_cmd.done_event  # type: ignore[union-attr]
+        assert evt_to_wait is not None
+        try:
+            await asyncio.wait_for(evt_to_wait.wait(), timeout=max(0.1, min(20.0, float(wait_timeout_s))))
+        except asyncio.TimeoutError:
+            with self._lock:
+                self._evict_dead_session_if_needed_locked(self._clock())
+            return (
+                200,
+                _err_payload(
+                    "COMMAND_TIMEOUT",
+                    "等待工作台窗口执行超时，可用 musicbox_request_status 查询最终结果。",
+                ),
+            )
+
+        with self._lock:
+            if wait_rec is not None:
+                if wait_rec.receipt is not None:
+                    return 200, wait_rec.receipt
+                return 200, _err_payload("COMMAND_TIMEOUT", "尚未收到工作台回执。")
+            assert wait_cmd is not None
+            if wait_cmd.response_payload is not None:
+                return 200, wait_cmd.response_payload
+            return 200, _err_payload("SESSION_CLOSED", "协作会话已结束。")
+
+
+def _extract_bearer_token(request: Request) -> str | None:
+    auth = request.headers.get("authorization")
+    if not auth:
+        return None
+    parts = auth.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    tok = parts[1].strip()
+    return tok or None
+
+
+def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
+    """Create FastAPI router mounted under /api/v1/agent with strict loopback/origin enforcement."""
+    router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
+
+    @router.post("/window/open")
+    async def window_open(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
+        if not isinstance(body, dict):
+            return _err_response(400, "INVALID_OPERATION", "Request body must be an object.")
+        status_code, payload = manager.open_window_session(
+            window_id=str(body.get("window_id") or "").strip() or f"win_{secrets.token_hex(6)}",
+            slot_label=str(body.get("slot_label") or "target"),
+            editable=bool(body.get("editable", False)),
+            allow_source_read=bool(body.get("allow_source_read", False)),
+            collab_revision=str(body.get("collab_revision") or ""),
+            auth_epoch=int(body.get("auth_epoch") or 1),
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/window/regenerate-code")
+    async def window_regenerate_code(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        status_code, payload = manager.regenerate_pair_code(request.headers.get("x-musicbox-window-token"))
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/window/poll")
+    async def window_poll(request: Request, timeout_ms: int = 8000) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        status_code, payload = await manager.poll_next_command(
+            request.headers.get("x-musicbox-window-token"),
+            timeout_ms=timeout_ms,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/window/heartbeat")
+    async def window_heartbeat(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        status_code, payload = manager.window_heartbeat(
+            request.headers.get("x-musicbox-window-token"),
+            slot_label=str(body["slot_label"]) if "slot_label" in body else None,
+            editable=bool(body["editable"]) if "editable" in body else None,
+            collab_revision=str(body["collab_revision"]) if "collab_revision" in body else None,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/window/auth")
+    async def window_auth(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
+        if not isinstance(body, dict):
+            return _err_response(400, "INVALID_OPERATION", "Request body must be an object.")
+        status_code, payload = manager.update_window_auth_and_state(
+            request.headers.get("x-musicbox-window-token"),
+            paused=body.get("paused") if "paused" in body else None,
+            auth_epoch=int(body["auth_epoch"]) if "auth_epoch" in body and body["auth_epoch"] is not None else None,
+            allow_source_read=body.get("allow_source_read") if "allow_source_read" in body else None,
+            slot_label=str(body["slot_label"]) if "slot_label" in body else None,
+            editable=bool(body["editable"]) if "editable" in body else None,
+            collab_revision=str(body["collab_revision"]) if "collab_revision" in body else None,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/window/result")
+    async def window_result(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
+        if not isinstance(body, dict) or not isinstance(body.get("command_id"), str):
+            return _err_response(400, "INVALID_OPERATION", "window/result requires command_id string.")
+        status_code, payload = manager.submit_window_result(
+            request.headers.get("x-musicbox-window-token"),
+            command_id=body["command_id"],
+            result_payload=body.get("result") if isinstance(body.get("result"), dict) else body,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/window/close")
+    async def window_close(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        win_tok = request.headers.get("x-musicbox-window-token")
+        reason = "会话已由工作台断开或关闭。"
+        try:
+            raw_bytes = await request.body()
+            if raw_bytes:
+                body = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(body, dict):
+                    if not win_tok and isinstance(body.get("window_token"), str):
+                        win_tok = body["window_token"]
+                    if isinstance(body.get("reason"), str) and body["reason"].strip():
+                        reason = body["reason"].strip()[:200]
+        except Exception:
+            pass
+        status_code, payload = manager.close_window_session(win_tok, reason=reason)
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/connect")
+    async def agent_connect(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
+        if not isinstance(body, dict) or not isinstance(body.get("pair_code"), str):
+            return _err_response(400, "INVALID_OPERATION", "connect requires pair_code string.")
+        status_code, payload = manager.connect_with_pair_code(body["pair_code"])
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/tools/{tool_name}")
+    async def agent_tool(tool_name: str, request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return _err_response(400, "INVALID_OPERATION", "Tool payload must be a JSON object.")
+        wait_timeout_s = 12.0 if tool_kind_long(tool_name) else 10.0
+        status_code, payload = await manager.invoke_agent_tool(
+            _extract_bearer_token(request),
+            tool_name.strip(),
+            body,
+            wait_timeout_s=wait_timeout_s,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    return router
+
+
+def tool_kind_long(tool_name: str) -> bool:
+    return tool_name.strip() == "validate"

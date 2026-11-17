@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from musicbox_web.agent_bridge import AgentBridgeManager, create_agent_router
 from musicbox_web.service import (
     BadRequestError,
     MAX_UPLOAD_BYTES,
@@ -36,10 +37,16 @@ class RevisionScoreRequest(BaseModel):
     score: dict[str, Any]
 
 
-def create_app(dist_dir: Path | None = None) -> FastAPI:
+def create_app(
+    dist_dir: Path | None = None,
+    *,
+    agent_bridge: AgentBridgeManager | None = None,
+) -> FastAPI:
     """Build and configure the local workbench FastAPI instance."""
     app = FastAPI(title="30-Note Music Box Workbench", version="1.0.0")
     static_root = dist_dir if dist_dir is not None else DEFAULT_DIST_DIR
+    bridge_manager = agent_bridge if agent_bridge is not None else AgentBridgeManager()
+    app.state.agent_bridge = bridge_manager
 
     @app.exception_handler(ServiceError)
     async def _handle_service_error(_request: Request, exc: ServiceError) -> JSONResponse:
@@ -116,6 +123,8 @@ def create_app(dist_dir: Path | None = None) -> FastAPI:
                 "Cache-Control": "no-store",
             },
         )
+
+    app.include_router(create_agent_router(bridge_manager))
 
     @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def api_not_found(rest: str) -> JSONResponse:

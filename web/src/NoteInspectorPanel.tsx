@@ -29,6 +29,7 @@ interface NoteInspectorPanelProps {
     patch: { midi?: number; onset_q?: string; duration_q?: string; velocity?: number }
   ) => void;
   onInvalidOnsetExpr: (raw: string) => void;
+  onVelocityDragActiveChange?: (active: boolean) => void;
 }
 
 export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
@@ -45,6 +46,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
   onChangeOnsetDraft,
   onEditNote,
   onInvalidOnsetExpr,
+  onVelocityDragActiveChange,
 }) => {
   const [velPreview, setVelPreview] = useState<{ scopeKey: string; value: number } | null>(null);
   const velScopeKey = `${scoreScopeKey}:${selectedEvent?.id ?? "none"}`;
@@ -116,6 +118,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
                 aria-label="音符力度"
                 onPreviewValue={(val) => setVelPreview({ scopeKey: velScopeKey, value: val })}
                 onCancelPreview={() => setVelPreview(null)}
+                onDragActiveChange={onVelocityDragActiveChange}
                 onCommitValue={(finalVel) => {
                   setVelPreview(null);
                   onEditNote(selectedEvent.id, { velocity: finalVel });
