@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  advanceCollabRevisionBinding,
+  commitAgentOperationsOnSession,
+  formatCollabSlotKey,
+  mintCollabRevisionBinding,
+  type AgentEditOp,
+  type CollabRevisionBinding,
+  type SessionAgentCommitResult,
+} from "./agentEdits";
+import {
   ApiError,
   arrangeScoreRequest,
   exportRevision,
@@ -146,6 +155,13 @@ function makeProjectId(): string {
   return `proj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function makeCollabWindowId(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return `win_${globalThis.crypto.randomUUID()}`;
+  }
+  return `win_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function createInitialBlankScore(): ScoreWire {
   return {
     schema_version: 1,
@@ -216,6 +232,10 @@ export const App: React.FC = () => {
   });
 
   const [projectId, setProjectId] = useState<string>(() => makeProjectId());
+  const projectIdRef = useRef<string>(projectId);
+  projectIdRef.current = projectId;
+  const profileRef = useRef<ProfileWire>(profile);
+  profileRef.current = profile;
   const [projectTitle, setProjectTitle] = useState<string>("未命名八音盒作品");
   const [projectMode, setProjectMode] = useState<ProjectV1["mode"]>("manual");
   const [initialVariants, setInitialVariants] = useState<Record<string, ScoreWire>>({});
@@ -385,6 +405,48 @@ export const App: React.FC = () => {
   const sourceAuditionScopeRef = useRef<"all" | "selected">(sourceAuditionScope);
   sourceAuditionScopeRef.current = sourceAuditionScope;
   const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
+  const selectedIdsRef = useRef<string[]>(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  const collabWindowIdRef = useRef<string>(makeCollabWindowId());
+  const collabAuthEpochRef = useRef<number>(1);
+  const collabBindingRef = useRef<CollabRevisionBinding>(
+    mintCollabRevisionBinding({
+      windowId: collabWindowIdRef.current,
+      projectId: projectIdRef.current,
+      contextEpoch: 0,
+      slotKey: "target",
+      editable: false,
+      generation: 1,
+      authEpoch: 1,
+      physicalRevisionId: null,
+    })
+  );
+
+  const syncCollabBinding = useCallback(
+    (overrides?: { authEpoch?: number; precomputed?: CollabRevisionBinding }) => {
+      if (overrides?.precomputed) {
+        collabAuthEpochRef.current = overrides.precomputed.authEpoch;
+        collabBindingRef.current = overrides.precomputed;
+        return overrides.precomputed;
+      }
+      if (overrides?.authEpoch !== undefined) {
+        collabAuthEpochRef.current = overrides.authEpoch;
+      }
+      const slot = activeViewRef.current;
+      const rev = targetRevisionRef.current;
+      const next = advanceCollabRevisionBinding(collabBindingRef.current, {
+        projectId: projectIdRef.current,
+        contextEpoch: ownershipRef.current.contextEpoch,
+        slotKey: formatCollabSlotKey(slot, activeGroupIdRef.current),
+        editable: slot !== "source" && Boolean(rev),
+        authEpoch: collabAuthEpochRef.current,
+        physicalRevisionId: rev?.revisionId ?? null,
+      });
+      collabBindingRef.current = next;
+      return next;
+    },
+    []
+  );
 
   const activeGroup = useMemo(
     () => arrangementGroups.find((g) => g.groupId === activeGroupId) ?? null,
@@ -844,6 +906,7 @@ export const App: React.FC = () => {
       editorSessionRef.current = nextSession;
       targetRevisionRef.current = nextRev;
       setEditorSession(nextSession);
+      syncCollabBinding();
       setSelectedIds((prev) => {
         const score = nextRev?.score ?? sourceScoreRef.current;
         if (!score) return [];
@@ -899,7 +962,7 @@ export const App: React.FC = () => {
         void validateRevisionOwned(nextRev, ownershipRef.current.contextEpoch);
       }
     },
-    [applyAuditionFilterForSlot, flushActiveSlotToRefs, loopEnabled, playheadSource, validateRevisionOwned]
+    [applyAuditionFilterForSlot, flushActiveSlotToRefs, loopEnabled, playheadSource, syncCollabBinding, validateRevisionOwned]
   );
 
   const activateProject = useCallback(
@@ -931,6 +994,7 @@ export const App: React.FC = () => {
       setLatestSelectionSeq(nextSelectionSeq);
 
       setProjectId(project.project_id);
+      projectIdRef.current = project.project_id;
       setProjectTitle(project.title);
       setProjectMode(project.mode);
       setInitialVariants(project.variants ?? {});
@@ -1050,6 +1114,7 @@ export const App: React.FC = () => {
       editorSessionRef.current = initialSess;
       targetRevisionRef.current = freshRev;
       setEditorSession(initialSess);
+      syncCollabBinding();
       setSelectedIds(freshRev.score.events[0] ? [freshRev.score.events[0].id] : []);
       setPlayheadQ(0);
       setPlayheadSec(0);
@@ -1060,7 +1125,7 @@ export const App: React.FC = () => {
       void applyAuditionFilterForSlot(initialSlot);
       void validateRevisionOwned(freshRev, newEpoch);
     },
-    [applyAuditionFilterForSlot, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
+    [applyAuditionFilterForSlot, playheadSource, syncCollabBinding, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
   useEffect(() => {
@@ -1342,7 +1407,11 @@ export const App: React.FC = () => {
   }, [displayedScore, loopStartQ, loopEndQ]);
 
   const syncSessionCommit = useCallback(
-    (nextSession: EditorSession, nextSelectedIds?: string[]) => {
+    (
+      nextSession: EditorSession,
+      nextSelectedIds?: string[],
+      options?: { precomputedCollabBinding?: CollabRevisionBinding }
+    ) => {
       const present = nextSession.present;
       if (!present) return;
       userInteractedRef.current = true;
@@ -1353,6 +1422,11 @@ export const App: React.FC = () => {
       editorSessionRef.current = nextSession;
       targetRevisionRef.current = present;
       setEditorSession(nextSession);
+      syncCollabBinding(
+        options?.precomputedCollabBinding
+          ? { precomputed: options.precomputedCollabBinding }
+          : undefined
+      );
 
       // Keep corresponding W3 slot / custom draft synchronized in memory
       if (
@@ -1399,8 +1473,42 @@ export const App: React.FC = () => {
         setSelectedIds(nextSelectedIds);
       }
     },
-    [updateHasUnsavedChanges]
+    [syncCollabBinding, updateHasUnsavedChanges]
   );
+
+  const applyAgentBatchInWindow = useCallback(
+    (expectedRevision: string, operations: readonly AgentEditOp[]): SessionAgentCommitResult => {
+      if (activeViewRef.current === "source" || !targetRevisionRef.current) {
+        return {
+          ok: false,
+          status: "error",
+          code: "NO_EDITABLE_SCORE",
+          message: "当前处于只读视图或尚无目标谱，无法写入 AI 编辑。",
+          op_index: null,
+        };
+      }
+      const res = commitAgentOperationsOnSession(
+        editorSessionRef.current,
+        collabBindingRef.current,
+        expectedRevision,
+        operations,
+        profileRef.current
+      );
+      if (res.ok && res.status === "applied") {
+        const nextIdsSet = new Set(res.nextSession.present?.score.events.map((ev) => ev.id) ?? []);
+        const filteredSelection = selectedIdsRef.current.filter((id) => nextIdsSet.has(id));
+        const selectionArg =
+          filteredSelection.length !== selectedIdsRef.current.length ? filteredSelection : undefined;
+        syncSessionCommit(res.nextSession, selectionArg, {
+          precomputedCollabBinding: res.nextBinding,
+        });
+      }
+      return res;
+    },
+    [syncSessionCommit]
+  );
+  const agentBatchHandlerRef = useRef(applyAgentBatchInWindow);
+  agentBatchHandlerRef.current = applyAgentBatchInWindow;
 
   const executeBlankNewScore = useCallback(() => {
     const blank = createInitialBlankScore();
@@ -1434,7 +1542,9 @@ export const App: React.FC = () => {
     setLatestImportSeq(nextImportSeq);
     setLatestSelectionSeq(nextSelectionSeq);
 
-    setProjectId(makeProjectId());
+    const blankProjId = makeProjectId();
+    projectIdRef.current = blankProjId;
+    setProjectId(blankProjId);
     setProjectTitle("未命名八音盒作品");
     setProjectMode("manual");
     setInitialVariants({});
@@ -1469,6 +1579,7 @@ export const App: React.FC = () => {
     setEditorSession(session);
     activeViewRef.current = "target";
     setActiveView("target");
+    syncCollabBinding();
     activeTrackIdRef.current = MELODY_TRACK_ID;
     setActiveTrackId(MELODY_TRACK_ID);
     activeViewScaleRef.current = "1";
@@ -1485,7 +1596,7 @@ export const App: React.FC = () => {
     updateHasUnsavedChanges(false);
     playerRef.current?.updateScoreMetadata(blank);
     void applyAuditionFilterForSlot("target");
-  }, [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore]);
+  }, [applyAuditionFilterForSlot, loopEnabled, playheadSource, syncCollabBinding, updateHasUnsavedChanges, updateSourceScore]);
 
   const commitImportedScore = useCallback(
     async (params: {
@@ -1518,7 +1629,9 @@ export const App: React.FC = () => {
       setRevActionBusy(null);
       setArrangeSelection(null);
       setLatestSelectionSeq(nextSelectionSeq);
-      setProjectId(makeProjectId());
+      const nextImportedProjectId = makeProjectId();
+      projectIdRef.current = nextImportedProjectId;
+      setProjectId(nextImportedProjectId);
       setProjectTitle(cleanFilenameOnly(fileName, "未命名八音盒作品").replace(/\.[^.]+$/, "") || "未命名八音盒作品");
       setInitialVariants({});
       arrangementGroupsRef.current = [];
@@ -1580,6 +1693,7 @@ export const App: React.FC = () => {
         setEditorSession(session);
         activeViewRef.current = "target";
         setActiveView("target");
+        syncCollabBinding();
         setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
         setArrangeStatusMsg(
           "已作为可编辑盒谱草稿打开（保留原音及越界音；导出前仍须通过机芯校验）。"
@@ -1603,6 +1717,7 @@ export const App: React.FC = () => {
         setEditorSession(emptySess);
         activeViewRef.current = "source";
         setActiveView("source");
+        syncCollabBinding();
         setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
         setArrangeStatusMsg(
           "已作为只读钢琴源谱导入（可超 30 音和 100–220 BPM）。试听并选择主旋律来源后，点击「生成简洁 / 流动两版」。"
@@ -1611,7 +1726,7 @@ export const App: React.FC = () => {
         await applyAuditionFilterForSlot("source", "all", { part: "", staff: "", voice: "" }, imported);
       }
     },
-    [applyAuditionFilterForSlot, loopEnabled, playheadSource, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
+    [applyAuditionFilterForSlot, loopEnabled, playheadSource, syncCollabBinding, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
 
   const handleSaveProjectDownload = useCallback(async (): Promise<SaveProjectDownloadOutcome> => {

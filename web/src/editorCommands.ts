@@ -77,7 +77,7 @@ export function commitRevisionEdit(
   };
 }
 
-function areScoresMechanismIdentical(a: ScoreWire, b: ScoreWire): boolean {
+export function areScoresMechanismIdentical(a: ScoreWire, b: ScoreWire): boolean {
   const sa = stripEditorTracks(a);
   const sb = stripEditorTracks(b);
   return (
