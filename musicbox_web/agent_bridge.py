@@ -681,14 +681,23 @@ class AgentBridgeManager:
         wait_s = max(0.05, min(10.0, float(timeout_ms) / 1000.0))
         loop = asyncio.get_running_loop()
         evt: asyncio.Event | None = None
+        counted = False
 
         with self._lock:
             sess = self._require_window_locked(window_token)
             if sess is None:
                 return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
             sess.last_seen_at = self._clock()
+            # Every accepted poll occupies exactly one active slot, released by the single finally below
+            # (immediate delivery, normal wait, timeout, cancellation and failure all take the same path).
             sess.active_polls += 1
-            try:
+            counted = True
+
+        try:
+            with self._lock:
+                if sess.closed or self._session is not sess:
+                    return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭。")
+                sess.last_seen_at = self._clock()
                 queued = self._pop_next_deliverable_locked(sess)
                 if queued is not None:
                     now_wire = self._clock()
@@ -705,11 +714,7 @@ class AgentBridgeManager:
                     )
                 evt = asyncio.Event()
                 sess.poll_waiters.append((loop, evt))
-            except BaseException:
-                sess.active_polls = max(0, sess.active_polls - 1)
-                raise
 
-        try:
             try:
                 await asyncio.wait_for(evt.wait(), timeout=wait_s)
             except asyncio.TimeoutError:
@@ -733,12 +738,13 @@ class AgentBridgeManager:
                     ),
                 )
         finally:
-            with self._lock:
-                sess.active_polls = max(0, sess.active_polls - 1)
-                if evt is not None:
-                    sess.poll_waiters = [(l, e) for (l, e) in sess.poll_waiters if e is not evt]
-                if not sess.closed:
-                    sess.last_seen_at = self._clock()
+            if counted:
+                with self._lock:
+                    sess.active_polls = max(0, sess.active_polls - 1)
+                    if evt is not None:
+                        sess.poll_waiters = [(l, e) for (l, e) in sess.poll_waiters if e is not evt]
+                    if not sess.closed:
+                        sess.last_seen_at = self._clock()
 
     def _pop_next_deliverable_locked(self, sess: AgentSession) -> PendingCommand | None:
         self._expire_stale_commands_locked(sess, self._clock())

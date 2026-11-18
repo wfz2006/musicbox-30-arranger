@@ -19,7 +19,7 @@ import httpx  # noqa: E402
 import mido  # noqa: E402
 
 from musicbox_core import MeasureSpan, NoteEvent, ScoreIR, TempoEvent  # noqa: E402
-from musicbox_web.agent_bridge import AgentBridgeManager  # noqa: E402
+from musicbox_web.agent_bridge import AgentBridgeManager, DEFAULT_HEARTBEAT_TTL_S  # noqa: E402
 from musicbox_web.app import create_app  # noqa: E402
 from musicbox_web.contracts import score_to_wire  # noqa: E402
 from musicbox_web.service import ValidationFailedError, export_wire_revision, validate_wire_revision  # noqa: E402
@@ -515,6 +515,150 @@ class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
                 res3 = await batch_task3
                 self.assertFalse(res3.json()["ok"])
                 self.assertEqual(res3.json()["error"]["code"], "COLLAB_PAUSED")
+
+        asyncio.run(run())
+
+    def test_poll_active_count_released_on_all_paths_and_lost_window_recovers(self) -> None:
+        """W8-R2: every accepted poll must release its active slot; a crashed window must not block re-pairing."""
+
+        async def run() -> None:
+            now = [400.0]
+            mgr = AgentBridgeManager(clock=lambda: now[0])
+
+            def open_win(window_id: str):
+                return mgr.open_window_session(
+                    window_id=window_id,
+                    slot_label="盒谱编辑",
+                    editable=True,
+                    allow_source_read=False,
+                    collab_revision="rev0",
+                    auth_epoch=1,
+                )
+
+            # --- A) Command placed in the queue BEFORE the poll: immediate delivery must still release the slot.
+            status, opened = open_win("win_queued_first")
+            self.assertEqual(status, 200)
+            win_tok = opened["data"]["window_token"]
+            pair_code = opened["data"]["pair_code"]
+            conn_status, conn = mgr.connect_with_pair_code(pair_code)
+            self.assertEqual(conn_status, 200)
+            agent_tok = conn["data"]["agent_token"]
+
+            queued_task = asyncio.create_task(mgr.invoke_agent_tool(agent_tok, "get_context", {}, wait_timeout_s=5.0))
+            await asyncio.sleep(0)
+            poll_status, poll = await mgr.poll_next_command(win_tok, timeout_ms=200)
+            self.assertEqual(poll_status, 200)
+            commands = poll["data"]["commands"]
+            self.assertEqual(len(commands), 1, "Already-queued command must be delivered immediately")
+            self.assertFalse(mgr._session.active_polls, "Immediate-delivery poll leaked an active slot")
+            mgr.submit_window_result(
+                win_tok,
+                command_id=commands[0]["command_id"],
+                result_payload={"ok": True, "data": {"revision": "rev0"}},
+            )
+            self.assertEqual((await queued_task)[0], 200)
+            self.assertEqual(mgr._session.active_polls, 0)
+
+            # --- B) Control: a genuinely waiting poll DOES occupy the slot, and a truly live window cannot be replaced.
+            waiting_poll = asyncio.create_task(mgr.poll_next_command(win_tok, timeout_ms=5000))
+            await asyncio.sleep(0.05)
+            self.assertEqual(mgr._session.active_polls, 1, "Waiting poll must count as one active poll")
+            busy_status, busy = open_win("win_while_polling")
+            self.assertEqual(busy_status, 409)
+            self.assertEqual(busy["error"]["code"], "WINDOW_ALREADY_ACTIVE")
+            waiting_poll.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting_poll
+            self.assertEqual(mgr._session.active_polls, 0, "Cancelled poll must release its active slot")
+
+            # Normal timeout path also releases the slot and returns an empty command list.
+            timeout_status, timeout_poll = await mgr.poll_next_command(win_tok, timeout_ms=60)
+            self.assertEqual(timeout_status, 200)
+            self.assertEqual(timeout_poll["data"]["commands"], [])
+            self.assertEqual(mgr._session.active_polls, 0, "Timed-out poll must release its active slot")
+
+            mgr.close_window_session(win_tok, reason="normal close after control checks")
+
+            # --- C) Crashed window (no close notification, no heartbeat) must not block a fresh pairing.
+            now[0] += 10.0
+            status, crashed = open_win("win_crash_old")
+            self.assertEqual(status, 200)
+            old_tok = crashed["data"]["window_token"]
+            conn_status, conn2 = mgr.connect_with_pair_code(crashed["data"]["pair_code"])
+            self.assertEqual(conn_status, 200)
+            old_agent_tok = conn2["data"]["agent_token"]
+
+            pending_write = asyncio.create_task(
+                mgr.invoke_agent_tool(
+                    old_agent_tok,
+                    "apply_batch",
+                    {
+                        "request_id": "w8r2-old-window-write",
+                        "expected_revision": "rev0",
+                        "reason": "old crashed window write",
+                        "operations": [{"op": "append_measures", "count": 1}],
+                    },
+                    wait_timeout_s=5.0,
+                )
+            )
+            await asyncio.sleep(0)
+            # Deliver immediately from an already queued command (the exact timing that used to leak a slot).
+            poll_status, old_poll = await mgr.poll_next_command(old_tok, timeout_ms=200)
+            self.assertEqual(poll_status, 200)
+            self.assertEqual(len(old_poll["data"]["commands"]), 1)
+            self.assertEqual(mgr._session.active_polls, 0, "Immediate delivery from queued command must not leak")
+
+            # Renderer dies: no window/close, no heartbeat, no result.
+            now[0] += DEFAULT_HEARTBEAT_TTL_S + 1.0
+            new_status, new_win = open_win("win_crash_new")
+            self.assertEqual(new_status, 200, f"New window could not re-open after crash: {new_win}")
+            new_tok = new_win["data"]["window_token"]
+            new_pair_code = new_win["data"]["pair_code"]
+            self.assertNotEqual(new_tok, old_tok)
+            self.assertEqual(mgr._session.window_id, "win_crash_new")
+
+            # Old window token and old agent credential are both dead.
+            stale_poll_status, _ = await mgr.poll_next_command(old_tok, timeout_ms=60)
+            self.assertEqual(stale_poll_status, 401)
+            dead_agent_status, dead_agent = await mgr.invoke_agent_tool(old_agent_tok, "get_context", {})
+            self.assertEqual(dead_agent_status, 401)
+            self.assertFalse(dead_agent["ok"])
+
+            # The stale write never reaches the new score; its caller got a terminal rejection.
+            stale_write_status, stale_write = await pending_write
+            self.assertFalse(stale_write["ok"])
+            self.assertIn(stale_write["error"]["code"], {"WINDOW_OFFLINE", "SESSION_CLOSED"})
+            self.assertEqual(stale_write_status, 200)
+
+            # New window pairs normally and the old queued command is not handed over.
+            new_conn_status, new_conn = mgr.connect_with_pair_code(new_pair_code)
+            self.assertEqual(new_conn_status, 200)
+            new_agent_tok = new_conn["data"]["agent_token"]
+            fresh_poll_status, fresh_poll = await mgr.poll_next_command(new_tok, timeout_ms=60)
+            self.assertEqual(fresh_poll_status, 200)
+            self.assertEqual(fresh_poll["data"]["commands"], [], "Old window's command leaked into the new score")
+
+            # Replacement window performs a real round-trip on the new session only.
+            new_ctx_task = asyncio.create_task(mgr.invoke_agent_tool(new_agent_tok, "get_context", {}, wait_timeout_s=5.0))
+            await asyncio.sleep(0)
+            ctx_poll_status, ctx_poll = await mgr.poll_next_command(new_tok, timeout_ms=200)
+            self.assertEqual(ctx_poll_status, 200)
+            self.assertEqual(len(ctx_poll["data"]["commands"]), 1)
+            self.assertEqual(mgr._session.active_polls, 0, "Round-trip poll must not leak an active slot")
+            mgr.submit_window_result(
+                new_tok,
+                command_id=ctx_poll["data"]["commands"][0]["command_id"],
+                result_payload={"ok": True, "data": {"revision": "rev0"}},
+            )
+            ctx_status, ctx = await new_ctx_task
+            self.assertEqual(ctx_status, 200)
+            self.assertTrue(ctx["ok"])
+            self.assertEqual(mgr._session.active_polls, 0)
+
+            # Healthy single-window rule still holds for the live replacement window.
+            blocked_status, blocked = open_win("win_third")
+            self.assertEqual(blocked_status, 409)
+            self.assertEqual(blocked["error"]["code"], "WINDOW_ALREADY_ACTIVE")
 
         asyncio.run(run())
 
