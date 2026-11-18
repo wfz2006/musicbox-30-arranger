@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { mintCollabRevisionBinding } from "./agentEdits";
 import {
+  buildAgentApplyReceiptLiveHints,
   buildAgentContextData,
+  classifyAgentDisconnect,
   formatAgentBatchSummary,
   inspectScoreSlice,
 } from "./agentLink";
@@ -223,5 +225,85 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     expect(ctx.slot_label).toBe("简洁版");
     expect(ctx.allow_source_read).toBe(false);
     expect("source_summary" in ctx).toBe(false);
+  });
+
+  it("builds structured live mechanism hints for apply_batch receipts and classifies disconnect reasons", () => {
+    const base = newScore("机芯回执");
+    const sc: ScoreWire = {
+      ...base,
+      total_q: "8",
+      measure_count: 2,
+      event_count: 2,
+      events: [
+        {
+          id: "mel_1",
+          midi: 72, // C5 (in PROFILE_30)
+          onset_q: "0",
+          duration_q: "1/2",
+          role: "melody",
+          source_refs: [],
+          part: "P1",
+          voice: "1",
+          staff: "1",
+        },
+        {
+          id: "acc_1",
+          midi: 72, // C5 across tracks, 1/2q gap
+          onset_q: "1/2",
+          duration_q: "1/2",
+          role: "accompaniment",
+          source_refs: [],
+          part: "P1",
+          voice: "2",
+          staff: "2",
+        },
+      ],
+    };
+    const receiptHints = buildAgentApplyReceiptLiveHints(sc, PROFILE_30, "rev_hint_1", 4);
+    expect(receiptHints.live_hint_count).toBe(1);
+    expect(receiptHints.live_hint_total).toBe(1);
+    expect(receiptHints.live_hints_truncated).toBe(false);
+    expect(receiptHints.live_hints_revision).toBe("rev_hint_1");
+    expect(receiptHints.live_hints).toEqual([
+      expect.objectContaining({
+        code: "repeat_gap",
+        event_ids: ["mel_1", "acc_1"],
+        midi: 72,
+        onset_q: "1/2",
+        previous_onset_q: "0",
+        gap_q: "1/2",
+      }),
+    ]);
+
+    // Verify truncation flag when hint count exceeds maxHints
+    const manyHintsScore: ScoreWire = {
+      ...sc,
+      event_count: 3,
+      events: [
+        ...sc.events,
+        {
+          id: "mel_2",
+          midi: 72,
+          onset_q: "3/4",
+          duration_q: "1/2",
+          role: "melody",
+          source_refs: [],
+          part: "P1",
+          voice: "1",
+          staff: "1",
+        },
+      ],
+    };
+    const truncHints = buildAgentApplyReceiptLiveHints(manyHintsScore, PROFILE_30, "rev_hint_2", 1);
+    expect(truncHints.live_hint_count).toBe(2);
+    expect(truncHints.live_hint_total).toBe(2);
+    expect(truncHints.live_hints_truncated).toBe(true);
+    expect(truncHints.live_hints).toHaveLength(1);
+
+    expect(classifyAgentDisconnect("HEARTBEAT_TIMEOUT_SUSPECTED_SUSPEND").category).toBe("transient_comm_drop");
+    expect(classifyAgentDisconnect("RECOVERY_GRACE_EXPIRED").category).toBe("timeout_evicted");
+    expect(classifyAgentDisconnect("VIEW_SWITCHED").category).toBe("score_or_view_switched");
+    expect(classifyAgentDisconnect("USER_DISCONNECTED").category).toBe("user_disconnected");
+    expect(classifyAgentDisconnect("PROCESS_RESTARTED").category).toBe("process_restarted");
   });
 });

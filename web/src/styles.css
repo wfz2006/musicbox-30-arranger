@@ -1487,6 +1487,44 @@ summary:focus-visible,
   z-index: 6;
 }
 
+.roll-note--playing {
+  filter: brightness(1.24) saturate(1.12);
+  box-shadow: 0 0 0 2px #ffffff, 0 0 10px rgba(255, 240, 200, 0.72);
+  z-index: 5;
+}
+
+.roll-note--agent-edited {
+  box-shadow: 0 0 0 2px #16a34a, 0 0 10px rgba(22, 163, 74, 0.45);
+  z-index: 5;
+}
+
+.roll-note--playing.roll-note--selected {
+  box-shadow: 0 0 0 2px var(--text), 0 0 0 4px rgba(255, 255, 255, 0.86);
+}
+
+.roll-agent-delete-marker {
+  position: absolute;
+  border: 2px dashed #dc2626;
+  border-radius: 3px;
+  background: rgba(220, 38, 38, 0.16);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.roll-agent-delete-badge {
+  position: absolute;
+  left: 0;
+  top: -18px;
+  white-space: nowrap;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #f87171;
+}
+
 .roll-note--hint-gap {
   box-shadow: 0 0 0 2px var(--warn-fg);
   border-color: var(--warn-fg);
@@ -2422,6 +2460,83 @@ summary:focus-visible,
   padding: 2px 7px;
   min-height: 20px;
   font-size: 11px;
+}
+
+.agent-disconnect-box {
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--warn-bg);
+  border: 1px solid rgba(180, 120, 40, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.agent-disconnect-box--score_or_view_switched,
+.agent-disconnect-box--user_disconnected {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+}
+
+.agent-disconnect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text);
+}
+
+.agent-disconnect-msg {
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.agent-diag-details {
+  border-top: 1px dashed var(--border);
+  padding-top: 6px;
+  font-size: 11px;
+}
+
+.agent-diag-summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.agent-diag-list {
+  margin-top: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.agent-diag-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-diag-row code {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--pill-bg);
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .roll-note--playing {
+    box-shadow: 0 0 0 2px #111827, inset 0 0 0 2px #ffffff;
+    filter: none;
+  }
 }
 
 /* Responsive Narrow Desktop (<1220px e.g. 1024x768) */

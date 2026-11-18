@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import secrets
 import threading
 import time
@@ -20,18 +22,22 @@ from fastapi.responses import JSONResponse
 API_VERSION = 1
 DEFAULT_PAIR_TTL_S = 180.0
 DEFAULT_HEARTBEAT_TTL_S = 12.0
+DEFAULT_RECOVERY_GRACE_S = 180.0
 DEFAULT_COMMAND_TTL_S = 15.0
 MIN_COMMIT_LEASE_REMAINING_S = 0.25
 MAX_COMMIT_LEASE_TTL_S = 2.0
 LEASE_RECEIPT_GRACE_S = 12.0
 MAX_QUEUE_DEPTH = 16
 MAX_REQUEST_RECORDS = 256
+MAX_DIAGNOSTIC_EVENTS = 200
 MAX_CONNECT_FAILURES = 5
 CONNECT_RATE_WINDOW_S = 60.0
 CONNECT_RATE_MAX_FAILURES = 8
 MAX_BATCH_OPS = 32
 MAX_INSPECT_SPAN = 8
 MAX_INSPECT_PAGE_NOTES = 128
+
+_LOGGER = logging.getLogger("musicbox_web.agent_bridge")
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _FORBIDDEN_RESULT_KEYS = frozenset({"__proto__", "constructor", "prototype", "source_path", "file_path"})
@@ -271,6 +277,8 @@ class AgentSession:
     pair_used: bool = False
     agent_token: str | None = None
     connected_at: float | None = None
+    project_id: str = ""
+    slot_key: str = ""
     slot_label: str = "target"
     editable: bool = False
     allow_source_read: bool = False
@@ -280,10 +288,35 @@ class AgentSession:
     last_seen_at: float = 0.0
     active_polls: int = 0
     closed: bool = False
+    suspended_at: float | None = None
+    recovery_expires_at: float | None = None
+    recovery_count: int = 0
     queue: list[PendingCommand] = field(default_factory=list)
     commands_by_id: dict[str, PendingCommand] = field(default_factory=dict)
     requests_by_id: OrderedDict[str, RequestRecord] = field(default_factory=OrderedDict)
     poll_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = field(default_factory=list)
+
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _token_digest(token: str | None) -> str | None:
+    if not token:
+        return None
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _session_state_label(sess: AgentSession) -> str:
+    if sess.closed:
+        return "closed"
+    if sess.suspended_at is not None:
+        return "suspended"
+    if sess.paused:
+        return "paused"
+    if sess.agent_token is not None:
+        return "connected"
+    return "pairing"
 
 
 def _signal_event(loop: asyncio.AbstractEventLoop | None, evt: asyncio.Event | None) -> None:
@@ -308,15 +341,119 @@ class AgentBridgeManager:
         clock: Callable[[], float] | None = None,
         pair_ttl_s: float = DEFAULT_PAIR_TTL_S,
         heartbeat_ttl_s: float = DEFAULT_HEARTBEAT_TTL_S,
+        recovery_grace_s: float = DEFAULT_RECOVERY_GRACE_S,
         command_ttl_s: float = DEFAULT_COMMAND_TTL_S,
     ) -> None:
         self._clock = clock or time.monotonic
         self._pair_ttl_s = pair_ttl_s
         self._heartbeat_ttl_s = heartbeat_ttl_s
+        self._recovery_grace_s = max(0.0, float(recovery_grace_s))
         self._command_ttl_s = command_ttl_s
+        self._boot_id = secrets.token_hex(8)
+        self._started_at = self._clock()
         self._lock = threading.RLock()
         self._session: AgentSession | None = None
+        self._suspended: AgentSession | None = None
+        self._last_termination: dict[str, Any] | None = None
+        self._diag_seq = 0
+        self._diagnostics: deque[dict[str, Any]] = deque(maxlen=MAX_DIAGNOSTIC_EVENTS)
         self._connect_failure_timestamps: list[float] = []
+
+    @property
+    def boot_id(self) -> str:
+        return self._boot_id
+
+    def _record_diag_locked(
+        self,
+        *,
+        now: float,
+        reason_code: str,
+        from_state: str,
+        to_state: str,
+        message: str,
+        sess: AgentSession | None = None,
+    ) -> dict[str, Any]:
+        self._diag_seq += 1
+        entry = {
+            "seq": self._diag_seq,
+            "ts_utc": _utc_iso_now(),
+            "elapsed_s": round(max(0.0, now - self._started_at), 3),
+            "reason_code": reason_code,
+            "from_state": from_state,
+            "to_state": to_state,
+            "window_id": sess.window_id if sess else "",
+            "project_id": sess.project_id if sess else "",
+            "slot_key": sess.slot_key if sess else "",
+            "auth_epoch": sess.auth_epoch if sess else 0,
+            "message": message,
+        }
+        self._diagnostics.append(entry)
+        _LOGGER.info(
+            "agent_bridge transition seq=%s code=%s %s->%s win=%s proj=%s slot=%s epoch=%s msg=%s",
+            entry["seq"],
+            reason_code,
+            from_state,
+            to_state,
+            entry["window_id"] or "-",
+            entry["project_id"] or "-",
+            entry["slot_key"] or "-",
+            entry["auth_epoch"],
+            message,
+        )
+        return entry
+
+    def _record_termination_locked(
+        self,
+        sess: AgentSession,
+        *,
+        now: float,
+        reason_code: str,
+        message: str,
+    ) -> None:
+        self._last_termination = {
+            "ts_utc": _utc_iso_now(),
+            "reason_code": reason_code,
+            "message": message,
+            "window_id": sess.window_id,
+            "project_id": sess.project_id,
+            "slot_key": sess.slot_key,
+            "window_digest": _token_digest(sess.window_token),
+            "agent_digest": _token_digest(sess.agent_token),
+            "server_boot_id": self._boot_id,
+        }
+
+    def _expire_suspended_if_needed_locked(self, now: float) -> AgentSession | None:
+        susp = self._suspended
+        if susp is None:
+            return None
+        if susp.closed:
+            self._suspended = None
+            return None
+        deadline = susp.recovery_expires_at if susp.recovery_expires_at is not None else 0.0
+        if now > deadline:
+            self._record_termination_locked(
+                susp,
+                now=now,
+                reason_code="RECOVERY_GRACE_EXPIRED",
+                message="超过恢复窗口期（工作台通信长期中断），原 AI 协作连接已超时回收。",
+            )
+            self._terminate_session_locked(
+                susp,
+                code="SESSION_CLOSED",
+                message="超过恢复窗口期，原 AI 协作会话已超时回收。",
+            )
+            self._record_diag_locked(
+                now=now,
+                reason_code="RECOVERY_GRACE_EXPIRED",
+                from_state="suspended",
+                to_state="closed",
+                message="恢复窗口期已到期，会话彻底回收。",
+                sess=susp,
+            )
+            self._suspended = None
+            return None
+        self._expire_stale_commands_locked(susp, now)
+        return susp
 
     def _wake_pollers(self, sess: AgentSession) -> None:
         waiters = list(sess.poll_waiters)
@@ -366,6 +503,7 @@ class AgentBridgeManager:
                 self._finish_command_locked(sess, cmd, err_body, "expired")
 
     def _evict_dead_session_if_needed_locked(self, now: float) -> AgentSession | None:
+        self._expire_suspended_if_needed_locked(now)
         sess = self._session
         if sess is None:
             return None
@@ -373,10 +511,83 @@ class AgentBridgeManager:
             self._session = None
             return None
         if sess.active_polls == 0 and (now - sess.last_seen_at) > self._heartbeat_ttl_s:
+            if self._recovery_grace_s > 0.0:
+                dead_at = sess.last_seen_at + self._heartbeat_ttl_s
+                grace_deadline = dead_at + self._recovery_grace_s
+                if now > grace_deadline:
+                    self._record_termination_locked(
+                        sess,
+                        now=now,
+                        reason_code="RECOVERY_GRACE_EXPIRED",
+                        message="超过恢复窗口期（工作台通信长期中断），原 AI 协作连接已超时回收。",
+                    )
+                    self._terminate_session_locked(
+                        sess,
+                        code="SESSION_CLOSED",
+                        message="超过恢复窗口期，原 AI 协作会话已超时回收。",
+                    )
+                    self._record_diag_locked(
+                        now=now,
+                        reason_code="RECOVERY_GRACE_EXPIRED",
+                        from_state=_session_state_label(sess),
+                        to_state="closed",
+                        message="通信中断已超过心跳宽限与恢复窗口总上限，会话直接回收。",
+                        sess=sess,
+                    )
+                    self._session = None
+                    return None
+                prev_state = _session_state_label(sess)
+                sess.suspended_at = dead_at
+                sess.recovery_expires_at = grace_deadline
+                sess.paused = True
+                for cmd in list(sess.commands_by_id.values()):
+                    if cmd.finished:
+                        continue
+                    if cmd.lease_token is not None and cmd.kind == "apply_batch":
+                        continue
+                    self._finish_command_locked(
+                        sess,
+                        cmd,
+                        _err_payload(
+                            "WINDOW_OFFLINE",
+                            "工作台窗口通信中断，已暂停写入并进入有限恢复期。",
+                        ),
+                        "rejected",
+                    )
+                self._wake_pollers(sess)
+                self._record_diag_locked(
+                    now=now,
+                    reason_code="HEARTBEAT_TIMEOUT_SUSPECTED_SUSPEND",
+                    from_state=prev_state,
+                    to_state="suspended",
+                    message=(
+                        f"无活跃轮询且超过 {int(self._heartbeat_ttl_s)}s 未收到窗口通信，"
+                        f"已暂停写入并保留 {int(self._recovery_grace_s)}s 恢复期。"
+                    ),
+                    sess=sess,
+                )
+                self._suspended = sess
+                self._session = None
+                return None
+
+            self._record_termination_locked(
+                sess,
+                now=now,
+                reason_code="HEARTBEAT_TIMEOUT_EVICTED",
+                message="工作台窗口心跳超时且未启用恢复期，原 AI 协作会话已失效。",
+            )
             self._terminate_session_locked(
                 sess,
                 code="WINDOW_OFFLINE",
                 message="工作台窗口心跳超时或已关闭，原 AI 协作会话已失效。",
+            )
+            self._record_diag_locked(
+                now=now,
+                reason_code="HEARTBEAT_TIMEOUT_EVICTED",
+                from_state="connected",
+                to_state="closed",
+                message="心跳超时回收会话。",
+                sess=sess,
             )
             self._session = None
             return None
@@ -401,6 +612,8 @@ class AgentBridgeManager:
         allow_source_read: bool,
         collab_revision: str,
         auth_epoch: int,
+        project_id: str = "",
+        slot_key: str = "",
     ) -> tuple[int, dict[str, Any]]:
         now = self._clock()
         with self._lock:
@@ -413,6 +626,29 @@ class AgentBridgeManager:
                         "本服务实例已有一个激活中的 AI 协作窗口，一次最多只允许一个配对窗口。",
                     ),
                 )
+            if self._suspended is not None:
+                replaced = self._suspended
+                self._record_termination_locked(
+                    replaced,
+                    now=now,
+                    reason_code="WINDOW_REPLACED_BY_NEW_OPEN",
+                    message="工作台已开启新窗口或新配对会话，原待恢复连接已终止。",
+                )
+                self._terminate_session_locked(
+                    replaced,
+                    code="SESSION_CLOSED",
+                    message="工作台已启用新的协作配对窗口，原会话已终止。",
+                )
+                self._record_diag_locked(
+                    now=now,
+                    reason_code="WINDOW_REPLACED_BY_NEW_OPEN",
+                    from_state="suspended",
+                    to_state="closed",
+                    message="新窗口或新配对取代了原待恢复会话。",
+                    sess=replaced,
+                )
+                self._suspended = None
+
             pair_code = _mint_pair_code()
             sess = AgentSession(
                 window_id=window_id,
@@ -420,6 +656,8 @@ class AgentBridgeManager:
                 pair_code=pair_code,
                 pair_created_at=now,
                 pair_expires_at=now + self._pair_ttl_s,
+                project_id=project_id,
+                slot_key=slot_key,
                 slot_label=slot_label,
                 editable=editable,
                 allow_source_read=allow_source_read,
@@ -429,6 +667,14 @@ class AgentBridgeManager:
                 last_seen_at=now,
             )
             self._session = sess
+            self._record_diag_locked(
+                now=now,
+                reason_code="SESSION_OPENED",
+                from_state="idle",
+                to_state="pairing",
+                message="窗口开启单次 AI 配对会话。",
+                sess=sess,
+            )
             return (
                 200,
                 _ok_payload(
@@ -437,9 +683,11 @@ class AgentBridgeManager:
                         "window_token": sess.window_token,
                         "pair_code": pair_code,
                         "pair_expires_in_s": int(self._pair_ttl_s),
+                        "recovery_grace_s": int(self._recovery_grace_s),
                         "auth_epoch": sess.auth_epoch,
                         "paused": sess.paused,
                         "allow_source_read": sess.allow_source_read,
+                        "server_boot_id": self._boot_id,
                     }
                 ),
             )
@@ -525,6 +773,14 @@ class AgentBridgeManager:
             sess.pair_used = True
             sess.agent_token = secrets.token_urlsafe(32)
             sess.connected_at = now
+            self._record_diag_locked(
+                now=now,
+                reason_code="AGENT_PAIRED",
+                from_state="pairing",
+                to_state="paused" if sess.paused else "connected",
+                message="外部本机 AI 客户端完成单次配对连接。",
+                sess=sess,
+            )
             self._wake_pollers(sess)
             return (
                 200,
@@ -538,6 +794,7 @@ class AgentBridgeManager:
                         "paused": sess.paused,
                         "auth_epoch": sess.auth_epoch,
                         "collab_revision": sess.collab_revision,
+                        "server_boot_id": self._boot_id,
                         "capabilities": [
                             "musicbox_get_context",
                             "musicbox_inspect_score",
@@ -549,6 +806,36 @@ class AgentBridgeManager:
                 ),
             )
 
+    def _window_error_response_locked(self, window_token: str | None, now: float) -> tuple[int, dict[str, Any]]:
+        susp = self._expire_suspended_if_needed_locked(now)
+        if susp is not None and window_token and hmac.compare_digest(susp.window_token, window_token):
+            rem_s = max(0, int((susp.recovery_expires_at or now) - now))
+            err = _err_payload(
+                "SESSION_RECOVERY_REQUIRED",
+                "工作台窗口通信曾中断超过心跳周期，请确认当前授权目标后恢复连接。",
+            )
+            err["error"]["reason_code"] = "HEARTBEAT_TIMEOUT_SUSPECTED_SUSPEND"
+            err["error"]["recoverable"] = True
+            err["error"]["recovery_remaining_s"] = rem_s
+            err["error"]["server_boot_id"] = self._boot_id
+            return 409, err
+
+        digest = _token_digest(window_token)
+        if (
+            self._last_termination is not None
+            and digest is not None
+            and self._last_termination.get("window_digest") == digest
+        ):
+            reason_code = str(self._last_termination.get("reason_code") or "SESSION_CLOSED")
+            msg = str(self._last_termination.get("message") or "窗口协作会话已失效。")
+        else:
+            reason_code = "SESSION_CLOSED"
+            msg = "窗口协作会话无效、已关闭或后台服务已重启。"
+        err = _err_payload("UNAUTHORIZED", msg)
+        err["error"]["reason_code"] = reason_code
+        err["error"]["server_boot_id"] = self._boot_id
+        return 401, err
+
     def update_window_auth_and_state(
         self,
         window_token: str | None,
@@ -559,13 +846,16 @@ class AgentBridgeManager:
         slot_label: str | None = None,
         editable: bool | None = None,
         collab_revision: str | None = None,
+        reason_code: str | None = None,
+        reason_note: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         now = self._clock()
         with self._lock:
             sess = self._require_window_locked(window_token)
             if sess is None:
-                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+                return self._window_error_response_locked(window_token, now)
 
+            prev_state = _session_state_label(sess)
             sess.last_seen_at = now
             explicit_epoch_bumped = False
             epoch_advanced = False
@@ -595,12 +885,29 @@ class AgentBridgeManager:
             if collab_revision is not None:
                 sess.collab_revision = collab_revision
 
+            if reason_code or epoch_advanced or perm_changed:
+                eff_code = reason_code or (
+                    "USER_PAUSED" if sess.paused else "USER_RESUMED" if paused is False else "AUTH_UPDATED"
+                )
+                eff_msg = reason_note or (
+                    "协作状态或权限变更。"
+                    if eff_code == "AUTH_UPDATED"
+                    else f"协作状态迁移: {eff_code}"
+                )
+                self._record_diag_locked(
+                    now=now,
+                    reason_code=eff_code,
+                    from_state=prev_state,
+                    to_state=_session_state_label(sess),
+                    message=eff_msg,
+                    sess=sess,
+                )
+
             if epoch_advanced or sess.paused or perm_changed:
                 for cmd in list(sess.commands_by_id.values()):
                     if cmd.finished:
                         continue
                     if cmd.lease_token is not None and cmd.kind == "apply_batch":
-                        # Do not discard an already-leased commit receipt that may already have applied synchronously before pause/undo.
                         continue
                     if cmd.auth_epoch != sess.auth_epoch:
                         code = "COLLAB_PAUSED" if sess.paused and cmd.kind == "apply_batch" else "AUTH_EPOCH_MISMATCH"
@@ -623,6 +930,7 @@ class AgentBridgeManager:
                         "allow_source_read": sess.allow_source_read,
                         "slot_label": sess.slot_label,
                         "editable": sess.editable,
+                        "server_boot_id": self._boot_id,
                     }
                 ),
             )
@@ -639,7 +947,7 @@ class AgentBridgeManager:
         with self._lock:
             sess = self._require_window_locked(window_token)
             if sess is None:
-                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+                return self._window_error_response_locked(window_token, now)
             sess.last_seen_at = now
             if slot_label is not None:
                 sess.slot_label = slot_label
@@ -655,6 +963,127 @@ class AgentBridgeManager:
                         "paused": sess.paused,
                         "auth_epoch": sess.auth_epoch,
                         "allow_source_read": sess.allow_source_read,
+                        "server_boot_id": self._boot_id,
+                    }
+                ),
+            )
+
+    def resume_window_session(
+        self,
+        window_token: str | None,
+        *,
+        window_id: str,
+        project_id: str = "",
+        authorized_slot_key: str = "",
+        slot_label: str | None = None,
+        editable: bool | None = None,
+        allow_source_read: bool | None = None,
+        paused: bool | None = None,
+        auth_epoch: int | None = None,
+        collab_revision: str | None = None,
+        server_boot_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
+        with self._lock:
+            if server_boot_id and server_boot_id != self._boot_id:
+                err = _err_payload("PROCESS_RESTARTED", "工作台后台服务已重启，原会话不可跨进程恢复。")
+                err["error"]["reason_code"] = "PROCESS_RESTARTED"
+                err["error"]["server_boot_id"] = self._boot_id
+                return 401, err
+
+            sess = self._require_window_locked(window_token)
+            was_suspended = False
+            if sess is None:
+                susp = self._expire_suspended_if_needed_locked(now)
+                if susp is not None and window_token and hmac.compare_digest(susp.window_token, window_token):
+                    sess = susp
+                    was_suspended = True
+            if sess is None:
+                return self._window_error_response_locked(window_token, now)
+
+            if sess.window_id != window_id:
+                return 409, _err_payload("WINDOW_MISMATCH", "恢复请求的窗口标识与原授权窗口不一致。")
+            if sess.project_id and project_id != sess.project_id:
+                self._record_termination_locked(
+                    sess,
+                    now=now,
+                    reason_code="PROJECT_SWITCHED",
+                    message="当前工程与原授权工程不一致，拒绝自动恢复并终止旧会话。",
+                )
+                self._terminate_session_locked(sess, code="SESSION_CLOSED", message="已切换工程，原会话终止。")
+                if was_suspended:
+                    self._suspended = None
+                else:
+                    self._session = None
+                return 401, _err_payload("PROJECT_SWITCHED", "工程已变化，原 AI 协作会话已失效。")
+            if sess.slot_key and authorized_slot_key != sess.slot_key:
+                self._record_termination_locked(
+                    sess,
+                    now=now,
+                    reason_code="VIEW_SWITCHED",
+                    message="授权目标版本已变更，拒绝自动恢复并终止旧会话。",
+                )
+                self._terminate_session_locked(sess, code="SESSION_CLOSED", message="授权版本已切换，原会话终止。")
+                if was_suspended:
+                    self._suspended = None
+                else:
+                    self._session = None
+                return 401, _err_payload("VIEW_SWITCHED", "授权版本已变化，原 AI 协作会话已失效。")
+            if sess.agent_token is None and now > sess.pair_expires_at:
+                self._record_termination_locked(
+                    sess,
+                    now=now,
+                    reason_code="PAIR_CODE_EXPIRED",
+                    message="恢复时未使用的配对码已超过有效期。",
+                )
+                self._terminate_session_locked(sess, code="SESSION_CLOSED", message="配对码已过期。")
+                if was_suspended:
+                    self._suspended = None
+                else:
+                    self._session = None
+                return 401, _err_payload("PAIR_CODE_EXPIRED", "配对码已过期，请重新开启配对。")
+
+            prev_state = _session_state_label(sess)
+            sess.auth_epoch = max(sess.auth_epoch + 1, int(auth_epoch or 1))
+            if paused is not None:
+                sess.paused = bool(paused)
+            if editable is not None:
+                sess.editable = bool(editable)
+            if allow_source_read is not None:
+                sess.allow_source_read = bool(allow_source_read)
+            if slot_label is not None:
+                sess.slot_label = slot_label
+            if collab_revision is not None:
+                sess.collab_revision = collab_revision
+            sess.last_seen_at = now
+            sess.suspended_at = None
+            sess.recovery_expires_at = None
+            if was_suspended:
+                sess.recovery_count += 1
+                self._session = sess
+                self._suspended = None
+
+            self._record_diag_locked(
+                now=now,
+                reason_code="WINDOW_RECOVERED",
+                from_state=prev_state,
+                to_state=_session_state_label(sess),
+                message=f"同一活动窗口在同一授权工程与目标内恢复连接（第 {sess.recovery_count} 次恢复）。",
+                sess=sess,
+            )
+            return (
+                200,
+                _ok_payload(
+                    {
+                        "recovered": True,
+                        "was_suspended": was_suspended,
+                        "recovery_count": sess.recovery_count,
+                        "connected": sess.agent_token is not None,
+                        "paused": sess.paused,
+                        "auth_epoch": sess.auth_epoch,
+                        "allow_source_read": sess.allow_source_read,
+                        "collab_revision": sess.collab_revision,
+                        "server_boot_id": self._boot_id,
                     }
                 ),
             )
@@ -664,14 +1093,39 @@ class AgentBridgeManager:
         window_token: str | None,
         *,
         reason: str = "会话已由工作台断开或关闭。",
+        reason_code: str = "USER_DISCONNECTED",
     ) -> tuple[int, dict[str, Any]]:
+        now = self._clock()
         with self._lock:
-            sess = self._session
-            if sess is None or not window_token or not hmac.compare_digest(sess.window_token, window_token):
+            target = None
+            if (
+                self._session is not None
+                and window_token
+                and hmac.compare_digest(self._session.window_token, window_token)
+            ):
+                target = self._session
+                self._session = None
+            elif (
+                self._suspended is not None
+                and window_token
+                and hmac.compare_digest(self._suspended.window_token, window_token)
+            ):
+                target = self._suspended
+                self._suspended = None
+            if target is None:
                 return 200, _ok_payload({"closed": True})
-            self._terminate_session_locked(sess, code="SESSION_CLOSED", message=reason)
-            self._session = None
-            return 200, _ok_payload({"closed": True})
+            prev_state = _session_state_label(target)
+            self._record_termination_locked(target, now=now, reason_code=reason_code, message=reason)
+            self._terminate_session_locked(target, code="SESSION_CLOSED", message=reason)
+            self._record_diag_locked(
+                now=now,
+                reason_code=reason_code,
+                from_state=prev_state,
+                to_state="closed",
+                message=reason,
+                sess=target,
+            )
+            return 200, _ok_payload({"closed": True, "reason_code": reason_code})
 
     async def poll_next_command(
         self,
@@ -684,10 +1138,11 @@ class AgentBridgeManager:
         counted = False
 
         with self._lock:
+            now = self._clock()
             sess = self._require_window_locked(window_token)
             if sess is None:
-                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
-            sess.last_seen_at = self._clock()
+                return self._window_error_response_locked(window_token, now)
+            sess.last_seen_at = now
             # Every accepted poll occupies exactly one active slot, released by the single finally below
             # (immediate delivery, normal wait, timeout, cancellation and failure all take the same path).
             sess.active_polls += 1
@@ -696,7 +1151,7 @@ class AgentBridgeManager:
         try:
             with self._lock:
                 if sess.closed or self._session is not sess:
-                    return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭。")
+                    return self._window_error_response_locked(window_token, self._clock())
                 sess.last_seen_at = self._clock()
                 queued = self._pop_next_deliverable_locked(sess)
                 if queued is not None:
@@ -709,6 +1164,7 @@ class AgentBridgeManager:
                                 "connected": sess.agent_token is not None,
                                 "paused": sess.paused,
                                 "auth_epoch": sess.auth_epoch,
+                                "server_boot_id": self._boot_id,
                             }
                         ),
                     )
@@ -722,7 +1178,7 @@ class AgentBridgeManager:
             with self._lock:
                 sess2 = self._session
                 if sess2 is None or sess2 is not sess or sess2.closed:
-                    return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭。")
+                    return self._window_error_response_locked(window_token, self._clock())
                 sess2.last_seen_at = self._clock()
                 queued = self._pop_next_deliverable_locked(sess2)
                 now_wire = self._clock()
@@ -734,6 +1190,7 @@ class AgentBridgeManager:
                             "connected": sess2.agent_token is not None,
                             "paused": sess2.paused,
                             "auth_epoch": sess2.auth_epoch,
+                            "server_boot_id": self._boot_id,
                         }
                     ),
                 )
@@ -743,7 +1200,7 @@ class AgentBridgeManager:
                     sess.active_polls = max(0, sess.active_polls - 1)
                     if evt is not None:
                         sess.poll_waiters = [(l, e) for (l, e) in sess.poll_waiters if e is not evt]
-                    if not sess.closed:
+                    if not sess.closed and self._session is sess:
                         sess.last_seen_at = self._clock()
 
     def _pop_next_deliverable_locked(self, sess: AgentSession) -> PendingCommand | None:
@@ -892,14 +1349,80 @@ class AgentBridgeManager:
             self._finish_command_locked(sess, cmd, wrapped, "completed" if ok_flag else "rejected")
             return 200, _ok_payload({"accepted": True, "already_finished": False})
 
-    def _require_agent_locked(self, bearer_token: str | None) -> tuple[AgentSession | None, tuple[int, dict[str, Any]] | None]:
+    def _require_agent_locked(
+        self,
+        bearer_token: str | None,
+        *,
+        allow_suspended: bool = False,
+    ) -> tuple[AgentSession | None, tuple[int, dict[str, Any]] | None, bool]:
         now = self._clock()
         sess = self._evict_dead_session_if_needed_locked(now)
-        if sess is None:
-            return None, (401, _err_payload("SESSION_CLOSED", "工作台协作会话未开启、已断开或已超时失效。"))
-        if not sess.agent_token or not bearer_token or not hmac.compare_digest(sess.agent_token, bearer_token):
-            return None, (401, _err_payload("UNAUTHORIZED", "无效或已失效的 AI 会话凭据。"))
-        return sess, None
+        if sess is not None:
+            if not sess.agent_token or not bearer_token or not hmac.compare_digest(sess.agent_token, bearer_token):
+                return None, (401, _err_payload("UNAUTHORIZED", "无效或已失效的 AI 会话凭据。")), False
+            return sess, None, False
+
+        susp = self._suspended
+        if susp is not None and susp.agent_token and bearer_token and hmac.compare_digest(susp.agent_token, bearer_token):
+            if allow_suspended:
+                return susp, None, True
+            rem_s = max(0, int((susp.recovery_expires_at or now) - now))
+            err = _err_payload(
+                "SESSION_SUSPENDED",
+                "工作台窗口暂时休眠或通信中断（恢复期内已暂停写入），等待窗口恢复可见后可继续或先用 musicbox_request_status 核实上一批次。",
+            )
+            err["error"]["recoverable"] = True
+            err["error"]["recovery_remaining_s"] = rem_s
+            return None, (409, err), True
+
+        digest = _token_digest(bearer_token)
+        if (
+            self._last_termination is not None
+            and digest is not None
+            and self._last_termination.get("agent_digest") == digest
+        ):
+            reason_code = str(self._last_termination.get("reason_code") or "SESSION_CLOSED")
+            msg = str(self._last_termination.get("message") or "工作台协作会话已关闭。")
+            err = _err_payload("SESSION_CLOSED", msg)
+            err["error"]["reason_code"] = reason_code
+            err["error"]["server_boot_id"] = self._boot_id
+            return None, (401, err), False
+        return None, (401, _err_payload("SESSION_CLOSED", "工作台协作会话未开启、已断开或已超时失效。")), False
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            self._evict_dead_session_if_needed_locked(now)
+            state = "idle"
+            if self._session is not None:
+                state = _session_state_label(self._session)
+            elif self._suspended is not None:
+                state = "suspended"
+            last_reason_code = (
+                self._diagnostics[-1]["reason_code"]
+                if self._diagnostics
+                else (self._last_termination["reason_code"] if self._last_termination else None)
+            )
+            return _ok_payload(
+                {
+                    "server_boot_id": self._boot_id,
+                    "state": state,
+                    "last_reason_code": last_reason_code,
+                    "last_termination": (
+                        {
+                            "ts_utc": self._last_termination["ts_utc"],
+                            "reason_code": self._last_termination["reason_code"],
+                            "message": self._last_termination["message"],
+                            "window_id": self._last_termination["window_id"],
+                            "project_id": self._last_termination["project_id"],
+                            "slot_key": self._last_termination["slot_key"],
+                        }
+                        if self._last_termination is not None
+                        else None
+                    ),
+                    "recent_events": list(self._diagnostics),
+                }
+            )
 
     async def invoke_agent_tool(
         self,
@@ -914,7 +1437,7 @@ class AgentBridgeManager:
             if not req_id or len(req_id) > 128:
                 return 400, _err_payload("INVALID_OPERATION", "request_status 需要有效的 request_id。")
             with self._lock:
-                sess, auth_err = self._require_agent_locked(bearer_token)
+                sess, auth_err, is_suspended = self._require_agent_locked(bearer_token, allow_suspended=True)
                 if auth_err is not None or sess is None:
                     return auth_err  # type: ignore[return-value]
                 rec = sess.requests_by_id.get(req_id)
@@ -924,6 +1447,7 @@ class AgentBridgeManager:
                 data: dict[str, Any] = {
                     "request_id": rec.request_id,
                     "status": rec.status,
+                    "window_suspended": is_suspended,
                 }
                 if rec.status == "pending":
                     is_leased = bool(cmd_obj is not None and cmd_obj.lease_token is not None)
@@ -941,7 +1465,7 @@ class AgentBridgeManager:
         wait_rec: RequestRecord | None = None
 
         with self._lock:
-            sess, auth_err = self._require_agent_locked(bearer_token)
+            sess, auth_err, _ = self._require_agent_locked(bearer_token)
             if auth_err is not None or sess is None:
                 return auth_err  # type: ignore[return-value]
             now = self._clock()
@@ -1146,6 +1670,8 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             allow_source_read=bool(body.get("allow_source_read", False)),
             collab_revision=str(body.get("collab_revision") or ""),
             auth_epoch=int(body.get("auth_epoch") or 1),
+            project_id=str(body.get("project_id") or ""),
+            slot_key=str(body.get("slot_key") or ""),
         )
         return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
 
@@ -1206,6 +1732,34 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             slot_label=str(body["slot_label"]) if "slot_label" in body else None,
             editable=bool(body["editable"]) if "editable" in body else None,
             collab_revision=str(body["collab_revision"]) if "collab_revision" in body else None,
+            reason_code=str(body["reason_code"])[:64] if "reason_code" in body and body["reason_code"] else None,
+            reason_note=str(body["reason_note"])[:200] if "reason_note" in body and body["reason_note"] else None,
+        )
+        return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/window/resume")
+    async def window_resume(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
+        if not isinstance(body, dict):
+            return _err_response(400, "INVALID_OPERATION", "Request body must be an object.")
+        status_code, payload = manager.resume_window_session(
+            request.headers.get("x-musicbox-window-token"),
+            window_id=str(body.get("window_id") or "").strip(),
+            project_id=str(body.get("project_id") or ""),
+            authorized_slot_key=str(body.get("authorized_slot_key") or ""),
+            slot_label=str(body["slot_label"]) if "slot_label" in body else None,
+            editable=bool(body["editable"]) if "editable" in body else None,
+            allow_source_read=bool(body["allow_source_read"]) if "allow_source_read" in body else None,
+            paused=bool(body["paused"]) if "paused" in body else None,
+            auth_epoch=int(body["auth_epoch"]) if "auth_epoch" in body and body["auth_epoch"] is not None else None,
+            collab_revision=str(body["collab_revision"]) if "collab_revision" in body else None,
+            server_boot_id=str(body["server_boot_id"]) if "server_boot_id" in body and body["server_boot_id"] else None,
         )
         return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
 
@@ -1259,6 +1813,7 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             return guard
         win_tok = request.headers.get("x-musicbox-window-token")
         reason = "会话已由工作台断开或关闭。"
+        reason_code = "USER_DISCONNECTED"
         try:
             raw_bytes = await request.body()
             if raw_bytes:
@@ -1268,10 +1823,19 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
                         win_tok = body["window_token"]
                     if isinstance(body.get("reason"), str) and body["reason"].strip():
                         reason = body["reason"].strip()[:200]
+                    if isinstance(body.get("reason_code"), str) and body["reason_code"].strip():
+                        reason_code = body["reason_code"].strip()[:64]
         except Exception:
             pass
-        status_code, payload = manager.close_window_session(win_tok, reason=reason)
+        status_code, payload = manager.close_window_session(win_tok, reason=reason, reason_code=reason_code)
         return JSONResponse(status_code=status_code, content=payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/diagnostics")
+    async def agent_diagnostics(request: Request) -> JSONResponse:
+        guard = _validate_loopback_and_origin(request)
+        if guard is not None:
+            return guard
+        return JSONResponse(status_code=200, content=manager.get_diagnostics(), headers={"Cache-Control": "no-store"})
 
     @router.post("/connect")
     async def agent_connect(request: Request) -> JSONResponse:

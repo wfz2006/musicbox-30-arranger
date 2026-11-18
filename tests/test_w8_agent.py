@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from fractions import Fraction as F
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -659,6 +660,196 @@ class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
             blocked_status, blocked = open_win("win_third")
             self.assertEqual(blocked_status, 409)
             self.assertEqual(blocked["error"]["code"], "WINDOW_ALREADY_ACTIVE")
+
+        asyncio.run(run())
+
+    def test_w9_13s_blackout_bounded_recovery_target_guards_and_diagnostics(self) -> None:
+        async def run() -> None:
+            now = [1000.0]
+            mgr = AgentBridgeManager(
+                clock=lambda: now[0],
+                heartbeat_ttl_s=12.0,
+                recovery_grace_s=60.0,
+            )
+            app = create_app(agent_bridge=mgr)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50002)),
+                base_url="http://127.0.0.1:41745",
+            ) as client:
+                opened = (
+                    await client.post(
+                        "/api/v1/agent/window/open",
+                        headers={"origin": "http://127.0.0.1:41745"},
+                        json={
+                            "window_id": "win_w9",
+                            "project_id": "proj_dfp",
+                            "slot_key": "flowing:grp1",
+                            "slot_label": "流动版",
+                            "editable": True,
+                            "collab_revision": "rev1",
+                            "auth_epoch": 1,
+                        },
+                    )
+                ).json()["data"]
+                wt = opened["window_token"]
+                pc = opened["pair_code"]
+                boot_id = opened["server_boot_id"]
+                agent_tok = (await client.post("/api/v1/agent/connect", json={"pair_code": pc})).json()["data"]["agent_token"]
+                win_hdr = {"x-musicbox-window-token": wt}
+                auth_hdr = {"authorization": f"Bearer {agent_tok}"}
+
+                # Complete 1 request before blackout
+                async def complete_req() -> None:
+                    p = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers=win_hdr)
+                    cmd = p.json()["data"]["commands"][0]
+                    au = await client.post(
+                        "/api/v1/agent/window/authorize",
+                        headers=win_hdr,
+                        json={"command_id": cmd["command_id"], "auth_epoch": 1, "expected_revision": "rev1"},
+                    )
+                    lease = au.json()["data"]["lease_token"]
+                    await client.post(
+                        "/api/v1/agent/window/result",
+                        headers=win_hdr,
+                        json={
+                            "command_id": cmd["command_id"],
+                            "commit_lease_token": lease,
+                            "result": {"ok": True, "data": {"status": "applied", "revision": "rev2"}},
+                        },
+                    )
+
+                batch_resp, _ = await asyncio.gather(
+                    client.post(
+                        "/api/v1/agent/tools/apply_batch",
+                        headers=auth_hdr,
+                        json={
+                            "request_id": "req-w9-pre",
+                            "expected_revision": "rev1",
+                            "reason": "前置批次",
+                            "operations": [{"op": "append_measures", "count": 1}],
+                        },
+                    ),
+                    complete_req(),
+                )
+                self.assertEqual(batch_resp.json()["data"]["revision"], "rev2")
+
+                # Simulate 13s window sleep / blackout (no poll, no heartbeat)
+                now[0] += 13.0
+
+                # During recovery grace: writes/tools pause cleanly (409 SESSION_SUSPENDED, not 401 teardown),
+                # while request_status continues answering for uncertain in-flight batches.
+                susp_ctx = await client.post("/api/v1/agent/tools/get_context", headers=auth_hdr, json={})
+                self.assertEqual(susp_ctx.status_code, 409)
+                self.assertEqual(susp_ctx.json()["error"]["code"], "SESSION_SUSPENDED")
+
+                st_during = await client.post(
+                    "/api/v1/agent/tools/request_status",
+                    headers=auth_hdr,
+                    json={"request_id": "req-w9-pre"},
+                )
+                self.assertEqual(st_during.status_code, 200)
+                self.assertEqual(st_during.json()["data"]["status"], "completed")
+                self.assertTrue(st_during.json()["data"]["window_suspended"])
+
+                # Same window wakes up with matching project & authorized slot -> recovers seamlessly!
+                hb_gap = await client.post("/api/v1/agent/window/heartbeat", headers=win_hdr, json={})
+                self.assertEqual(hb_gap.status_code, 409)
+                self.assertEqual(hb_gap.json()["error"]["code"], "SESSION_RECOVERY_REQUIRED")
+
+                resumed = await client.post(
+                    "/api/v1/agent/window/resume",
+                    headers=win_hdr,
+                    json={
+                        "window_id": "win_w9",
+                        "project_id": "proj_dfp",
+                        "authorized_slot_key": "flowing:grp1",
+                        "slot_label": "流动版",
+                        "editable": True,
+                        "allow_source_read": False,
+                        "paused": False,
+                        "auth_epoch": 2,
+                        "collab_revision": "rev2_rec",
+                        "server_boot_id": boot_id,
+                    },
+                )
+                self.assertEqual(resumed.status_code, 200)
+                self.assertTrue(resumed.json()["data"]["recovered"])
+                self.assertTrue(resumed.json()["data"]["was_suspended"])
+                self.assertFalse(resumed.json()["data"]["paused"])
+
+                # Same agent token works immediately without re-pairing!
+                async def answer_ctx() -> None:
+                    p = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers=win_hdr)
+                    cmd = p.json()["data"]["commands"][0]
+                    await client.post(
+                        "/api/v1/agent/window/result",
+                        headers=win_hdr,
+                        json={"command_id": cmd["command_id"], "result": {"ok": True, "data": {"revision": "rev2_rec"}}},
+                    )
+
+                post_rec_ctx, _ = await asyncio.gather(
+                    client.post("/api/v1/agent/tools/get_context", headers=auth_hdr, json={}),
+                    answer_ctx(),
+                )
+                self.assertEqual(post_rec_ctx.status_code, 200)
+                self.assertEqual(post_rec_ctx.json()["data"]["revision"], "rev2_rec")
+
+                # Wrong target during resume (project switched) is rejected cleanly and terminates session.
+                now[0] += 13.0
+                bad_resume = await client.post(
+                    "/api/v1/agent/window/resume",
+                    headers=win_hdr,
+                    json={
+                        "window_id": "win_w9",
+                        "project_id": "proj_other",
+                        "authorized_slot_key": "flowing:grp1",
+                        "server_boot_id": boot_id,
+                    },
+                )
+                self.assertEqual(bad_resume.status_code, 401)
+                self.assertEqual(bad_resume.json()["error"]["code"], "PROJECT_SWITCHED")
+
+                # Diagnostics log records transitions cleanly with zero secrets.
+                diag_res = await client.get("/api/v1/agent/diagnostics")
+                self.assertEqual(diag_res.status_code, 200)
+                diag_text = json.dumps(diag_res.json(), ensure_ascii=False)
+                codes = [e["reason_code"] for e in diag_res.json()["data"]["recent_events"]]
+                self.assertIn("HEARTBEAT_TIMEOUT_SUSPECTED_SUSPEND", codes)
+                self.assertIn("WINDOW_RECOVERED", codes)
+                self.assertNotIn(agent_tok, diag_text)
+                self.assertNotIn(wt, diag_text)
+                self.assertNotIn(pc, diag_text)
+
+                # Finite grace expiration test -> RECOVERY_GRACE_EXPIRED
+                opened2 = (
+                    await client.post(
+                        "/api/v1/agent/window/open",
+                        headers={"origin": "http://127.0.0.1:41745"},
+                        json={
+                            "window_id": "win_w9_exp",
+                            "project_id": "proj_dfp",
+                            "slot_key": "flowing:grp1",
+                            "slot_label": "流动版",
+                            "editable": True,
+                            "collab_revision": "revX",
+                            "auth_epoch": 1,
+                        },
+                    )
+                ).json()["data"]
+                wt2 = opened2["window_token"]
+                agent_tok2 = (await client.post("/api/v1/agent/connect", json={"pair_code": opened2["pair_code"]})).json()["data"]["agent_token"]
+                now[0] += 75.0  # > 12s + 60s grace
+                expired_call = await client.post(
+                    "/api/v1/agent/tools/get_context",
+                    headers={"authorization": f"Bearer {agent_tok2}"},
+                    json={},
+                )
+                self.assertEqual(expired_call.status_code, 401)
+                self.assertEqual(expired_call.json()["error"]["reason_code"], "RECOVERY_GRACE_EXPIRED")
+                hb_after_exp = await client.post("/api/v1/agent/window/heartbeat", headers={"x-musicbox-window-token": wt2}, json={})
+                self.assertEqual(hb_after_exp.status_code, 401)
+                self.assertEqual(hb_after_exp.json()["error"]["reason_code"], "RECOVERY_GRACE_EXPIRED")
 
         asyncio.run(run())
 

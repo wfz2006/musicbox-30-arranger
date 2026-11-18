@@ -551,6 +551,84 @@ class W8McpAdapterTests(unittest.TestCase):
         stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
         self.assertNotIn("agent_token", stderr_text)
 
+    def test_w9_client_suspend_recovery_process_restart_and_server_instructions(self) -> None:
+        from musicbox_agent_mcp.server import _SERVER_INSTRUCTIONS
+
+        for kw in ("live_hints", "musicbox_validate", "REVISION_CONFLICT", "musicbox_request_status", "melody" if False else "主旋律"):
+            self.assertIn(kw, _SERVER_INSTRUCTIONS)
+
+        async def _run() -> None:
+            now = [500.0]
+            manager = AgentBridgeManager(clock=lambda: now[0], heartbeat_ttl_s=12.0, recovery_grace_s=60.0)
+            app = create_app(agent_bridge=manager)
+            client = LoopbackAgentClient("http://127.0.0.1:41745", transport=httpx.ASGITransport(app=app))
+
+            _, opened = manager.open_window_session(
+                window_id="win_mcp_rec",
+                project_id="proj_1",
+                slot_key="flowing:grp1",
+                slot_label="流动版",
+                editable=True,
+                allow_source_read=False,
+                collab_revision="rev1",
+                auth_epoch=1,
+            )
+            wt = opened["data"]["window_token"]
+            boot_id = opened["data"]["server_boot_id"]
+            conn = await client.connect(opened["data"]["pair_code"])
+            self.assertTrue(conn["ok"])
+            self.assertTrue(client.is_connected)
+
+            # 13s blackout -> client keeps credential during SESSION_SUSPENDED
+            now[0] += 13.0
+            susp_res = await client.invoke_tool("get_context", {})
+            self.assertFalse(susp_res["ok"])
+            self.assertEqual(susp_res["error"]["code"], "SESSION_SUSPENDED")
+            self.assertTrue(client.is_connected, "Temporary suspend must not drop in-memory MCP token")
+            self.assertEqual(client.last_reason_code, "SESSION_SUSPENDED")
+
+            # Recover same window & project & slot -> adapter immediately invokes without re-pairing
+            r_status, r_data = manager.resume_window_session(
+                wt,
+                window_id="win_mcp_rec",
+                project_id="proj_1",
+                authorized_slot_key="flowing:grp1",
+                slot_label="流动版",
+                editable=True,
+                paused=False,
+                auth_epoch=2,
+                collab_revision="rev2",
+                server_boot_id=boot_id,
+            )
+            self.assertEqual(r_status, 200)
+            self.assertTrue(r_data["ok"])
+
+            async def _answer() -> None:
+                p_code, poll = await manager.poll_next_command(wt, timeout_ms=2000)
+                self.assertEqual(p_code, 200)
+                cmd = poll["data"]["commands"][0]
+                manager.submit_window_result(
+                    wt,
+                    command_id=cmd["command_id"],
+                    result_payload={"ok": True, "data": {"revision": "rev2"}},
+                )
+
+            ctx_res, _ = await asyncio.gather(client.invoke_tool("get_context", {}), _answer())
+            self.assertTrue(ctx_res["ok"])
+            self.assertEqual(ctx_res["data"]["revision"], "rev2")
+
+            # Simulated process restart (new manager instance) -> 401 clears credential cleanly
+            restarted_app = create_app(agent_bridge=AgentBridgeManager(clock=lambda: now[0]))
+            client._transport = httpx.ASGITransport(app=restarted_app)
+            after_restart = await client.invoke_tool("get_context", {})
+            self.assertFalse(after_restart["ok"])
+            self.assertFalse(client.is_connected)
+            diag = client.get_diagnostics()
+            self.assertGreaterEqual(len(diag["transitions"]), 2)
+            self.assertNotIn("agent_token", json.dumps(diag))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,36 +1,51 @@
 import React, { useEffect, useState } from "react";
-import type { AgentActivityEntry, AgentWindowSessionInfo } from "./agentLink";
+import type {
+  AgentActivityEntry,
+  AgentDiagnosticLogEntry,
+  AgentDisconnectInfo,
+  AgentWindowSessionInfo,
+} from "./agentLink";
 
 interface AgentCollaborationPanelProps {
   sessionInfo: AgentWindowSessionInfo | null;
+  lastDisconnect: AgentDisconnectInfo | null;
+  diagnosticLogs: readonly AgentDiagnosticLogEntry[];
   authorizedSlotLabel: string;
   collabRevisionToken: string | null;
   canEnablePairing: boolean;
   allowSourceReadDraft: boolean;
+  followAgentEdits: boolean;
   hasSourceScore: boolean;
   activityFeed: readonly AgentActivityEntry[];
   onChangeAllowSourceRead: (allow: boolean) => void;
+  onChangeFollowAgentEdits: (follow: boolean) => void;
   onEnablePairing: () => void;
   onRegeneratePairCode: () => void;
   onPauseCollab: () => void;
   onResumeCollab: () => void;
+  onRecoverCollab: () => void;
   onDisconnectCollab: () => void;
   onLocateActivity: (entry: AgentActivityEntry) => void;
 }
 
 export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = ({
   sessionInfo,
+  lastDisconnect,
+  diagnosticLogs,
   authorizedSlotLabel,
   collabRevisionToken,
   canEnablePairing,
   allowSourceReadDraft,
+  followAgentEdits,
   hasSourceScore,
   activityFeed,
   onChangeAllowSourceRead,
+  onChangeFollowAgentEdits,
   onEnablePairing,
   onRegeneratePairCode,
   onPauseCollab,
   onResumeCollab,
+  onRecoverCollab,
   onDisconnectCollab,
   onLocateActivity,
 }) => {
@@ -52,23 +67,29 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
   }, [sessionInfo?.pairCode, sessionInfo?.pairExpiresAtMs]);
 
   const status = sessionInfo?.status ?? "off";
-  const badgeText =
-    status === "connected"
-      ? "已连接"
-      : status === "paused"
-        ? "已暂停"
-        : status === "pairing"
-          ? "等待配对"
-          : "未开启";
+  const badgeText = sessionInfo?.recovering
+    ? "恢复连接中"
+    : sessionInfo?.sourceViewHold
+      ? "原谱查看中（已暂停）"
+      : status === "connected"
+        ? "已连接"
+        : status === "paused"
+          ? "已暂停"
+          : status === "pairing"
+            ? "等待配对"
+            : "未开启";
 
-  const badgeClass =
-    status === "connected"
-      ? "count-pill agent-status-pill--connected"
-      : status === "paused"
-        ? "count-pill agent-status-pill--paused"
-        : status === "pairing"
-          ? "count-pill agent-status-pill--pairing"
-          : "count-pill";
+  const badgeClass = sessionInfo?.recovering
+    ? "count-pill agent-status-pill--pairing"
+    : sessionInfo?.sourceViewHold
+      ? "count-pill agent-status-pill--paused"
+      : status === "connected"
+        ? "count-pill agent-status-pill--connected"
+        : status === "paused"
+          ? "count-pill agent-status-pill--paused"
+          : status === "pairing"
+            ? "count-pill agent-status-pill--pairing"
+            : "count-pill";
 
   const handleCopyCode = async () => {
     if (!sessionInfo?.pairCode) return;
@@ -98,7 +119,7 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
         <div className="agent-collab-scope-row">
           <span>授权版本</span>
           <strong data-testid="agent-collab-slot">
-            {sessionInfo ? sessionInfo.slotLabel : authorizedSlotLabel}
+            {sessionInfo ? (sessionInfo.authorizedSlotLabel ?? sessionInfo.slotLabel) : authorizedSlotLabel}
           </strong>
         </div>
 
@@ -110,6 +131,16 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
             </code>
           </div>
         )}
+
+        <label className="agent-source-toggle">
+          <input
+            type="checkbox"
+            data-testid="agent-follow-edits-checkbox"
+            checked={followAgentEdits}
+            onChange={(e) => onChangeFollowAgentEdits(e.target.checked)}
+          />
+          <span>跟随 AI 改谱</span>
+        </label>
 
         {hasSourceScore && (
           <label className="agent-source-toggle">
@@ -129,10 +160,37 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
           </div>
         )}
 
+        {!sessionInfo && lastDisconnect && (
+          <div
+            className={`agent-disconnect-box agent-disconnect-box--${lastDisconnect.category}`}
+            data-testid="agent-last-disconnect"
+            data-disconnect-category={lastDisconnect.category}
+            data-reason-code={lastDisconnect.reasonCode}
+          >
+            <div className="agent-disconnect-head">
+              <strong>{lastDisconnect.categoryLabel}</strong>
+              <span className="tabular-num">{lastDisconnect.timestamp}</span>
+            </div>
+            <div className="agent-disconnect-msg">{lastDisconnect.message}</div>
+            {canEnablePairing && (
+              <div className="agent-actions-row">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-small"
+                  data-testid="agent-repair-enable-btn"
+                  onClick={onEnablePairing}
+                >
+                  在此版本重新配对
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {!sessionInfo && (
           <>
             <p className="muted-copy">
-              默认关闭。开启后生成一次性本机配对码，供外部 AI 工具在您明确授权的当前版本内实时改谱；关闭窗口、切换版本或刷新页面自动断开。
+              默认关闭。开启后生成一次性本机配对码，供外部 AI 工具在您明确授权的当前版本内实时改谱；同工程临时查看原谱会暂停写入并保留连接，返回原目标后恢复。
             </p>
             <button
               type="button"
@@ -145,6 +203,19 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
               开启 AI 配对
             </button>
           </>
+        )}
+
+        {sessionInfo?.recovering && (
+          <div className="agent-actions-row">
+            <button
+              type="button"
+              className="btn btn-primary btn-small"
+              data-testid="agent-collab-recover-btn"
+              onClick={onRecoverCollab}
+            >
+              立即恢复连接
+            </button>
+          </div>
         )}
 
         {sessionInfo?.status === "pairing" && (
@@ -184,27 +255,43 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
           </div>
         )}
 
-        {(sessionInfo?.status === "connected" || sessionInfo?.status === "paused") && (
-          <div className="agent-actions-row">
-            {sessionInfo.status === "connected" ? (
+        {sessionInfo &&
+          (sessionInfo.status === "connected" || sessionInfo.status === "paused") &&
+          !sessionInfo.sourceViewHold && (
+            <div className="agent-actions-row">
+              {sessionInfo.status === "connected" ? (
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  data-testid="agent-collab-pause-btn"
+                  onClick={onPauseCollab}
+                >
+                  暂停写入
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-small"
+                  data-testid="agent-collab-resume-btn"
+                  disabled={Boolean(sessionInfo.recovering)}
+                  onClick={onResumeCollab}
+                >
+                  恢复写入
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-small"
-                data-testid="agent-collab-pause-btn"
-                onClick={onPauseCollab}
+                data-testid="agent-collab-disconnect-btn"
+                onClick={onDisconnectCollab}
               >
-                暂停写入
+                断开
               </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary btn-small"
-                data-testid="agent-collab-resume-btn"
-                onClick={onResumeCollab}
-              >
-                恢复写入
-              </button>
-            )}
+            </div>
+          )}
+
+        {sessionInfo?.sourceViewHold && (
+          <div className="agent-actions-row">
             <button
               type="button"
               className="btn btn-small"
@@ -214,6 +301,21 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
               断开
             </button>
           </div>
+        )}
+
+        {diagnosticLogs.length > 0 && (
+          <details className="agent-diag-details" data-testid="agent-diag-logs">
+            <summary className="agent-diag-summary">连接诊断日志 ({diagnosticLogs.length})</summary>
+            <div className="agent-diag-list">
+              {diagnosticLogs.slice(0, 12).map((d, idx) => (
+                <div key={`${d.timestamp}-${d.reasonCode}-${idx}`} className="agent-diag-row" data-reason-code={d.reasonCode}>
+                  <span className="tabular-num">{d.timestamp}</span>
+                  <code>{d.reasonCode}</code>
+                  <span>{d.transition}</span>
+                </div>
+              ))}
+            </div>
+          </details>
         )}
 
         {activityFeed.length > 0 && (

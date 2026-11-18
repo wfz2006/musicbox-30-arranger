@@ -1,11 +1,15 @@
 """Loopback HTTP client connecting the MCP stdio adapter to the local workbench bridge."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import logging
 import os
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+
+_LOGGER = logging.getLogger("musicbox_agent_mcp.client")
 
 DEFAULT_WORKBENCH_URL = "http://127.0.0.1:41745"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -101,6 +105,10 @@ class LoopbackAgentClient:
         # Token lives exclusively in this adapter instance's process memory; never persisted or echoed.
         self._agent_token: str | None = None
         self._window_id: str | None = None
+        self._server_boot_id: str | None = None
+        self._last_reason_code: str | None = None
+        self._last_reason_message: str | None = None
+        self._transitions: list[dict[str, Any]] = []
 
     @property
     def is_connected(self) -> bool:
@@ -110,9 +118,45 @@ class LoopbackAgentClient:
     def window_id(self) -> str | None:
         return self._window_id
 
-    def clear_session(self) -> None:
+    @property
+    def last_reason_code(self) -> str | None:
+        return self._last_reason_code
+
+    def _record_transition(self, reason_code: str, state: str, message: str) -> None:
+        self._last_reason_code = reason_code
+        self._last_reason_message = message
+        entry = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "reason_code": reason_code,
+            "state": state,
+            "window_id": self._window_id or "",
+            "message": message,
+        }
+        self._transitions.append(entry)
+        if len(self._transitions) > 50:
+            self._transitions = self._transitions[-50:]
+        _LOGGER.info(
+            "mcp_client transition code=%s state=%s win=%s msg=%s",
+            reason_code,
+            state,
+            self._window_id or "-",
+            message,
+        )
+
+    def get_diagnostics(self) -> dict[str, Any]:
+        return {
+            "connected": self.is_connected,
+            "window_id": self._window_id,
+            "last_reason_code": self._last_reason_code,
+            "last_reason_message": self._last_reason_message,
+            "transitions": list(self._transitions),
+        }
+
+    def clear_session(self, reason_code: str = "SESSION_CLEARED", message: str = "已清除本地会话凭据。") -> None:
         self._agent_token = None
         self._window_id = None
+        self._server_boot_id = None
+        self._record_transition(reason_code, "disconnected", message)
 
     def _new_http_client(self) -> httpx.AsyncClient:
         # trust_env=False ensures proxy environment variables cannot intercept local loopback traffic.
@@ -155,6 +199,9 @@ class LoopbackAgentClient:
         self._agent_token = token.strip()
         win_id = data.get("window_id") if isinstance(data, dict) else None
         self._window_id = str(win_id) if isinstance(win_id, str) and win_id else None
+        boot_id = data.get("server_boot_id") if isinstance(data, dict) else None
+        self._server_boot_id = str(boot_id) if isinstance(boot_id, str) and boot_id else None
+        self._record_transition("AGENT_PAIRED", "connected", "单次配对成功，已在内存中建立本机工作台连接。")
         return _strip_sensitive_connect_fields(payload)
 
     async def invoke_tool(self, tool_name: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -169,20 +216,41 @@ class LoopbackAgentClient:
             async with self._new_http_client() as client:
                 resp = await client.post(f"/api/v1/agent/tools/{tool_name}", json=body, headers=headers)
         except httpx.TimeoutException:
+            self._record_transition("TRANSIENT_COMM_DROP", "connected", f"调用 {tool_name} 请求超时。")
             return _bridge_error(
                 "WORKBENCH_TIMEOUT",
                 f"请求工作台工具 {tool_name} 超时，可稍后用 musicbox_request_status 检查或确认工作台是否仍在运行。",
             )
         except httpx.HTTPError as exc:
+            self._record_transition("WORKBENCH_UNREACHABLE", "disconnected_transient", f"无法访问本地工作台: {exc}")
             return _bridge_error(
                 "WORKBENCH_UNREACHABLE",
                 f"访问本地工作台 {self.base_url} 失败：{exc}",
             )
 
         payload = self._decode_json_response(resp)
+        err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        err_code = str(err_obj.get("code") or "")
+        if resp.status_code == 409 and err_code == "SESSION_SUSPENDED":
+            self._record_transition(
+                "SESSION_SUSPENDED",
+                "suspended",
+                "工作台窗口短暂休眠或通信中断（已暂停写入，有限恢复期内保留凭据等待恢复）。",
+            )
+            return payload
+
         if resp.status_code == 401:
-            # Drop stale in-memory token cleanly once session is closed or disconnected.
-            self.clear_session()
+            remote_boot = err_obj.get("server_boot_id")
+            raw_reason = str(err_obj.get("reason_code") or err_code or "SESSION_CLOSED")
+            if isinstance(remote_boot, str) and remote_boot and self._server_boot_id and remote_boot != self._server_boot_id:
+                raw_reason = "PROCESS_RESTARTED"
+                err_obj = dict(err_obj)
+                err_obj["code"] = "PROCESS_RESTARTED"
+                err_obj["reason_code"] = "PROCESS_RESTARTED"
+                err_obj["message"] = "工作台后台进程已重启，原会话凭据已失效；请向工作台获取新的单次配对码重连。"
+                payload = {**payload, "error": err_obj}
+            # Drop stale in-memory token cleanly once session is permanently closed or restarted.
+            self.clear_session(reason_code=raw_reason, message=str(err_obj.get("message") or "会话已断开。"))
         return payload
 
     @staticmethod

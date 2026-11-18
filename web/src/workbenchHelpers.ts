@@ -483,3 +483,64 @@ export function normalizeRulerLoopSelection(
   }
   return { startQ, endQ };
 }
+
+export const PLAYHEAD_FOLLOW_ANCHOR_RATIO = 0.65;
+
+export interface PlayheadFollowScrollInput {
+  playheadQ: number;
+  zoomPxPerQ: number;
+  currLeft: number;
+  maxLeft: number;
+  visibleGridWidth: number;
+  mode: "initial" | "follow-edge" | "manual-jump" | "loop-rewind";
+}
+
+/**
+ * Computes a single clamped horizontal scrollLeft target for playback follow.
+ * Keeps the playhead gliding until it reaches ~65% of the visible grid width,
+ * then advances continuously in sync with playback without screen jumps.
+ */
+export function computePlayheadFollowScrollLeft({
+  playheadQ,
+  zoomPxPerQ,
+  currLeft,
+  maxLeft,
+  visibleGridWidth,
+  mode,
+}: PlayheadFollowScrollInput): number | null {
+  const safeWidth = Math.max(80, Number.isFinite(visibleGridWidth) ? visibleGridWidth : 80);
+  const safeMaxLeft = Math.max(0, Number.isFinite(maxLeft) ? maxLeft : 0);
+  const safeCurrLeft = Math.max(0, Math.min(safeMaxLeft, Number.isFinite(currLeft) ? currLeft : 0));
+  const playheadX = Math.max(0, playheadQ * zoomPxPerQ);
+  const relX = playheadX - safeCurrLeft;
+  const anchorOffset = safeWidth * PLAYHEAD_FOLLOW_ANCHOR_RATIO;
+
+  let desiredLeft: number | null = null;
+  if (mode === "manual-jump") {
+    desiredLeft = Math.max(0, Math.min(safeMaxLeft, playheadX - safeWidth * 0.25));
+  } else if (mode === "loop-rewind") {
+    if (relX < -2 || relX > safeWidth - 24) {
+      desiredLeft = Math.max(0, Math.min(safeMaxLeft, playheadX - safeWidth * 0.2));
+    }
+  } else if (mode === "initial") {
+    if (relX < -2) {
+      desiredLeft = Math.max(0, Math.min(safeMaxLeft, playheadX - safeWidth * 0.18));
+    } else if (relX > anchorOffset) {
+      desiredLeft = Math.max(0, Math.min(safeMaxLeft, playheadX - anchorOffset));
+    }
+  } else {
+    // Continuous playback follow (~65% anchor)
+    if (relX >= anchorOffset) {
+      desiredLeft = Math.max(0, Math.min(safeMaxLeft, playheadX - anchorOffset));
+    } else if (relX < -4) {
+      desiredLeft = Math.max(0, Math.min(safeMaxLeft, playheadX - safeWidth * 0.2));
+    }
+  }
+
+  if (desiredLeft === null) return null;
+  const minDelta = mode === "follow-edge" ? 0.75 : 1.0;
+  if (Math.abs(desiredLeft - safeCurrLeft) < minDelta) {
+    return null;
+  }
+  return desiredLeft;
+}

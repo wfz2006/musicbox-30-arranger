@@ -79,10 +79,18 @@ export interface ScheduledNoteItem {
   velocity: number;
 }
 
+export interface NoteHitEvent {
+  id: string;
+  midi: number;
+  trackId: string;
+  generation: number;
+}
+
 export interface WorkbenchPlayerCallbacks {
   onPositionQuarter: (q: number, sec: number) => void;
   onPlayingChange: (playing: boolean) => void;
   onSignalStats: (stats: AudioSignalStats) => void;
+  onNoteHit?: (hit: NoteHitEvent) => void;
 }
 
 export function clampVolume(vol: number): number {
@@ -467,6 +475,45 @@ export class WorkbenchPlayer {
     this.scheduledEventIds = [];
   }
 
+  private isTrackAudible(trackId: string): boolean {
+    const mix = this.trackMix;
+    if (!mix) return true;
+    const cfg = mix.tracks.find((t) => t.id === trackId);
+    if (!cfg) return true;
+    const effVol = this.previewTrackVolumes.get(cfg.id) ?? clampVolume(cfg.volume);
+    return cfg.audible && effVol > 1e-4;
+  }
+
+  private scheduleNoteHitDraw(
+    atTime: number,
+    id: string,
+    midi: number,
+    trackId: string,
+    token: number,
+    sessionHandle: { cancelled: boolean }
+  ): void {
+    let drawApi: { schedule?: (cb: () => void, time: number) => void } | undefined;
+    try {
+      drawApi = (Tone as unknown as { getDraw?: () => { schedule?: (cb: () => void, time: number) => void } })
+        .getDraw?.();
+    } catch {
+      return;
+    }
+    if (!drawApi || typeof drawApi.schedule !== "function") {
+      return;
+    }
+    drawApi.schedule(() => {
+      if (token !== this.playToken || sessionHandle.cancelled || !this.isPlaying) return;
+      if (this.trackMix && !this.isTrackAudible(trackId)) return;
+      this.callbacks.onNoteHit?.({
+        id,
+        midi,
+        trackId,
+        generation: token,
+      });
+    }, atTime);
+  }
+
   private buildTonePart(
     items: readonly ScheduledNoteItem[],
     token: number,
@@ -482,19 +529,23 @@ export class WorkbenchPlayer {
     }>((time, value) => {
       if (token !== this.playToken || sessionHandle.cancelled) return;
       const mix = this.trackMix;
+      let resolvedTrackId = resolveFallbackTrackIdForRole(value.role);
       if (mix) {
-        const trackId =
-          Object.prototype.hasOwnProperty.call(mix.eventToTrack, value.id)
-            ? mix.eventToTrack[value.id]
-            : resolveFallbackTrackIdForRole(value.role);
-        const ch = this.trackChannels.get(trackId);
+        resolvedTrackId = Object.prototype.hasOwnProperty.call(mix.eventToTrack, value.id)
+          ? mix.eventToTrack[value.id]
+          : resolvedTrackId;
+        const ch = this.trackChannels.get(resolvedTrackId);
         if (ch) {
           ch.voice.trigger(value.midi, value.dur, time, value.vel);
+          if (this.isTrackAudible(resolvedTrackId)) {
+            this.scheduleNoteHitDraw(time, value.id, value.midi, resolvedTrackId, token, sessionHandle);
+          }
           return;
         }
       }
       if (!this.voice) return;
       this.voice.trigger(value.midi, value.dur, time, value.vel);
+      this.scheduleNoteHitDraw(time, value.id, value.midi, resolvedTrackId, token, sessionHandle);
     }, items.map((it) => ({
       id: it.id,
       time: it.offsetSec,
@@ -814,8 +865,11 @@ export class WorkbenchPlayer {
 
   async previewNote(midi: number, velocity = 0.85, trackId?: string): Promise<void> {
     const token = this.playToken;
+    const wasColdGraph =
+      !this.masterGain || (typeof window !== "undefined" && Tone.getContext().state !== "running");
     await this.ensureAudioReady();
     if (token !== this.playToken) return;
+    const triggerAt = Tone.now() + (wasColdGraph ? 0.04 : 0);
     const normVel = velocity > 1 ? Math.max(0.05, Math.min(1, velocity / 127)) : Math.max(0.05, Math.min(1, velocity));
 
     if (this.trackMix) {
@@ -828,15 +882,16 @@ export class WorkbenchPlayer {
       }
       const ch = this.trackChannels.get(trackCfg.id);
       if (!ch) return;
-      ch.voice.trigger(midi, 0.36, Tone.now(), normVel);
+      ch.voice.trigger(midi, 0.36, triggerAt, normVel);
     } else {
       if (!this.voice) return;
-      this.voice.trigger(midi, 0.36, Tone.now(), normVel);
+      this.voice.trigger(midi, 0.36, triggerAt, normVel);
     }
     this.emitStats();
 
     this.clearPreviewProbe();
     const myPreviewToken = this.previewToken;
+    const maxSamples = wasColdGraph ? 32 : 16;
     let samples = 0;
     this.previewProbeTimer = window.setInterval(() => {
       if (myPreviewToken !== this.previewToken) {
@@ -849,7 +904,7 @@ export class WorkbenchPlayer {
       this.sampleAnalyserRms();
       this.emitStats();
       samples += 1;
-      if (samples >= 10 && this.previewProbeTimer !== null) {
+      if (samples >= maxSamples && this.previewProbeTimer !== null) {
         window.clearInterval(this.previewProbeTimer);
         this.previewProbeTimer = null;
       }

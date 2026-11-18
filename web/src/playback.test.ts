@@ -56,12 +56,12 @@ describe("Audition v2 loop timing and half-open [startQ, endQ) bounds", () => {
     expect(scheduled.some((s) => s.id === "at_end")).toBe(false);
   });
 
-  it("clamps volume [0, 1] and accepts all four local audition timbres", () => {
+  it("clamps volume [0, 1] and accepts all five local audition timbres", () => {
     expect(clampVolume(-0.3)).toBe(0);
     expect(clampVolume(1.7)).toBe(1);
     expect(volumeToLinearGain(0)).toBe(0);
     expect(volumeToLinearGain(1)).toBeCloseTo(0.7, 6);
-    const timbres: AuditionTimbre[] = ["music_box", "music_box_warm", "piano", "glockenspiel"];
-    expect(timbres).toHaveLength(4);
+    const timbres: AuditionTimbre[] = ["music_box", "music_box_warm", "soft_music_box", "piano", "glockenspiel"];
+    expect(timbres).toHaveLength(5);
   });
 });

@@ -6,6 +6,7 @@ import { type AuditionTimbre } from "./timbres";
 const mockState = {
   voicesCreated: [] as Array<{ timbre: string; disposed: boolean; released: number; triggers: Array<{ midi: number; at: number }> }>,
   gainsCreated: [] as Array<{ initial: number; ramps: number[] }>,
+  drawSchedules: [] as Array<{ time: number; fn: () => void }>,
   partStarts: 0,
   transportStarts: 0,
   transportStops: 0,
@@ -107,6 +108,11 @@ vi.mock("tone", () => {
     start: vi.fn(async () => {}),
     getContext: vi.fn(() => ({ state: "running", rawContext: { state: "running" }, resume: vi.fn(async () => {}) })),
     getTransport: vi.fn(() => transport),
+    getDraw: vi.fn(() => ({
+      schedule: (fn: () => void, time: number) => {
+        mockState.drawSchedules.push({ fn, time });
+      },
+    })),
     Gain: MockGain,
     Limiter: MockLimiter,
     Analyser: MockAnalyser,
@@ -294,6 +300,77 @@ describe("WorkbenchPlayer multi-track live mix without transport restart", () =>
     await player.setTrackMix(null);
     expect(warmVoice.disposed).toBe(true);
     expect(accVoice1.disposed).toBe(true);
+    player.dispose();
+  });
+
+  it("schedules visual note hits via Tone.getDraw().schedule filtered by generation and mix audibility", async () => {
+    mockState.drawSchedules.length = 0;
+    const parts = (globalThis as Record<string, unknown>).__mockToneParts as Array<{
+      cb: (t: number, v: { id: string; midi: number; dur: number; vel: number; role: string }) => void;
+      items: Array<{ id: string; midi: number; dur: number; vel: number; role: string }>;
+    }>;
+    parts.length = 0;
+
+    const hits: Array<{ id: string; midi: number; trackId: string; generation: number }> = [];
+    const player = new WorkbenchPlayer({
+      onPlayingChange: () => {},
+      onPositionQuarter: () => {},
+      onSignalStats: () => {},
+      onNoteHit: (h) => hits.push(h),
+    });
+
+    const base = makeTwoTrackScore();
+    const chordScore: ScoreWire = {
+      ...base,
+      event_count: 3,
+      events: [
+        ...base.events,
+        {
+          id: "mel_2",
+          midi: 76,
+          onset_q: "0",
+          duration_q: "1",
+          role: "melody",
+          source_refs: [],
+          part: "P1",
+          voice: "1",
+          staff: "1",
+        },
+      ],
+      editor_tracks_v1: {
+        tracks: [
+          { id: "melody", name: "旋律", timbre: "soft_music_box", volume: 1, mute: false, solo: false },
+          { id: "accompaniment", name: "伴奏", timbre: "music_box", volume: 1, mute: true, solo: false },
+        ],
+        note_tracks: {
+          n_mel: "melody",
+          mel_2: "melody",
+          n_acc: "accompaniment",
+        },
+      },
+    };
+
+    await player.setTrackMix(buildAuditionMix(chordScore, "soft_music_box"), "melody");
+    await player.playScoreFrom(chordScore, 0);
+    const part = parts[parts.length - 1];
+    // Fire simultaneous melody chord + muted accompaniment note at time=2.5
+    for (const item of part.items) {
+      part.cb(2.5, item);
+    }
+
+    // Muted accompaniment must NOT schedule draw hit; both chord melody notes DO at time=2.5
+    expect(mockState.drawSchedules.map((d) => d.time)).toEqual([2.5, 2.5]);
+    for (const d of mockState.drawSchedules) d.fn();
+    expect(hits.map((h) => h.id)).toEqual(["n_mel", "mel_2"]);
+
+    // Stale generation draw callback fired after stop must be ignored cleanly
+    mockState.drawSchedules.length = 0;
+    hits.length = 0;
+    part.cb(3.0, part.items[0]);
+    expect(mockState.drawSchedules).toHaveLength(1);
+    player.stop();
+    mockState.drawSchedules[0].fn();
+    expect(hits).toHaveLength(0);
     player.dispose();
   });
 });

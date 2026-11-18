@@ -1,12 +1,20 @@
 import * as Tone from "tone";
 
-export type AuditionTimbre = "music_box" | "music_box_warm" | "piano" | "glockenspiel";
+export type AuditionTimbre = "music_box" | "music_box_warm" | "soft_music_box" | "piano" | "glockenspiel";
 
 export interface TimbrePresetInfo {
   id: AuditionTimbre;
   label: string;
   description: string;
 }
+
+export const SOFT_MUSIC_BOX_ENVELOPE = {
+  mainAttackSec: 0.013,
+  modulationIndex: 3.4,
+  afterResonanceAttackLowSec: 0.028,
+  afterResonanceAttackHighSec: 0.019,
+  lowRegisterCutoffMidi: 67,
+} as const;
 
 export const AUDITION_TIMBRES: readonly TimbrePresetInfo[] = [
   {
@@ -18,6 +26,11 @@ export const AUDITION_TIMBRES: readonly TimbrePresetInfo[] = [
     id: "music_box_warm",
     label: "柔和八音盒",
     description: "略圆润拨齿起音与木质箱体共鸣，适合长时间试听",
+  },
+  {
+    id: "soft_music_box",
+    label: "柔起音八音盒",
+    description: "13ms柔起音拨齿、轻闷击与低音28ms/中高音19ms余振，兼顾清晰与久听余韵",
   },
   {
     id: "piano",
@@ -65,14 +78,22 @@ export function computeEffectiveVoiceVelocity(
       ? 1.45
       : timbre === "music_box"
         ? 1.35
-        : timbre === "music_box_warm"
-          ? 1.3
-          : 1.25;
+        : timbre === "soft_music_box"
+          ? 1.32
+          : timbre === "music_box_warm"
+            ? 1.3
+            : 1.25;
   const shapedVel = Math.pow(safeVel, velCurveExp);
 
   // Subtle register loudness trim across F3 (53) .. A6 (93)
   let registerFactor = 1.0;
-  if (timbre === "music_box" || timbre === "music_box_warm") {
+  if (timbre === "soft_music_box") {
+    if (midi <= 67) {
+      registerFactor = 0.98;
+    } else if (midi >= 80) {
+      registerFactor = Math.max(0.76, 1.0 - (midi - 79) * 0.017);
+    }
+  } else if (timbre === "music_box" || timbre === "music_box_warm") {
     if (midi <= 67) {
       registerFactor = 1.06;
     } else if (midi >= 80) {
@@ -96,6 +117,9 @@ export function computeEffectiveVoiceVelocity(
 
 function clampDurationForTimbre(timbre: AuditionTimbre, rawSec: number): number {
   const safeSec = Number.isFinite(rawSec) ? Math.max(0.06, rawSec) : 0.3;
+  if (timbre === "soft_music_box") {
+    return Math.min(Math.max(safeSec, 0.16), 0.85);
+  }
   if (timbre === "music_box") {
     return Math.min(Math.max(safeSec, 0.12), 0.58);
   }
@@ -128,7 +152,80 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
 
   let synth: Tone.PolySynth;
 
-  if (normalized === "music_box_warm") {
+  const extraSynths: Tone.PolySynth[] = [];
+  let resLowSynth: Tone.PolySynth | null = null;
+  let resHighSynth: Tone.PolySynth | null = null;
+
+  if (normalized === "soft_music_box") {
+    const voiceGain = new Tone.Gain(0.86).connect(output);
+    const bodyPeak = new Tone.Filter({
+      type: "peaking",
+      frequency: 480,
+      Q: 0.85,
+      gain: 1.6,
+    }).connect(voiceGain);
+    const softLp = new Tone.Filter(4200, "lowpass").connect(bodyPeak);
+    const thumpHp = new Tone.Filter(125, "highpass").connect(softLp);
+    const mainGain = new Tone.Gain(0.82).connect(thumpHp);
+    synth = new Tone.PolySynth(Tone.FMSynth, {
+      harmonicity: 3.5,
+      modulationIndex: SOFT_MUSIC_BOX_ENVELOPE.modulationIndex,
+      oscillator: { type: "sine" },
+      modulation: { type: "sine" },
+      envelope: {
+        attack: SOFT_MUSIC_BOX_ENVELOPE.mainAttackSec,
+        decay: 0.72,
+        sustain: 0.0,
+        release: 0.36,
+      },
+      modulationEnvelope: {
+        attack: 0.008,
+        decay: 0.048,
+        sustain: 0.0,
+        release: 0.03,
+      },
+    }).connect(mainGain);
+    synth.maxPolyphony = 24;
+
+    const resLp = new Tone.Filter(1900, "lowpass").connect(thumpHp);
+    const resGain = new Tone.Gain(0.38).connect(resLp);
+    const SynthCtor = Tone.Synth ?? Tone.FMSynth;
+    resLowSynth = new Tone.PolySynth(SynthCtor, {
+      oscillator: { type: "sine" },
+      envelope: {
+        attack: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceAttackLowSec,
+        decay: 1.48,
+        sustain: 0.0,
+        release: 0.68,
+      },
+    }).connect(resGain);
+    resLowSynth.maxPolyphony = 16;
+
+    resHighSynth = new Tone.PolySynth(SynthCtor, {
+      oscillator: { type: "sine" },
+      envelope: {
+        attack: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceAttackHighSec,
+        decay: 1.12,
+        sustain: 0.0,
+        release: 0.54,
+      },
+    }).connect(resGain);
+    resHighSynth.maxPolyphony = 20;
+
+    extraSynths.push(resLowSynth, resHighSynth);
+    ownedNodes.push(
+      synth,
+      resLowSynth,
+      resHighSynth,
+      resGain,
+      resLp,
+      mainGain,
+      thumpHp,
+      softLp,
+      bodyPeak,
+      voiceGain
+    );
+  } else if (normalized === "music_box_warm") {
     const voiceGain = new Tone.Gain(0.78).connect(output);
     const bodyPeak = new Tone.Filter({
       type: "peaking",
@@ -212,12 +309,27 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       const effDur = clampDurationForTimbre(normalized, durationSec);
       const effVel = computeEffectiveVoiceVelocity(midi, velocity, normalized);
       synth.triggerAttackRelease(freq, effDur, at, effVel);
+      if (resLowSynth && resHighSynth) {
+        const resDur = Math.min(1.6, Math.max(effDur, 0.32));
+        if (midi <= SOFT_MUSIC_BOX_ENVELOPE.lowRegisterCutoffMidi) {
+          resLowSynth.triggerAttackRelease(freq, resDur, at, Math.min(1, effVel * 0.92));
+        } else {
+          resHighSynth.triggerAttackRelease(freq, resDur, at, effVel);
+        }
+      }
     },
     releaseAll() {
       try {
         synth.releaseAll();
       } catch {
         // Ignore release errors when context is closing
+      }
+      for (const extra of extraSynths) {
+        try {
+          extra.releaseAll();
+        } catch {
+          // Ignore release errors when context is closing
+        }
       }
     },
     dispose() {

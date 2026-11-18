@@ -12,12 +12,15 @@ from .client import LoopbackAgentClient
 _SERVER_INSTRUCTIONS = (
     "你正在通过本地回环 MCP 适配器协同编辑「三十音八音盒（30-Note Music Box）」工作台的当前乐谱。\n"
     "严格遵守以下规则：\n"
-    "1. 先调用 musicbox_connect(pair_code) 配对用户提供的一次性配对码。\n"
+    "1. 先调用 musicbox_connect(pair_code) 配对用户提供的一次性配对码；若遇短暂休眠导致的 SESSION_SUSPENDED 或调用超时，"
+    "对已提交过的写请求先调用 musicbox_request_status(request_id) 核对回执状态，再决定是否重新 get_context 或重发新批次。\n"
     "2. 每次读取或修改前先调用 musicbox_get_context 获取最新 revision、权限（editable / paused / allow_source_read）、音域/机制档位和轨道列表。\n"
-    "3. 使用 musicbox_inspect_score 分段检查需要的小节（单次最多 8 小节，必要时用 next_cursor 翻页），不要忽略现有 note_id。\n"
-    "4. 提交编辑时使用 musicbox_apply_batch，必须携带最新 expected_revision、唯一的 request_id、简短中文 reason 和不超过 32 条 operations。"
-    "若工作台处于暂停/只读/版本冲突，请先向用户说明或重新 get_context 获取新 revision。\n"
-    "5. 完成编配或大改动后，务必调用 musicbox_validate(expected_revision) 确认机芯规范问题状态，再向用户汇报修改前后对照。"
+    "3. 使用 musicbox_inspect_score 分段检查需要的小节（单次最多 8 小节，必要时用 next_cursor 翻页），修改时引用准确 note_id；若遇到 REVISION_CONFLICT，先重新调用 musicbox_get_context 获取最新 revision。\n"
+    "4. 提交编辑时使用 musicbox_apply_batch，必须携带最新 expected_revision、唯一 request_id、简短中文 reason 和不超过 32 条 operations。"
+    "每批成功后，立即按回执返回的新 revision 检查其中的 live_hints 与 live_hint_count（若 live_hints_truncated 为 true，须用 musicbox_validate(expected_revision) 查看完整问题）。\n"
+    "5. 修谱原则：结合问题码（如 repeat_gap / duplicate_strike / pitch_not_in_profile）、event_ids、midi、onset_q、previous_onset_q、gap_q 检查所涉小节与全轨同音间隔，"
+    "分小批修正，优先保留主旋律线条与原始节奏；若某个问题无法安全消除，不要盲删主音，向用户明确报告所在小节与原因。\n"
+    "6. 客户侧 live_hints 仅作即时反馈，权威校验绑定当时谱面版本。完成一轮编配或结束前，务必调用 musicbox_validate(expected_revision) 确认通过（MIDI/MusicXML 导出以全谱全轨合流后的同一后端校验为准），再向用户汇报修改前后对照。"
 )
 
 

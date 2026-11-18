@@ -12,12 +12,12 @@ test("W7B-1: 4 local timbres emit audio, velocity dynamics affect RMS, shared ke
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/");
 
-  // Verify all 4 timbre options exist
+  // Verify all 5 timbre options exist (4 W7B + soft_music_box from W9)
   const optionValues = await page
     .getByTestId("timbre-select")
     .locator("option")
     .evaluateAll((els) => els.map((e) => (e as HTMLOptionElement).value));
-  expect(optionValues).toEqual(["music_box", "music_box_warm", "piano", "glockenspiel"]);
+  expect(optionValues).toEqual(["music_box", "music_box_warm", "soft_music_box", "piano", "glockenspiel"]);
 
   // New score -> draw weak note (vel 24) and loud note (vel 124), verify velocity affects audible RMS
   await page.getByTestId("new-score-btn").click();

@@ -17,10 +17,12 @@ import {
   type NoteEventWire,
   type ScoreWire,
 } from "./score";
+import type { NoteHitEvent } from "./playback";
 import {
   computeAnchoredZoomScroll,
   computeDragPreviewInfo,
   computeMeasureBeatTicks,
+  computePlayheadFollowScrollLeft,
   formatBeatDecimal,
   isRollWorkspaceSpaceShortcutTarget,
   normalizeRulerLoopSelection,
@@ -36,6 +38,23 @@ export interface HistoricalMarker {
   q: number;
   midi?: number | null;
   label: string;
+  seq: number;
+}
+
+export interface AgentDeletedMarker {
+  id: string;
+  q: number;
+  durationQ: number;
+  midi: number;
+  label: string;
+}
+
+export interface AgentFollowFocusRequest {
+  q: number;
+  midi?: number | null;
+  noteIds: readonly string[];
+  deletedMarkers: readonly AgentDeletedMarker[];
+  onlyIfOffscreen: boolean;
   seq: number;
 }
 
@@ -60,6 +79,8 @@ export interface WorkbenchPianoRollProps {
   anyModalOpen?: boolean;
   anyPopoverOpen?: boolean;
   historicalMarker?: HistoricalMarker | null;
+  agentFocusRequest?: AgentFollowFocusRequest | null;
+  registerNoteHitListener?: (listener: ((hit: NoteHitEvent) => void) | null) => void;
   onFollowPlayheadChange?: (following: boolean) => void;
   onTogglePlayPause?: () => void;
   onDragPreviewChange?: (preview: DragPreviewSummary | null) => void;
@@ -124,6 +145,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   anyModalOpen = false,
   anyPopoverOpen = false,
   historicalMarker = null,
+  agentFocusRequest = null,
+  registerNoteHitListener,
   onFollowPlayheadChange,
   onTogglePlayPause,
   onDragPreviewChange,
@@ -177,6 +200,14 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   const [velPreview, setVelPreview] = useState<{ id: string; midi: number; velocity: number } | null>(null);
   const [velocityCollapsed, setVelocityCollapsed] = useState<boolean>(false);
   const [rulerSelectionPreview, setRulerSelectionPreview] = useState<{ startQ: number; endQ: number } | null>(null);
+  const [playingHitIds, setPlayingHitIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [agentEditedNoteIds, setAgentEditedNoteIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [agentDeletedMarkers, setAgentDeletedMarkers] = useState<readonly AgentDeletedMarker[]>([]);
+  const hitExpiryRef = useRef<Map<string, { expMs: number; generation: number }>>(new Map());
+  const hitSweepTimerRef = useRef<number | null>(null);
+  const hitGenerationRef = useRef<number>(-1);
+  const agentMarkerTimerRef = useRef<number | null>(null);
+  const lastFollowQRef = useRef<number>(0);
   const dragPreviewRef = useRef<DragPreviewSummary | null>(null);
   dragPreviewRef.current = dragPreview;
   const onGestureBusyRef = useRef(onGestureBusyChange);
@@ -347,33 +378,104 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
 
   const beatTicks = useMemo(() => computeMeasureBeatTicks(score.measures), [score.measures]);
 
+  const clearAllPlayingHits = useCallback(() => {
+    hitExpiryRef.current.clear();
+    if (hitSweepTimerRef.current !== null) {
+      window.clearTimeout(hitSweepTimerRef.current);
+      hitSweepTimerRef.current = null;
+    }
+    setPlayingHitIds((prev) => (prev.size === 0 ? prev : new Set()));
+  }, []);
+
+  const scheduleHitSweep = useCallback(() => {
+    if (hitSweepTimerRef.current !== null) {
+      window.clearTimeout(hitSweepTimerRef.current);
+      hitSweepTimerRef.current = null;
+    }
+    const entries = hitExpiryRef.current;
+    if (entries.size === 0) return;
+    const now = performance.now();
+    let nextExpiry = Infinity;
+    for (const [id, item] of entries.entries()) {
+      if (item.expMs <= now) {
+        entries.delete(id);
+      } else if (item.expMs < nextExpiry) {
+        nextExpiry = item.expMs;
+      }
+    }
+    setPlayingHitIds(new Set(entries.keys()));
+    if (entries.size > 0 && Number.isFinite(nextExpiry)) {
+      const waitMs = Math.max(16, Math.ceil(nextExpiry - now) + 4);
+      hitSweepTimerRef.current = window.setTimeout(() => {
+        hitSweepTimerRef.current = null;
+        scheduleHitSweep();
+      }, waitMs);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!playing) {
+      clearAllPlayingHits();
+    }
+  }, [playing, clearAllPlayingHits]);
+
+  useEffect(() => {
+    clearAllPlayingHits();
+  }, [score, clearAllPlayingHits]);
+
+  useEffect(() => {
+    if (!registerNoteHitListener) return;
+    const handleHit = (hit: NoteHitEvent) => {
+      if (!playingRef.current) return;
+      if (hitGenerationRef.current !== hit.generation) {
+        hitGenerationRef.current = hit.generation;
+        hitExpiryRef.current.clear();
+      }
+      hitExpiryRef.current.set(hit.id, {
+        expMs: performance.now() + 125,
+        generation: hit.generation,
+      });
+      scheduleHitSweep();
+    };
+    registerNoteHitListener(handleHit);
+    return () => {
+      registerNoteHitListener(null);
+      clearAllPlayingHits();
+    };
+  }, [registerNoteHitListener, scheduleHitSweep, clearAllPlayingHits]);
+
   const scrollPlayheadIntoView = useCallback(
-    (q: number, mode: "initial" | "follow-edge" | "manual-jump") => {
+    (q: number, mode: "initial" | "follow-edge" | "manual-jump" | "loop-rewind") => {
       const vp = viewportRef.current;
       if (!vp) return;
       const zoom = zoomRef.current;
       const visibleGridWidth = Math.max(80, vp.clientWidth - KEYS_COL_WIDTH_PX);
-      const playheadX = Math.max(0, q * zoom);
       const currLeft = vp.scrollLeft;
       const maxLeft = Math.max(0, vp.scrollWidth - vp.clientWidth);
-      const relX = playheadX - currLeft;
+      const desiredLeft = computePlayheadFollowScrollLeft({
+        playheadQ: q,
+        zoomPxPerQ: zoom,
+        currLeft,
+        maxLeft,
+        visibleGridWidth,
+        mode,
+      });
 
-      let desiredLeft: number | null = null;
-      if (mode === "manual-jump") {
-        desiredLeft = Math.max(0, Math.min(maxLeft, playheadX - visibleGridWidth * 0.25));
-      } else if (mode === "initial") {
-        const margin = Math.min(48, visibleGridWidth * 0.15);
-        if (relX < -2 || relX > visibleGridWidth - margin) {
-          desiredLeft = Math.max(0, Math.min(maxLeft, playheadX - visibleGridWidth * 0.15));
-        }
-      } else {
-        const rightMargin = Math.min(96, visibleGridWidth * 0.18);
-        if (relX > visibleGridWidth - rightMargin || relX < -4) {
-          desiredLeft = Math.max(0, Math.min(maxLeft, playheadX - visibleGridWidth * 0.18));
-        }
+      if (desiredLeft === null) {
+        return;
       }
-
-      if (desiredLeft === null || Math.abs(desiredLeft - currLeft) < 1) {
+      if (mode === "follow-edge" || mode === "loop-rewind") {
+        // Assign directly on the shared RAF tick without stacking smooth scroll animations.
+        vp.scrollLeft = desiredLeft;
+        const appliedLeft = vp.scrollLeft;
+        if (velScrollRef.current && velScrollRef.current.scrollLeft !== appliedLeft) {
+          velScrollRef.current.scrollLeft = appliedLeft;
+        }
+        programmaticScrollRef.current = {
+          expectedLeft: appliedLeft,
+          untilMs: performance.now() + 260,
+        };
+        prevScrollLeftRef.current = appliedLeft;
         return;
       }
       programmaticScrollRef.current = {
@@ -405,7 +507,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     }
     programmaticScrollRef.current = {
       expectedLeft: targetLeft,
-      untilMs: performance.now() + 260,
+      untilMs: performance.now() + 320,
     };
     prevScrollLeftRef.current = targetLeft;
     container.scrollTo({
@@ -415,6 +517,79 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     });
   }, [scrollTrigger, zoomPxPerQ, maxPitch]);
 
+  // Auto-follow & transient marker for newly committed AI batches without changing playhead or selection
+  useEffect(() => {
+    if (agentMarkerTimerRef.current !== null) {
+      window.clearTimeout(agentMarkerTimerRef.current);
+      agentMarkerTimerRef.current = null;
+    }
+    if (!agentFocusRequest) {
+      setAgentEditedNoteIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setAgentDeletedMarkers((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+
+    setAgentEditedNoteIds(new Set(agentFocusRequest.noteIds));
+    setAgentDeletedMarkers(agentFocusRequest.deletedMarkers);
+    agentMarkerTimerRef.current = window.setTimeout(() => {
+      agentMarkerTimerRef.current = null;
+      setAgentEditedNoteIds(new Set());
+      setAgentDeletedMarkers([]);
+    }, 2200);
+
+    const container = viewportRef.current;
+    if (!container) return;
+    if (playingRef.current || isPointerGestureActiveRef.current || dragPreviewRef.current) {
+      return;
+    }
+    const zoom = zoomRef.current;
+    const visibleGridWidth = Math.max(120, container.clientWidth - KEYS_COL_WIDTH_PX);
+    const focusX = Math.max(0, agentFocusRequest.q * zoom);
+    const relX = focusX - container.scrollLeft;
+    const xVisible = relX >= 24 && relX <= visibleGridWidth - 36;
+    const rowY =
+      agentFocusRequest.midi !== undefined && agentFocusRequest.midi !== null
+        ? Math.max(0, maxPitch - agentFocusRequest.midi) * ROW_HEIGHT_PX
+        : null;
+    const yVisible =
+      rowY === null ||
+      (rowY >= container.scrollTop + 8 && rowY + ROW_HEIGHT_PX <= container.scrollTop + container.clientHeight - 8);
+
+    if (agentFocusRequest.onlyIfOffscreen && xVisible && yVisible) {
+      return;
+    }
+
+    const maxLeft = Math.max(0, container.scrollWidth - container.clientWidth);
+    const nextLeft = !agentFocusRequest.onlyIfOffscreen || !xVisible
+      ? Math.max(0, Math.min(maxLeft, focusX - visibleGridWidth * 0.35))
+      : container.scrollLeft;
+    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const nextTop =
+      rowY !== null && (!agentFocusRequest.onlyIfOffscreen || !yVisible)
+        ? Math.max(0, Math.min(maxTop, rowY - container.clientHeight * 0.4))
+        : container.scrollTop;
+
+    programmaticScrollRef.current = {
+      expectedLeft: nextLeft,
+      untilMs: performance.now() + 340,
+    };
+    prevScrollLeftRef.current = nextLeft;
+    container.scrollTo({
+      left: nextLeft,
+      top: nextTop,
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
+  }, [agentFocusRequest, maxPitch]);
+
+  useEffect(() => {
+    return () => {
+      if (agentMarkerTimerRef.current !== null) {
+        window.clearTimeout(agentMarkerTimerRef.current);
+        agentMarkerTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Initial follow alignment on play start or explicit re-enable of followPlayhead
   useEffect(() => {
     const startedPlaying = playing && !prevPlayingRef.current;
@@ -423,7 +598,9 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     prevFollowRef.current = followPlayhead;
 
     if ((startedPlaying && followPlayhead) || (reenabledFollow && (playing || followPlayhead))) {
-      scrollPlayheadIntoView(playheadSource.getSnapshot(), "initial");
+      const qNow = playheadSource.getSnapshot();
+      lastFollowQRef.current = qNow;
+      scrollPlayheadIntoView(qNow, "initial");
     }
   }, [playing, followPlayhead, playheadSource, scrollPlayheadIntoView]);
 
@@ -432,7 +609,10 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     return playheadSource.subscribe(() => {
       if (!playingRef.current || !followRef.current) return;
       if (isPointerGestureActiveRef.current || dragPreviewRef.current) return;
-      scrollPlayheadIntoView(playheadSource.getSnapshot(), "follow-edge");
+      const q = playheadSource.getSnapshot();
+      const wrappedBack = q < lastFollowQRef.current - 0.25;
+      lastFollowQRef.current = q;
+      scrollPlayheadIntoView(q, wrappedBack ? "loop-rewind" : "follow-edge");
     });
   }, [playheadSource, scrollPlayheadIntoView]);
 
@@ -440,7 +620,9 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   useEffect(() => {
     if (jumpToPlayheadSeq === lastJumpSeqRef.current) return;
     lastJumpSeqRef.current = jumpToPlayheadSeq;
-    scrollPlayheadIntoView(playheadSource.getSnapshot(), "manual-jump");
+    const qNow = playheadSource.getSnapshot();
+    lastFollowQRef.current = qNow;
+    scrollPlayheadIntoView(qNow, "manual-jump");
   }, [jumpToPlayheadSeq, playheadSource, scrollPlayheadIntoView]);
 
   const selection = useMemo<readonly NoteId[]>(() => effectiveSelectedIds, [effectiveSelectedIds]);
@@ -677,7 +859,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     prevScrollLeftRef.current = nextLeft;
 
     const guard = programmaticScrollRef.current;
-    if (guard && performance.now() <= guard.untilMs && Math.abs(nextLeft - guard.expectedLeft) <= 3) {
+    if (guard && performance.now() <= guard.untilMs && Math.abs(nextLeft - guard.expectedLeft) <= 4) {
       return;
     }
     if (deltaX >= 2 && playingRef.current && followRef.current) {
@@ -1134,6 +1316,23 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   </div>
                 )}
 
+                {agentDeletedMarkers.map((dm) => (
+                  <div
+                    key={`del-${dm.id}`}
+                    data-testid="roll-agent-delete-marker"
+                    title={dm.label}
+                    className="roll-agent-delete-marker"
+                    style={{
+                      left: `calc(var(--timeline-unit) * ${dm.q})`,
+                      width: `max(18px, calc(var(--timeline-unit) * ${dm.durationQ}))`,
+                      top: `${Math.max(0, maxPitch - dm.midi) * ROW_HEIGHT_PX + 1}px`,
+                      height: `${ROW_HEIGHT_PX - 2}px`,
+                    }}
+                  >
+                    <span className="roll-agent-delete-badge">{dm.label}</span>
+                  </div>
+                ))}
+
                 <PianoRoll.Notes>
                   {(note) => {
                     const idStr = String(note.id);
@@ -1144,6 +1343,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                     const hasLiveGap = Boolean(liveCodes?.has("repeat_gap") || liveCodes?.has("duplicate_strike"));
                     const hasAnyIssue = hasServerIssue || hasLiveOor || hasLiveGap;
                     const isSelected = selectedIdSet.has(idStr);
+                    const isPlayingHit = playingHitIds.has(idStr);
+                    const isAgentEdited = agentEditedNoteIds.has(idStr);
                     const outOfPreset = !allowedSet.has(note.pitch);
                     const isOorVisual = (outOfPreset && !readOnly) || hasLiveOor;
                     const isGapVisual = !isOorVisual && hasLiveGap;
@@ -1205,6 +1406,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         data-velocity={effVelocity}
                         data-track-id={noteTrackId ?? (wire?.role ?? "source")}
                         data-selected={isSelected ? "true" : "false"}
+                        data-playing={isPlayingHit ? "true" : "false"}
+                        data-agent-edited={isAgentEdited ? "true" : "false"}
                         data-has-issue={hasAnyIssue ? "true" : "false"}
                         data-hint-codes={liveCodes ? Array.from(liveCodes).join(",") : ""}
                         data-role={wire?.role ?? "source"}
@@ -1212,6 +1415,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                           "roll-note",
                           roleClass,
                           isSelected ? "roll-note--selected" : "",
+                          isPlayingHit ? "roll-note--playing" : "",
+                          isAgentEdited ? "roll-note--agent-edited" : "",
                           hasServerIssue && !isOorVisual && !isGapVisual ? "roll-note--issue" : "",
                           isGapVisual ? "roll-note--hint-gap" : "",
                           isOorVisual ? "roll-note--out-of-range" : "",

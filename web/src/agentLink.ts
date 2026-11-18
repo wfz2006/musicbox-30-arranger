@@ -9,6 +9,7 @@ import {
   getTrackNoteCounts,
   resolveNoteTrackId,
 } from "./editorTracks";
+import { collectLiveMechanismHints } from "./liveMechanismHints";
 import {
   cmpFraction,
   midiToName,
@@ -22,8 +23,35 @@ import {
 
 export const MAX_INSPECT_MEASURES = 8;
 export const MAX_INSPECT_PAGE_NOTES = 128;
+export const MAX_RECEIPT_LIVE_HINTS = 24;
 
 export type AgentCollabStatus = "off" | "pairing" | "connected" | "paused";
+
+export type AgentDisconnectCategory =
+  | "transient_comm_drop"
+  | "timeout_evicted"
+  | "score_or_view_switched"
+  | "user_disconnected"
+  | "process_restarted"
+  | "session_closed";
+
+export interface AgentDisconnectInfo {
+  category: AgentDisconnectCategory;
+  categoryLabel: string;
+  reasonCode: string;
+  timestamp: string;
+  message: string;
+  recoverable: boolean;
+  slotKey?: string;
+  slotLabel?: string;
+}
+
+export interface AgentDiagnosticLogEntry {
+  timestamp: string;
+  reasonCode: string;
+  transition: string;
+  message: string;
+}
 
 export interface AgentActivityEntry {
   id: string;
@@ -50,6 +78,15 @@ export interface AgentWindowSessionInfo {
   authEpoch: number;
   slotLabel: string;
   statusNote: string | null;
+  authorizedProjectId?: string;
+  authorizedSlotKey?: string;
+  authorizedSlotLabel?: string;
+  serverBootId?: string | null;
+  sourceViewHold?: boolean;
+  preSourceUserPaused?: boolean;
+  userPaused?: boolean;
+  recovering?: boolean;
+  recoveryCount?: number;
 }
 
 export interface PolledAgentCommand {
@@ -140,10 +177,141 @@ export function resolveEventMeasureNumber(score: ScoreWire, onsetQStr: string): 
   return last ? last.measure_index + 1 : 1;
 }
 
+export function serializeIssueHintForAgent(issue: IssueWire): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    code: issue.code,
+    message: issue.message,
+    event_ids: [...issue.event_ids],
+  };
+  if (issue.midi !== undefined) out.midi = issue.midi;
+  if (issue.pitch !== undefined) out.pitch = issue.pitch;
+  if (issue.onset_q !== undefined) out.onset_q = issue.onset_q;
+  if (issue.previous_onset_q !== undefined) out.previous_onset_q = issue.previous_onset_q;
+  if (issue.gap_q !== undefined) out.gap_q = issue.gap_q;
+  if (issue.quarter_bpm !== undefined) out.quarter_bpm = issue.quarter_bpm;
+  return out;
+}
+
+export function buildAgentApplyReceiptLiveHints(
+  score: ScoreWire | null | undefined,
+  profile: ProfileWire,
+  revision: string,
+  maxHints = MAX_RECEIPT_LIVE_HINTS
+): {
+  live_hint_count: number;
+  live_hint_total: number;
+  live_hints_truncated: boolean;
+  live_hints_revision: string;
+  live_hints: Record<string, unknown>[];
+} {
+  const allHints = score ? collectLiveMechanismHints(score, profile) : [];
+  const cap = Math.max(1, Math.trunc(maxHints));
+  const sliced = allHints.slice(0, cap).map(serializeIssueHintForAgent);
+  return {
+    live_hint_count: allHints.length,
+    live_hint_total: allHints.length,
+    live_hints_truncated: allHints.length > cap,
+    live_hints_revision: revision,
+    live_hints: sliced,
+  };
+}
+
+export function classifyAgentDisconnect(
+  reasonCode: string,
+  customMessage?: string,
+  extra?: { slotKey?: string; slotLabel?: string; recoverable?: boolean }
+): AgentDisconnectInfo {
+  const code = (reasonCode || "SESSION_CLOSED").trim().toUpperCase();
+  const timestamp = new Date().toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+
+  if (code === "HEARTBEAT_TIMEOUT_SUSPECTED_SUSPEND" || code === "TRANSIENT_COMM_DROP" || code === "SESSION_SUSPENDED") {
+    return {
+      category: "transient_comm_drop",
+      categoryLabel: "短暂通信中断",
+      reasonCode: code,
+      timestamp,
+      message: customMessage || "窗口通信短暂中断或曾休眠，正在有限恢复期内等待重连。",
+      recoverable: extra?.recoverable ?? true,
+      slotKey: extra?.slotKey,
+      slotLabel: extra?.slotLabel,
+    };
+  }
+  if (
+    code === "RECOVERY_GRACE_EXPIRED" ||
+    code === "HEARTBEAT_TIMEOUT_EVICTED" ||
+    code === "WINDOW_REPLACED_BY_NEW_OPEN" ||
+    code === "WINDOW_OFFLINE"
+  ) {
+    return {
+      category: "timeout_evicted",
+      categoryLabel: "超时回收",
+      reasonCode: code,
+      timestamp,
+      message: customMessage || "通信长期中断已超过恢复期限，原连接已回收，请重新配对。",
+      recoverable: false,
+      slotKey: extra?.slotKey,
+      slotLabel: extra?.slotLabel,
+    };
+  }
+  if (code === "VIEW_SWITCHED" || code === "PROJECT_SWITCHED" || code === "SCORE_SWITCHED") {
+    return {
+      category: "score_or_view_switched",
+      categoryLabel: "切谱 / 切换目标",
+      reasonCode: code,
+      timestamp,
+      message: customMessage || "已切换工程或另一可编辑版本，原 AI 协作会话已安全关闭。",
+      recoverable: false,
+      slotKey: extra?.slotKey,
+      slotLabel: extra?.slotLabel,
+    };
+  }
+  if (code === "PROCESS_RESTARTED" || code === "SERVER_RESTARTED") {
+    return {
+      category: "process_restarted",
+      categoryLabel: "进程重启",
+      reasonCode: code,
+      timestamp,
+      message: customMessage || "工作台后台进程已重启，原会话凭据失效；请重新开启配对。",
+      recoverable: false,
+      slotKey: extra?.slotKey,
+      slotLabel: extra?.slotLabel,
+    };
+  }
+  if (code === "USER_DISCONNECTED") {
+    return {
+      category: "user_disconnected",
+      categoryLabel: "用户断开",
+      reasonCode: code,
+      timestamp,
+      message: customMessage || "用户已在工作台主动断开 AI 协作会话。",
+      recoverable: false,
+      slotKey: extra?.slotKey,
+      slotLabel: extra?.slotLabel,
+    };
+  }
+  return {
+    category: "session_closed",
+    categoryLabel: "会话已失效",
+    reasonCode: code,
+    timestamp,
+    message: customMessage || "原 AI 协作会话已失效，可重新生成配对码连接。",
+    recoverable: false,
+    slotKey: extra?.slotKey,
+    slotLabel: extra?.slotLabel,
+  };
+}
+
 export function buildAgentContextData(params: {
   collabBinding: CollabRevisionBinding;
   activeView: string;
   slotLabel: string;
+  authorizedSlotLabel?: string;
+  viewingSource?: boolean;
   projectTitle: string;
   paused: boolean;
   allowSourceRead: boolean;
@@ -158,6 +326,8 @@ export function buildAgentContextData(params: {
     collabBinding,
     activeView,
     slotLabel,
+    authorizedSlotLabel,
+    viewingSource = false,
     projectTitle,
     paused,
     allowSourceRead,
@@ -178,6 +348,8 @@ export function buildAgentContextData(params: {
     window_id: collabBinding.windowId,
     slot: formatCollabSlotKey(activeView, null) === "source" ? "source" : activeView,
     slot_label: slotLabel,
+    ...(authorizedSlotLabel ? { authorized_slot_label: authorizedSlotLabel } : {}),
+    viewing_source: viewingSource,
     project_title: projectTitle,
     editable,
     paused,
@@ -232,6 +404,9 @@ export function buildAgentContextData(params: {
         }
       : null,
     live_hint_count: liveHints.length,
+    live_hint_total: liveHints.length,
+    live_hints_truncated: liveHints.length > MAX_RECEIPT_LIVE_HINTS,
+    live_hints: liveHints.slice(0, MAX_RECEIPT_LIVE_HINTS).map(serializeIssueHintForAgent),
     profile,
     capabilities: {
       tools: [
@@ -468,6 +643,8 @@ export async function openAgentWindowSession(params: {
   allowSourceRead: boolean;
   collabRevision: string;
   authEpoch: number;
+  projectId?: string;
+  slotKey?: string;
 }): Promise<Record<string, unknown>> {
   const res = await fetch("/api/v1/agent/window/open", {
     method: "POST",
@@ -479,6 +656,8 @@ export async function openAgentWindowSession(params: {
       allow_source_read: params.allowSourceRead,
       collab_revision: params.collabRevision,
       auth_epoch: params.authEpoch,
+      project_id: params.projectId ?? "",
+      slot_key: params.slotKey ?? "",
     }),
   });
   return parseAgentApiJson(res);
@@ -514,8 +693,10 @@ export async function postAgentWindowAuth(
     slot_label?: string;
     editable?: boolean;
     collab_revision?: string;
+    reason_code?: string;
+    reason_note?: string;
   }
-): Promise<Record<string, unknown>> {
+): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
   const res = await fetch("/api/v1/agent/window/auth", {
     method: "POST",
     headers: {
@@ -524,7 +705,7 @@ export async function postAgentWindowAuth(
     },
     body: JSON.stringify(patch),
   });
-  return parseAgentApiJson(res);
+  return { httpStatus: res.status, body: await parseAgentApiJson(res) };
 }
 
 export async function postAgentWindowHeartbeat(
@@ -534,7 +715,7 @@ export async function postAgentWindowHeartbeat(
     editable?: boolean;
     collab_revision?: string;
   }
-): Promise<Record<string, unknown>> {
+): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
   const res = await fetch("/api/v1/agent/window/heartbeat", {
     method: "POST",
     headers: {
@@ -543,7 +724,49 @@ export async function postAgentWindowHeartbeat(
     },
     body: JSON.stringify(state),
   });
-  return parseAgentApiJson(res);
+  return { httpStatus: res.status, body: await parseAgentApiJson(res) };
+}
+
+export async function postAgentWindowResume(
+  windowToken: string,
+  params: {
+    windowId: string;
+    projectId: string;
+    authorizedSlotKey: string;
+    slotLabel: string;
+    editable: boolean;
+    allowSourceRead: boolean;
+    paused: boolean;
+    authEpoch: number;
+    collabRevision: string;
+    serverBootId?: string | null;
+  }
+): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
+  const res = await fetch("/api/v1/agent/window/resume", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Musicbox-Window-Token": windowToken,
+    },
+    body: JSON.stringify({
+      window_id: params.windowId,
+      project_id: params.projectId,
+      authorized_slot_key: params.authorizedSlotKey,
+      slot_label: params.slotLabel,
+      editable: params.editable,
+      allow_source_read: params.allowSourceRead,
+      paused: params.paused,
+      auth_epoch: params.authEpoch,
+      collab_revision: params.collabRevision,
+      ...(params.serverBootId ? { server_boot_id: params.serverBootId } : {}),
+    }),
+  });
+  return { httpStatus: res.status, body: await parseAgentApiJson(res) };
+}
+
+export async function fetchAgentDiagnostics(): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
+  const res = await fetch("/api/v1/agent/diagnostics", { method: "GET" });
+  return { httpStatus: res.status, body: await parseAgentApiJson(res) };
 }
 
 export async function postAgentWindowAuthorize(
@@ -590,7 +813,8 @@ export async function postAgentWindowResult(
 
 export async function closeAgentWindowSession(
   windowToken: string,
-  reason: string
+  reason: string,
+  reasonCode = "USER_DISCONNECTED"
 ): Promise<void> {
   await fetch("/api/v1/agent/window/close", {
     method: "POST",
@@ -598,22 +822,29 @@ export async function closeAgentWindowSession(
       "Content-Type": "application/json",
       "X-Musicbox-Window-Token": windowToken,
     },
-    body: JSON.stringify({ window_token: windowToken, reason }),
+    body: JSON.stringify({ window_token: windowToken, reason, reason_code: reasonCode }),
     keepalive: true,
   }).catch(() => {
     // Ignore close errors during teardown
   });
 }
 
-export function sendBeaconCloseAgentWindow(windowToken: string, reason: string): void {
+export function sendBeaconCloseAgentWindow(
+  windowToken: string,
+  reason: string,
+  reasonCode = "WINDOW_CLOSED"
+): void {
   if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
-    const payload = new Blob([JSON.stringify({ window_token: windowToken, reason })], {
-      type: "application/json",
-    });
+    const payload = new Blob(
+      [JSON.stringify({ window_token: windowToken, reason, reason_code: reasonCode })],
+      {
+        type: "application/json",
+      }
+    );
     navigator.sendBeacon("/api/v1/agent/window/close", payload);
     return;
   }
-  void closeAgentWindowSession(windowToken, reason);
+  void closeAgentWindowSession(windowToken, reason, reasonCode);
 }
 
 export type AgentOpListWire = AgentEditOp[];

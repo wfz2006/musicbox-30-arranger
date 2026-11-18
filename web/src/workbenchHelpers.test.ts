@@ -4,6 +4,7 @@ import {
   computeAnchoredZoomScroll,
   computeDragPreviewInfo,
   computeMeasureBeatTicks,
+  computePlayheadFollowScrollLeft,
   formatBeatDecimal,
   isRollWorkspaceSpaceShortcutTarget,
   normalizeRulerLoopSelection,
@@ -292,5 +293,56 @@ describe("workbenchHelpers", () => {
     expect(normalizeRulerLoopSelection([4, 4], 16, 4)).toBeNull();
     expect(normalizeRulerLoopSelection([-1, 0], 16, 4)).toBeNull();
     expect(normalizeRulerLoopSelection([6, 2], 16, 4)).toEqual({ startQ: 2, endQ: 6 });
+  });
+
+  it("follows playback smoothly past 65% anchor without screen-jump resets and handles loop rewind cleanly", () => {
+    // 1000px visible grid -> 65% anchor = 650px.
+    // While playheadX < 650 (relX < 650), scrollLeft stays stationary.
+    expect(
+      computePlayheadFollowScrollLeft({
+        playheadQ: 10,
+        zoomPxPerQ: 32,
+        currLeft: 0,
+        maxLeft: 5000,
+        visibleGridWidth: 1000,
+        mode: "follow-edge",
+      })
+    ).toBeNull();
+
+    // Crosses 650px (playheadX=680): scrollLeft advances continuously to keep playhead right at 650px (680-650=30), NEVER jumping back to 18%!
+    expect(
+      computePlayheadFollowScrollLeft({
+        playheadQ: 21.25,
+        zoomPxPerQ: 32,
+        currLeft: 0,
+        maxLeft: 5000,
+        visibleGridWidth: 1000,
+        mode: "follow-edge",
+      })
+    ).toBeCloseTo(30, 5);
+
+    // Subsequent tick advances smoothly along the 65% anchor and clamps cleanly at maxLeft
+    expect(
+      computePlayheadFollowScrollLeft({
+        playheadQ: 180,
+        zoomPxPerQ: 32,
+        currLeft: 4980,
+        maxLeft: 5000,
+        visibleGridWidth: 1000,
+        mode: "follow-edge",
+      })
+    ).toBe(5000);
+
+    // Loop rewind back to beat 2 while viewport was scrolled near beat 100 performs one single jump to beat 2
+    expect(
+      computePlayheadFollowScrollLeft({
+        playheadQ: 2,
+        zoomPxPerQ: 32,
+        currLeft: 2000,
+        maxLeft: 5000,
+        visibleGridWidth: 1000,
+        mode: "loop-rewind",
+      })
+    ).toBe(0);
   });
 });
