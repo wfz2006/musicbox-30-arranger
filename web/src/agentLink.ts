@@ -216,6 +216,34 @@ export function buildAgentApplyReceiptLiveHints(
   };
 }
 
+export function isWindowAuthOutcomeSuperseded(params: {
+  startedWindowToken: string;
+  sentAuthEpoch: number;
+  sentPaused?: boolean;
+  currentSession: AgentWindowSessionInfo | null;
+  currentAuthEpoch: number;
+  currentUserPaused: boolean;
+}): boolean {
+  const {
+    startedWindowToken,
+    sentAuthEpoch,
+    sentPaused,
+    currentSession,
+    currentAuthEpoch,
+    currentUserPaused,
+  } = params;
+  if (!currentSession || currentSession.windowToken !== startedWindowToken) {
+    return true;
+  }
+  if (currentAuthEpoch !== sentAuthEpoch) {
+    return true;
+  }
+  if (sentPaused === false && (currentUserPaused || Boolean(currentSession.sourceViewHold))) {
+    return true;
+  }
+  return false;
+}
+
 export function classifyAgentDisconnect(
   reasonCode: string,
   customMessage?: string,

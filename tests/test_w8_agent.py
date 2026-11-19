@@ -961,6 +961,170 @@ class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_w9_r2_rejects_out_of_order_auth_epoch_and_preserves_pause_and_idempotent_retry(self) -> None:
+        now = [3000.0]
+        mgr = AgentBridgeManager(clock=lambda: now[0], heartbeat_ttl_s=12.0, recovery_grace_s=60.0)
+        app = create_app(agent_bridge=mgr)
+
+        async def run() -> None:
+            transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50004))
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:41745") as client:
+                opened = (
+                    await client.post(
+                        "/api/v1/agent/window/open",
+                        headers={"origin": "http://127.0.0.1:41745"},
+                        json={
+                            "window_id": "win_w9r2",
+                            "project_id": "proj_w9r2",
+                            "slot_key": "target:blank",
+                            "slot_label": "盒谱编辑",
+                            "editable": True,
+                            "collab_revision": "rev_init",
+                            "auth_epoch": 6,
+                        },
+                    )
+                ).json()["data"]
+                wt = opened["window_token"]
+                win_hdr = {"x-musicbox-window-token": wt}
+                agent_tok = (
+                    await client.post("/api/v1/agent/connect", json={"pair_code": opened["pair_code"]})
+                ).json()["data"]["agent_token"]
+                auth_hdr = {"authorization": f"Bearer {agent_tok}"}
+
+                # 1) Newer pause & undo arrives FIRST at auth_epoch=8 with post-undo collab_revision
+                undo_ack = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": True,
+                        "auth_epoch": 8,
+                        "allow_source_read": False,
+                        "collab_revision": "rev_after_undo",
+                        "reason_code": "UNDO_PAUSED",
+                    },
+                )
+                self.assertEqual(undo_ack.status_code, 200)
+                self.assertTrue(undo_ack.json()["data"]["paused"])
+                self.assertEqual(undo_ack.json()["data"]["auth_epoch"], 8)
+                self.assertEqual(undo_ack.json()["data"]["collab_revision"], "rev_after_undo")
+
+                # 2) Older delayed resume request (auth_epoch=7, paused=False, stale rev) arrives late -> rejected 409!
+                stale_resume = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": False,
+                        "auth_epoch": 7,
+                        "allow_source_read": True,
+                        "slot_label": "旧标签",
+                        "editable": False,
+                        "collab_revision": "rev_stale_pre_undo",
+                        "reason_code": "USER_RESUMED",
+                    },
+                )
+                self.assertEqual(stale_resume.status_code, 409)
+                stale_err = stale_resume.json()["error"]
+                self.assertEqual(stale_err["code"], "AUTH_EPOCH_MISMATCH")
+                self.assertEqual(stale_err["revision"], "rev_after_undo")
+                self.assertEqual(stale_err["auth_epoch"], 8)
+                self.assertTrue(stale_err["paused"])
+                self.assertEqual(stale_err["collab_revision"], "rev_after_undo")
+
+                # Same-epoch conflicting flip (auth_epoch=8, paused=False) must also be rejected 409 without bumping epoch!
+                same_epoch_conflict = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": False,
+                        "auth_epoch": 8,
+                        "collab_revision": "rev_after_undo",
+                    },
+                )
+                self.assertEqual(same_epoch_conflict.status_code, 409)
+                self.assertEqual(same_epoch_conflict.json()["error"]["code"], "AUTH_EPOCH_MISMATCH")
+                self.assertEqual(same_epoch_conflict.json()["error"]["auth_epoch"], 8)
+                self.assertTrue(same_epoch_conflict.json()["error"]["paused"])
+
+                # Session state stayed intact: paused=True, auth_epoch=8, collab_revision="rev_after_undo", writes blocked
+                hb = await client.post("/api/v1/agent/window/heartbeat", headers=win_hdr, json={})
+                self.assertEqual(hb.status_code, 200)
+                self.assertTrue(hb.json()["data"]["paused"])
+                self.assertEqual(hb.json()["data"]["auth_epoch"], 8)
+
+                blocked_write = await client.post(
+                    "/api/v1/agent/tools/apply_batch",
+                    headers=auth_hdr,
+                    json={
+                        "request_id": "req_w9r2_blocked_after_stale",
+                        "expected_revision": "rev_after_undo",
+                        "reason": "过期恢复写入请求不能解开暂停",
+                        "operations": [{"op": "add_note", "midi": 72, "onset_q": "0", "duration_q": "1"}],
+                    },
+                )
+                self.assertEqual(blocked_write.status_code, 200)
+                self.assertFalse(blocked_write.json()["ok"])
+                self.assertEqual(blocked_write.json()["error"]["code"], "COLLAB_PAUSED")
+
+                # 3) Idempotent retry at current auth_epoch=8 succeeds and keeps epoch=8 unchanged
+                retry_same = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": True,
+                        "auth_epoch": 8,
+                        "allow_source_read": False,
+                        "collab_revision": "rev_after_undo",
+                        "reason_code": "UNDO_PAUSED",
+                    },
+                )
+                self.assertEqual(retry_same.status_code, 200)
+                self.assertEqual(retry_same.json()["data"]["auth_epoch"], 8)
+                self.assertTrue(retry_same.json()["data"]["paused"])
+                self.assertEqual(retry_same.json()["data"]["collab_revision"], "rev_after_undo")
+
+                # 4) Higher auth_epoch=9 cleanly updates pause=False and revision
+                resumed_higher = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": False,
+                        "auth_epoch": 9,
+                        "allow_source_read": True,
+                        "collab_revision": "rev_resumed_9",
+                        "reason_code": "USER_RESUMED",
+                    },
+                )
+                self.assertEqual(resumed_higher.status_code, 200)
+                r9 = resumed_higher.json()["data"]
+                self.assertFalse(r9["paused"])
+                self.assertEqual(r9["auth_epoch"], 9)
+                self.assertTrue(r9["allow_source_read"])
+                self.assertEqual(r9["collab_revision"], "rev_resumed_9")
+
+                # Agent tool call works cleanly under new epoch=9
+                async def answer_ctx() -> None:
+                    p = await client.get("/api/v1/agent/window/poll?timeout_ms=2000", headers=win_hdr)
+                    cmd = p.json()["data"]["commands"][0]
+                    self.assertEqual(cmd["auth_epoch"], 9)
+                    await client.post(
+                        "/api/v1/agent/window/result",
+                        headers=win_hdr,
+                        json={
+                            "command_id": cmd["command_id"],
+                            "result": {"ok": True, "data": {"revision": "rev_resumed_9", "paused": False}},
+                        },
+                    )
+
+                ctx_ok, _ = await asyncio.gather(
+                    client.post("/api/v1/agent/tools/get_context", headers=auth_hdr, json={}),
+                    answer_ctx(),
+                )
+                self.assertEqual(ctx_ok.status_code, 200)
+                self.assertEqual(ctx_ok.json()["data"]["revision"], "rev_resumed_9")
+                self.assertFalse(ctx_ok.json()["data"]["paused"])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

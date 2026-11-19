@@ -857,12 +857,65 @@ class AgentBridgeManager:
 
             prev_state = _session_state_label(sess)
             sess.last_seen_at = now
+            incoming_epoch = int(auth_epoch) if auth_epoch is not None else None
+            if incoming_epoch is not None:
+                if incoming_epoch < 1:
+                    return 400, _err_payload("INVALID_OPERATION", "auth_epoch 必须为正整数。")
+                epoch_reject_msg: str | None = None
+                if incoming_epoch < sess.auth_epoch:
+                    epoch_reject_msg = "授权请求已过期（传入代次低于当前会话代次），已保留最新状态。"
+                elif incoming_epoch == sess.auth_epoch:
+                    paused_conflict = paused is not None and bool(paused) != sess.paused
+                    source_conflict = (
+                        allow_source_read is not None and bool(allow_source_read) != sess.allow_source_read
+                    )
+                    if paused_conflict or source_conflict:
+                        epoch_reject_msg = "当前授权代次已绑定其他状态，拒绝在同代次下反向修改暂停或原谱权限。"
+                if epoch_reject_msg is not None:
+                    err = _err_payload(
+                        "AUTH_EPOCH_MISMATCH",
+                        epoch_reject_msg,
+                        revision=sess.collab_revision or None,
+                    )
+                    err["error"]["auth_epoch"] = sess.auth_epoch
+                    err["error"]["paused"] = sess.paused
+                    err["error"]["allow_source_read"] = sess.allow_source_read
+                    err["error"]["slot_label"] = sess.slot_label
+                    err["error"]["editable"] = sess.editable
+                    err["error"]["collab_revision"] = sess.collab_revision
+                    err["error"]["connected"] = sess.agent_token is not None
+                    err["error"]["server_boot_id"] = self._boot_id
+                    return 409, err
+                if incoming_epoch == sess.auth_epoch:
+                    if slot_label is not None:
+                        sess.slot_label = slot_label
+                    if editable is not None:
+                        sess.editable = bool(editable)
+                    if collab_revision is not None:
+                        sess.collab_revision = collab_revision
+                    return (
+                        200,
+                        _ok_payload(
+                            {
+                                "window_id": sess.window_id,
+                                "connected": sess.agent_token is not None,
+                                "paused": sess.paused,
+                                "auth_epoch": sess.auth_epoch,
+                                "allow_source_read": sess.allow_source_read,
+                                "slot_label": sess.slot_label,
+                                "editable": sess.editable,
+                                "collab_revision": sess.collab_revision,
+                                "server_boot_id": self._boot_id,
+                            }
+                        ),
+                    )
+
             explicit_epoch_bumped = False
             epoch_advanced = False
             perm_changed = False
 
-            if auth_epoch is not None and int(auth_epoch) > sess.auth_epoch:
-                sess.auth_epoch = int(auth_epoch)
+            if incoming_epoch is not None and incoming_epoch > sess.auth_epoch:
+                sess.auth_epoch = incoming_epoch
                 explicit_epoch_bumped = True
                 epoch_advanced = True
             if paused is not None and bool(paused) != sess.paused:
@@ -1725,11 +1778,21 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
         if not isinstance(body, dict):
             return _err_response(400, "INVALID_OPERATION", "Request body must be an object.")
+        auth_epoch_param: int | None = None
+        if "auth_epoch" in body and body["auth_epoch"] is not None:
+            raw_epoch = body["auth_epoch"]
+            if not isinstance(raw_epoch, int) or isinstance(raw_epoch, bool) or raw_epoch < 1:
+                return _err_response(400, "INVALID_OPERATION", "window/auth auth_epoch must be a positive integer.")
+            auth_epoch_param = raw_epoch
         status_code, payload = manager.update_window_auth_and_state(
             request.headers.get("x-musicbox-window-token"),
-            paused=body.get("paused") if "paused" in body else None,
-            auth_epoch=int(body["auth_epoch"]) if "auth_epoch" in body and body["auth_epoch"] is not None else None,
-            allow_source_read=body.get("allow_source_read") if "allow_source_read" in body else None,
+            paused=bool(body["paused"]) if "paused" in body and body["paused"] is not None else None,
+            auth_epoch=auth_epoch_param,
+            allow_source_read=(
+                bool(body["allow_source_read"])
+                if "allow_source_read" in body and body["allow_source_read"] is not None
+                else None
+            ),
             slot_label=str(body["slot_label"]) if "slot_label" in body else None,
             editable=bool(body["editable"]) if "editable" in body else None,
             collab_revision=str(body["collab_revision"]) if "collab_revision" in body else None,

@@ -666,3 +666,372 @@ test("W9-R1: undo during recovery preserves paused state and syncs epoch across 
     "utf-8"
   );
 });
+
+test("W9-R2: delayed manual resume auth (409 or network failure) after Undo preserves paused state, current revision, and resumes cleanly on explicit click", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(90_000);
+  const w9r2Dir = path.join(REPO_ROOT, "verification", "web-w9-r2");
+  fs.mkdirSync(w9r2Dir, { recursive: true });
+  const baseUrl = String(testInfo.project.use.baseURL || "http://127.0.0.1:41736");
+
+  const postAgent = async (endpoint: string, payload: Record<string, unknown>, token?: string) => {
+    const res = await fetch(`${baseUrl}/api/v1/agent/${endpoint}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json()) as Record<string, unknown>;
+    return { http: res.status, body };
+  };
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto(baseUrl);
+  await page.getByTestId("new-score-btn").click();
+  const badge = page.getByTestId("agent-collab-status-badge");
+  await page.getByTestId("agent-collab-enable-btn").click();
+  const pairCode = ((await page.getByTestId("agent-pair-code").textContent()) ?? "").trim();
+
+  const conn = await postAgent("connect", { pair_code: pairCode });
+  expect(conn.http).toBe(200);
+  expect(conn.body.ok).toBe(true);
+  const token = String((conn.body.data as { agent_token: string }).agent_token);
+  await expect(badge).toHaveText("已连接", { timeout: 10_000 });
+
+  const ctx0 = await postAgent("tools/get_context", {}, token);
+  expect(ctx0.http).toBe(200);
+  const rev0 = String((ctx0.body.data as { revision: string }).revision);
+
+  // Batch 1 & Batch 2 so Undo visibly leaves batch 1 (3 notes) while reverting batch 2's edit
+  const b1 = await postAgent(
+    "tools/apply_batch",
+    {
+      request_id: "w9r2_seed_1",
+      expected_revision: rev0,
+      reason: "W9-R2 初始写入 C5@0q, C5@1/2q, C4@0q",
+      operations: [
+        { op: "add_note", midi: 72, onset_q: "0", duration_q: "1/2", track_id: "melody" },
+        { op: "add_note", midi: 72, onset_q: "1/2", duration_q: "1/2", track_id: "melody" },
+        { op: "add_note", midi: 60, onset_q: "0", duration_q: "1", track_id: "accompaniment" },
+      ],
+    },
+    token
+  );
+  expect(b1.body.ok).toBe(true);
+  const rev1 = String((b1.body.data as { revision: string }).revision);
+  const badNoteId = String(((b1.body.data as { live_hints: Array<{ event_ids: string[] }> }).live_hints[0]).event_ids[1]);
+
+  const b2 = await postAgent(
+    "tools/apply_batch",
+    {
+      request_id: "w9r2_seed_2",
+      expected_revision: rev1,
+      reason: "W9-R2 修正 C5 到 2q",
+      operations: [{ op: "update_note", note_id: badNoteId, changes: { onset_q: "2" } }],
+    },
+    token
+  );
+  expect(b2.body.ok).toBe(true);
+  await expect(page.locator("[data-testid^='roll-note-'][data-onset-q='1/2']")).toHaveCount(0);
+
+  // Step A: User pauses, clicks manual "恢复写入", delayed USER_RESUMED request is held while user clicks Undo
+  const pauseAckPromise = page.waitForResponse(
+    (resp) =>
+      resp.url().endsWith("/api/v1/agent/window/auth") &&
+      (resp.request().postDataJSON() as { reason_code?: string })?.reason_code === "USER_PAUSED"
+  );
+  await page.getByTestId("agent-collab-pause-btn").click();
+  expect((await pauseAckPromise).status()).toBe(200);
+
+  let holdMode: "delay_continue" | "delay_abort" | "off" = "delay_continue";
+  let capturedOldEpoch = 0;
+  let releaseDelayedResume!: () => void;
+  let delayedResumeArrived!: () => void;
+  let holdPromise = new Promise<void>((r) => {
+    releaseDelayedResume = r;
+  });
+  let arrivedPromise = new Promise<void>((r) => {
+    delayedResumeArrived = r;
+  });
+
+  const authRouteHandler = async (route: import("@playwright/test").Route) => {
+    const reqJson = route.request().postDataJSON() as { reason_code?: string; auth_epoch?: number };
+    if (holdMode !== "off" && reqJson?.reason_code === "USER_RESUMED") {
+      capturedOldEpoch = Number(reqJson.auth_epoch ?? 0);
+      const modeSnapshot = holdMode;
+      delayedResumeArrived();
+      await holdPromise;
+      if (modeSnapshot === "delay_abort") {
+        await route.abort("failed");
+        return;
+      }
+    }
+    await route.continue();
+  };
+  await page.route("**/api/v1/agent/window/auth", authRouteHandler);
+
+  try {
+    await page.getByTestId("agent-collab-resume-btn").click();
+    await arrivedPromise;
+    const stepAOldEpoch = capturedOldEpoch;
+    expect(stepAOldEpoch).toBeGreaterThan(0);
+
+    // Click Undo while manual resume request (oldEpoch) is held in flight -> supersedes to paused + oldEpoch+1
+    const undoAckPromise = page.waitForResponse(
+      (resp) =>
+        resp.url().endsWith("/api/v1/agent/window/auth") &&
+        (resp.request().postDataJSON() as { reason_code?: string })?.reason_code === "UNDO_PAUSED"
+    );
+    await page.getByTestId("undo-btn").click();
+    const undoAckResp = await undoAckPromise;
+    const undoAckJson = (await undoAckResp.json()) as { ok: boolean; data: { paused: boolean; auth_epoch: number } };
+    expect(undoAckResp.status()).toBe(200);
+    expect(undoAckJson.data.paused).toBe(true);
+    expect(undoAckJson.data.auth_epoch).toBeGreaterThan(stepAOldEpoch);
+    await expect(page.locator("[data-testid^='roll-note-'][data-onset-q='1/2']")).toHaveCount(1);
+
+    // Now release delayed USER_RESUMED -> backend rejects with 409 AUTH_EPOCH_MISMATCH, UI stays "已暂停"!
+    const delayedResumeRespPromise = page.waitForResponse(
+      (resp) =>
+        resp.url().endsWith("/api/v1/agent/window/auth") &&
+        (resp.request().postDataJSON() as { reason_code?: string })?.reason_code === "USER_RESUMED"
+    );
+    releaseDelayedResume();
+    const delayedResumeResp = await delayedResumeRespPromise;
+    const delayedResumeJson = (await delayedResumeResp.json()) as {
+      ok: boolean;
+      error?: { code?: string; paused?: boolean; auth_epoch?: number };
+    };
+    expect(delayedResumeResp.status()).toBe(409);
+    expect(delayedResumeJson.error?.code).toBe("AUTH_EPOCH_MISMATCH");
+    await expect(badge).toHaveText("已暂停");
+    await expect(page.getByTestId("agent-collab-note")).toContainText("撤销");
+
+    // get_context matches latest undone score and paused=true; apply_batch blocked by COLLAB_PAUSED
+    const ctxAfterLateReject = await postAgent("tools/get_context", {}, token);
+    expect(ctxAfterLateReject.http).toBe(200);
+    expect(ctxAfterLateReject.body.ok).toBe(true);
+    const ctxAfterData = ctxAfterLateReject.body.data as { paused: boolean; revision: string };
+    expect(ctxAfterData.paused).toBe(true);
+    const uiRevPrefix1 = ((await page.getByTestId("agent-collab-revision").textContent()) ?? "").trim();
+    expect(ctxAfterData.revision.startsWith(uiRevPrefix1)).toBe(true);
+
+    const blockedAfterLate = await postAgent(
+      "tools/apply_batch",
+      {
+        request_id: "w9r2_blocked_1",
+        expected_revision: ctxAfterData.revision,
+        reason: "过期恢复不能解开暂停",
+        operations: [{ op: "add_note", midi: 74, onset_q: "3", duration_q: "1", track_id: "melody" }],
+      },
+      token
+    );
+    expect(blockedAfterLate.body.ok).toBe(false);
+    expect((blockedAfterLate.body.error as { code: string }).code).toBe("COLLAB_PAUSED");
+
+    // Step B: Test superseded network error on delayed USER_RESUMED (same sequence, aborted after newer Undo)
+    // First click Resume with route disabled -> fix batch back -> then hold+abort on next Resume -> Undo
+    holdMode = "off";
+    await page.getByTestId("agent-collab-resume-btn").click();
+    await expect(badge).toHaveText("已连接", { timeout: 6_000 });
+    const ctxBeforeWrite1 = await postAgent("tools/get_context", {}, token);
+    expect(ctxBeforeWrite1.body.ok).toBe(true);
+    const revBeforeWrite1 = String((ctxBeforeWrite1.body.data as { revision: string }).revision);
+
+    // Fix the 1/2q note cleanly so we confirm resumed AI write + Undo cycle works
+    const afterResumeWrite = await postAgent(
+      "tools/apply_batch",
+      {
+        request_id: "w9r2_resumed_write_1",
+        expected_revision: revBeforeWrite1,
+        reason: "用户点击恢复写入后按最新版本写入并修正",
+        operations: [{ op: "add_note", midi: 76, onset_q: "3", duration_q: "1", track_id: "melody" }],
+      },
+      token
+    );
+    expect(afterResumeWrite.body.ok).toBe(true);
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(4);
+    await page.getByTestId("undo-btn").click();
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(3);
+    await expect(badge).toHaveText("已暂停");
+
+    // Re-arm hold for superseded network failure check (USER_RESUMED aborted AFTER Redo/Undo supersedes it)
+    holdMode = "delay_abort";
+    capturedOldEpoch = 0;
+    holdPromise = new Promise<void>((r) => {
+      releaseDelayedResume = r;
+    });
+    arrivedPromise = new Promise<void>((r) => {
+      delayedResumeArrived = r;
+    });
+
+    await page.getByTestId("agent-collab-resume-btn").click();
+    await arrivedPromise;
+    const stepBOldEpoch = capturedOldEpoch;
+    expect(stepBOldEpoch).toBeGreaterThan(0);
+    await page.getByTestId("undo-btn").click();
+    await expect(page.locator("[data-testid^='roll-note-'][data-onset-q='1/2']")).toHaveCount(0);
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+    await expect(badge).toHaveText("已暂停");
+    releaseDelayedResume();
+    await page.waitForTimeout(200);
+    await expect(badge).toHaveText("已暂停");
+    await expect(page.getByTestId("agent-collab-note")).toContainText("撤销");
+
+    const ctxAfterAbort = await postAgent("tools/get_context", {}, token);
+    expect(ctxAfterAbort.http).toBe(200);
+    expect(ctxAfterAbort.body.ok).toBe(true);
+    expect((ctxAfterAbort.body.data as { paused: boolean }).paused).toBe(true);
+
+    // Final verify: explicit resume after superseded abort works cleanly too!
+    holdMode = "off";
+    await page.getByTestId("agent-collab-resume-btn").click();
+    await expect(badge).toHaveText("已连接", { timeout: 6_000 });
+    const ctxFinal = await postAgent("tools/get_context", {}, token);
+    const revFinal = String((ctxFinal.body.data as { revision: string }).revision);
+    const writeFinal = await postAgent(
+      "tools/apply_batch",
+      {
+        request_id: "w9r2_resumed_write_2",
+        expected_revision: revFinal,
+        reason: "最终确认恢复可写与撤销",
+        operations: [{ op: "add_note", midi: 74, onset_q: "3", duration_q: "1", track_id: "melody" }],
+      },
+      token
+    );
+    expect(writeFinal.body.ok).toBe(true);
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(1);
+    await page.getByTestId("undo-btn").click();
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+    await expect(badge).toHaveText("已暂停");
+
+    // Step C: Recovery alignment encountering 409 AUTH_EPOCH_MISMATCH continues aligning with current window & paused intent
+    let sawBlockedPoll = false;
+    const blockPoll = async (route: import("@playwright/test").Route) => {
+      sawBlockedPoll = true;
+      await route.abort("failed");
+    };
+    const blockHb = async (route: import("@playwright/test").Route) => {
+      await route.abort("failed");
+    };
+    await page.route("**/api/v1/agent/window/poll*", blockPoll);
+    await page.route("**/api/v1/agent/window/heartbeat", blockHb);
+    await expect.poll(() => sawBlockedPoll, { timeout: 12_000 }).toBe(true);
+    await page.waitForTimeout(12_800);
+
+    let injectedMismatch = false;
+    let fakeResumeOnce = false;
+    const injectResumeRoute = async (route: import("@playwright/test").Route) => {
+      if (!fakeResumeOnce) {
+        fakeResumeOnce = true;
+        const upstream = await route.fetch();
+        const jsonBody = (await upstream.json()) as { ok: boolean; data?: Record<string, unknown> };
+        if (jsonBody.ok && jsonBody.data) {
+          jsonBody.data.paused = false;
+        }
+        await route.fulfill({ response: upstream, json: jsonBody });
+        return;
+      }
+      await route.continue();
+    };
+    const injectMismatchRoute = async (route: import("@playwright/test").Route) => {
+      const reqJson = route.request().postDataJSON() as { reason_code?: string; auth_epoch?: number; collab_revision?: string };
+      if (!injectedMismatch && reqJson?.reason_code === "RECOVERY_PAUSE_CONFIRMED") {
+        injectedMismatch = true;
+        const nextRemoteEpoch = Number(reqJson.auth_epoch ?? 10) + 2;
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({
+            api_version: 1,
+            ok: false,
+            error: {
+              code: "AUTH_EPOCH_MISMATCH",
+              message: "simulated newer server epoch during recovery alignment",
+              revision: reqJson.collab_revision ?? "rev_stale",
+              auth_epoch: nextRemoteEpoch,
+              paused: false,
+              allow_source_read: false,
+              collab_revision: "rev_stale",
+              connected: true,
+            },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route("**/api/v1/agent/window/resume", injectResumeRoute);
+    await page.route("**/api/v1/agent/window/auth", injectMismatchRoute);
+    await page.unroute("**/api/v1/agent/window/poll*", blockPoll);
+    await page.unroute("**/api/v1/agent/window/heartbeat", blockHb);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.getByTestId("agent-diag-logs")).toContainText("WINDOW_RECOVERED", { timeout: 6_000 });
+    await expect(badge).toHaveText("已暂停", { timeout: 6_000 });
+    expect(injectedMismatch).toBe(true);
+    await page.unroute("**/api/v1/agent/window/resume", injectResumeRoute);
+    await page.unroute("**/api/v1/agent/window/auth", injectMismatchRoute);
+
+    const ctxAfterStepC = await postAgent("tools/get_context", {}, token);
+    expect(ctxAfterStepC.http).toBe(200);
+    expect(ctxAfterStepC.body.ok).toBe(true);
+    expect((ctxAfterStepC.body.data as { paused: boolean }).paused).toBe(true);
+    const blockedAfterStepC = await postAgent(
+      "tools/apply_batch",
+      {
+        request_id: "w9r2_blocked_step_c",
+        expected_revision: String((ctxAfterStepC.body.data as { revision: string }).revision),
+        reason: "恢复对齐后仍保持暂停",
+        operations: [{ op: "add_note", midi: 74, onset_q: "3", duration_q: "1", track_id: "melody" }],
+      },
+      token
+    );
+    expect(blockedAfterStepC.body.ok).toBe(false);
+    expect((blockedAfterStepC.body.error as { code: string }).code).toBe("COLLAB_PAUSED");
+
+    fs.writeFileSync(
+      path.join(w9r2Dir, "w9-r2-manual-resume-undo.json"),
+      JSON.stringify(
+        {
+          oldRequestEpoch: stepAOldEpoch,
+          orderDelay409: {
+            undoEpoch: undoAckJson.data.auth_epoch,
+            undoPaused: undoAckJson.data.paused,
+            delayedHttp: delayedResumeResp.status(),
+            delayedCode: delayedResumeJson.error?.code,
+            badgeAfterDelayed: "已暂停",
+            getContextHttp: ctxAfterLateReject.http,
+            getContextOk: ctxAfterLateReject.body.ok,
+            getContextPaused: ctxAfterData.paused,
+            blockedWriteCode: (blockedAfterLate.body.error as { code: string }).code,
+            resumedWriteOk: afterResumeWrite.body.ok,
+          },
+          supersededAbort: {
+            oldEpoch: stepBOldEpoch,
+            badgeAfterAbort: "已暂停",
+            getContextOk: ctxAfterAbort.body.ok,
+            getContextPaused: (ctxAfterAbort.body.data as { paused: boolean }).paused,
+            finalResumedWriteOk: writeFinal.body.ok,
+            finalUndoRestoredCount: 0,
+          },
+          recoveryAlignmentEpochAdvance: {
+            injectedMismatch,
+            badgeAfterRecovery: "已暂停",
+            getContextOk: ctxAfterStepC.body.ok,
+            getContextPaused: (ctxAfterStepC.body.data as { paused: boolean }).paused,
+          },
+        },
+        null,
+        2
+      ) + "\n",
+      "utf-8"
+    );
+  } finally {
+    holdMode = "off";
+    releaseDelayedResume();
+    await page.unroute("**/api/v1/agent/window/auth", authRouteHandler).catch(() => {});
+  }
+});

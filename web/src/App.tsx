@@ -16,6 +16,7 @@ import {
   fetchAgentDiagnostics,
   formatAgentBatchSummary,
   inspectScoreSlice,
+  isWindowAuthOutcomeSuperseded,
   openAgentWindowSession,
   pollAgentWindowCommand,
   postAgentWindowAuth,
@@ -591,6 +592,113 @@ export const App: React.FC = () => {
     [appendCollabDiag, syncCollabBinding]
   );
 
+  const dispatchWindowAuthUpdate = useCallback(
+    (params: {
+      windowToken: string;
+      authEpoch: number;
+      patch: {
+        paused?: boolean;
+        allow_source_read?: boolean;
+        slot_label?: string;
+        editable?: boolean;
+        collab_revision?: string;
+        reason_code?: string;
+        reason_note?: string;
+      };
+      onConfirmed?: (data: Record<string, unknown>, latest: AgentWindowSessionInfo) => void;
+      onTransientFailure?: (latest: AgentWindowSessionInfo) => void;
+    }) => {
+      const { windowToken: startedToken, authEpoch: sentEpoch, patch, onConfirmed, onTransientFailure } =
+        params;
+      const isSuperseded = () =>
+        isWindowAuthOutcomeSuperseded({
+          startedWindowToken: startedToken,
+          sentAuthEpoch: sentEpoch,
+          sentPaused: patch.paused,
+          currentSession: collabSessionRef.current,
+          currentAuthEpoch: collabAuthEpochRef.current,
+          currentUserPaused: collabUserPausedRef.current,
+        });
+
+      void postAgentWindowAuth(startedToken, { auth_epoch: sentEpoch, ...patch })
+        .then(({ httpStatus, body }) => {
+          if (isSuperseded()) return;
+          const latest = collabSessionRef.current;
+          if (!latest) return;
+
+          if (httpStatus === 200 && body.ok === true && typeof body.data === "object" && body.data) {
+            const data = body.data as Record<string, unknown>;
+            const confirmedEpoch = Number(data.auth_epoch ?? sentEpoch);
+            collabAuthEpochRef.current = Math.max(collabAuthEpochRef.current, confirmedEpoch);
+            onConfirmed?.(data, latest);
+            return;
+          }
+
+          const errObj = (body.error ?? {}) as Record<string, unknown>;
+          const errCode = String(errObj.code ?? "");
+          if (httpStatus === 409 && errCode === "SESSION_RECOVERY_REQUIRED") {
+            appendCollabDiag(
+              "PAUSE_AWAITING_RECOVERY",
+              `${latest.status} -> recovering`,
+              "权限同步遇到后台挂起态，将在恢复连接后重新确认。"
+            );
+            if (!collabRecoverPromiseRef.current) {
+              void attemptRecoverCollabRef.current?.("AUTH_RECOVERY_REQUIRED");
+            }
+            return;
+          }
+
+          if (httpStatus === 409 && errCode === "AUTH_EPOCH_MISMATCH") {
+            const remoteEpoch = Number(errObj.auth_epoch ?? sentEpoch);
+            collabAuthEpochRef.current = Math.max(collabAuthEpochRef.current, remoteEpoch);
+            collabPausedRef.current = true;
+            appendCollabDiag(
+              "AUTH_EPOCH_DESYNC",
+              `${latest.status} -> recovering`,
+              "检测到服务端存在更新授权代次，正在按当前窗口与最新用户意图重新对齐。"
+            );
+            if (!collabRecoverPromiseRef.current) {
+              void attemptRecoverCollabRef.current?.("AUTH_EPOCH_DESYNC");
+            }
+            return;
+          }
+
+          if (httpStatus === 401) {
+            const errMsg = String(errObj.message ?? "协作连接已失效，请重新配对。");
+            appliedAgentRequestsRef.current.clear();
+            collabSessionRef.current = null;
+            setCollabSession(null);
+            collabPausedRef.current = false;
+            collabUserPausedRef.current = false;
+            setLastCollabDisconnect(
+              classifyAgentDisconnect(String(errObj.reason_code ?? errCode) || "SESSION_CLOSED", errMsg, {
+                slotKey: latest.authorizedSlotKey,
+                slotLabel: latest.authorizedSlotLabel ?? latest.slotLabel,
+                recoverable: false,
+              })
+            );
+            appendCollabDiag(errCode || "SESSION_CLOSED", `${latest.status} -> closed`, errMsg);
+            return;
+          }
+
+          appendCollabDiag(
+            "TRANSIENT_COMM_DROP",
+            `${latest.status} -> paused`,
+            String(errObj.message ?? "授权状态同步请求暂时未获确认。")
+          );
+          onTransientFailure?.(latest);
+        })
+        .catch(() => {
+          if (isSuperseded()) return;
+          const latest = collabSessionRef.current;
+          if (!latest) return;
+          appendCollabDiag("TRANSIENT_COMM_DROP", `${latest.status} -> paused`, "授权状态同步请求暂时未达服务端。");
+          onTransientFailure?.(latest);
+        });
+    },
+    [appendCollabDiag]
+  );
+
   const pauseCollabSession = useCallback(
     (statusNote: string, options?: { reasonCode?: string; markUserPaused?: boolean }) => {
       const curr = collabSessionRef.current;
@@ -616,32 +724,20 @@ export const App: React.FC = () => {
       const effLabel = updated.sourceViewHold
         ? `${updated.authorizedSlotLabel ?? updated.slotLabel}（查看原谱中）`
         : formatSlotDisplayLabel(activeViewRef.current, grp);
-      void postAgentWindowAuth(curr.windowToken, {
-        paused: true,
-        auth_epoch: nextAuthEpoch,
-        slot_label: effLabel,
-        editable: activeViewRef.current !== "source" && Boolean(targetRevisionRef.current),
-        collab_revision: nextBinding.token,
-        reason_code: options?.reasonCode ?? "USER_PAUSED",
-        reason_note: statusNote,
-      })
-        .then(({ httpStatus, body }) => {
-          if (collabSessionRef.current?.windowToken !== curr.windowToken) return;
-          const errCode = String(((body.error ?? {}) as Record<string, unknown>).code ?? "");
-          if (httpStatus === 409 && errCode === "SESSION_RECOVERY_REQUIRED") {
-            appendCollabDiag(
-              "PAUSE_AWAITING_RECOVERY",
-              "paused -> recovering",
-              "撤销/暂停同步遇到挂起态，将在恢复连接后重新确认暂停授权。"
-            );
-            if (!collabRecoverPromiseRef.current) {
-              void attemptRecoverCollabRef.current?.("PAUSE_RECOVERY_REQUIRED");
-            }
-          }
-        })
-        .catch(() => {});
+      dispatchWindowAuthUpdate({
+        windowToken: curr.windowToken,
+        authEpoch: nextAuthEpoch,
+        patch: {
+          paused: true,
+          slot_label: effLabel,
+          editable: activeViewRef.current !== "source" && Boolean(targetRevisionRef.current),
+          collab_revision: nextBinding.token,
+          reason_code: options?.reasonCode ?? "USER_PAUSED",
+          reason_note: statusNote,
+        },
+      });
     },
-    [appendCollabDiag, syncCollabBinding]
+    [appendCollabDiag, dispatchWindowAuthUpdate, syncCollabBinding]
   );
 
   const attemptRecoverCollabSession = useCallback(
@@ -789,7 +885,7 @@ export const App: React.FC = () => {
 
           // Reconcile server state with latest local pause intent, auth_epoch, and collab_revision
           let converged = false;
-          for (let round = 0; round < 4; round += 1) {
+          for (let round = 0; round < 6; round += 1) {
             latestSess = isSameAuthorizedContext();
             if (!latestSess) {
               return false;
@@ -881,6 +977,20 @@ export const App: React.FC = () => {
             }
 
             if (authRes.httpStatus === 409) {
+              const errObj = (authRes.body.error ?? {}) as Record<string, unknown>;
+              const errCode = String(errObj.code ?? "");
+              if (errCode === "AUTH_EPOCH_MISMATCH") {
+                const remoteEpoch = Number(errObj.auth_epoch ?? serverEpoch);
+                if (Number.isFinite(remoteEpoch)) {
+                  serverEpoch = Math.max(serverEpoch, remoteEpoch);
+                  collabAuthEpochRef.current = Math.max(collabAuthEpochRef.current, serverEpoch);
+                }
+                if (typeof errObj.paused === "boolean") serverPaused = errObj.paused;
+                if (typeof errObj.allow_source_read === "boolean") serverAllowSource = errObj.allow_source_read;
+                if (typeof errObj.collab_revision === "string") serverRev = errObj.collab_revision;
+                if (typeof errObj.connected === "boolean") serverConnected = errObj.connected;
+                continue;
+              }
               const retryMsg = "恢复后同步暂停/授权状态时连接再次挂起，请点击「立即恢复连接」重试。";
               collabPausedRef.current = true;
               const pausedRetry: AgentWindowSessionInfo = {
@@ -1491,15 +1601,18 @@ export const App: React.FC = () => {
           `${currC.status} -> paused(source)`,
           "同工程临时查看原谱，保留连接并暂停写入。"
         );
-        void postAgentWindowAuth(currC.windowToken, {
-          paused: true,
-          editable: false,
-          slot_label: heldInfo.slotLabel,
-          auth_epoch: nextAuthEpoch,
-          collab_revision: heldBinding.token,
-          reason_code: "VIEW_SWITCHED_TO_SOURCE_HOLD",
-          reason_note: "同工程查看只读原谱，暂停 AI 写入。",
-        }).catch(() => {});
+        dispatchWindowAuthUpdate({
+          windowToken: currC.windowToken,
+          authEpoch: nextAuthEpoch,
+          patch: {
+            paused: true,
+            editable: false,
+            slot_label: heldInfo.slotLabel,
+            collab_revision: heldBinding.token,
+            reason_code: "VIEW_SWITCHED_TO_SOURCE_HOLD",
+            reason_note: "同工程查看只读原谱，暂停 AI 写入。",
+          },
+        });
       } else if (returningFromSourceHold && collabSessionRef.current) {
         const currC = collabSessionRef.current;
         const nextAuthEpoch = collabAuthEpochRef.current + 1;
@@ -1539,15 +1652,18 @@ export const App: React.FC = () => {
           `paused(source) -> ${restoredStatus}`,
           restoredInfo.statusNote ?? "返回原授权目标。"
         );
-        void postAgentWindowAuth(currC.windowToken, {
-          paused: restoredPreSourcePaused,
-          editable: nextSlot !== "source" && Boolean(nextRev),
-          slot_label: authLabel,
-          auth_epoch: nextAuthEpoch,
-          collab_revision: restoredBinding.token,
-          reason_code: "VIEW_RETURNED_FROM_SOURCE",
-          reason_note: restoredInfo.statusNote ?? "切回原授权目标。",
-        }).catch(() => {});
+        dispatchWindowAuthUpdate({
+          windowToken: currC.windowToken,
+          authEpoch: nextAuthEpoch,
+          patch: {
+            paused: restoredPreSourcePaused,
+            editable: nextSlot !== "source" && Boolean(nextRev),
+            slot_label: authLabel,
+            collab_revision: restoredBinding.token,
+            reason_code: "VIEW_RETURNED_FROM_SOURCE",
+            reason_note: restoredInfo.statusNote ?? "切回原授权目标。",
+          },
+        });
       } else {
         syncCollabBinding();
       }
@@ -2056,7 +2172,11 @@ export const App: React.FC = () => {
     (
       nextSession: EditorSession,
       nextSelectedIds?: string[],
-      options?: { precomputedCollabBinding?: CollabRevisionBinding; keepAgentFocus?: boolean }
+      options?: {
+        precomputedCollabBinding?: CollabRevisionBinding;
+        keepAgentFocus?: boolean;
+        skipCollabHeartbeat?: boolean;
+      }
     ) => {
       const present = nextSession.present;
       if (!present) return;
@@ -2070,8 +2190,10 @@ export const App: React.FC = () => {
       setEditorSession(nextSession);
       syncCollabBinding(
         options?.precomputedCollabBinding
-          ? { precomputed: options.precomputedCollabBinding }
-          : undefined
+          ? { precomputed: options.precomputedCollabBinding, skipHeartbeat: options?.skipCollabHeartbeat }
+          : options?.skipCollabHeartbeat
+            ? { skipHeartbeat: true }
+            : undefined
       );
 
       // Keep corresponding W3 slot / custom draft synchronized in memory
@@ -3059,7 +3181,8 @@ export const App: React.FC = () => {
     const remainingIds = new Set(res.session.present.score.events.map((e) => e.id));
     syncSessionCommit(
       res.session,
-      selectedIds.filter((id) => remainingIds.has(id))
+      selectedIds.filter((id) => remainingIds.has(id)),
+      { skipCollabHeartbeat: Boolean(collabSessionRef.current) }
     );
     if (collabSessionRef.current) {
       pauseCollabSession("已因人工撤销自动暂停 AI 写入；如需继续请点击「恢复写入」。", {
@@ -3607,72 +3730,41 @@ export const App: React.FC = () => {
     };
     collabSessionRef.current = syncing;
     setCollabSession(syncing);
-    void postAgentWindowAuth(startedToken, {
-      paused: false,
-      auth_epoch: nextAuthEpoch,
-      slot_label: effLabel,
-      editable: activeViewRef.current !== "source" && Boolean(targetRevisionRef.current),
-      collab_revision: nextBinding.token,
-      reason_code: "USER_RESUMED",
-      reason_note: "用户手动恢复 AI 写入。",
-    })
-      .then(({ httpStatus, body }) => {
-        const latest = collabSessionRef.current;
-        if (!latest || latest.windowToken !== startedToken) return;
-        if (httpStatus === 200 && body.ok === true && typeof body.data === "object" && body.data) {
-          if (collabAuthEpochRef.current !== nextAuthEpoch || collabUserPausedRef.current || latest.sourceViewHold) {
-            return;
-          }
-          const data = body.data as Record<string, unknown>;
-          const confirmedPaused = Boolean(data.paused);
-          const confirmedConnected = Boolean(data.connected);
-          const confirmedEpoch = Number(data.auth_epoch ?? nextAuthEpoch);
-          collabAuthEpochRef.current = Math.max(collabAuthEpochRef.current, confirmedEpoch);
-          collabPausedRef.current = confirmedPaused;
-          const nextStatus: AgentWindowSessionInfo["status"] = confirmedPaused
-            ? "paused"
-            : confirmedConnected
-              ? "connected"
-              : "pairing";
-          const confirmed: AgentWindowSessionInfo = {
-            ...latest,
-            status: nextStatus,
-            authEpoch: collabAuthEpochRef.current,
-            userPaused: collabUserPausedRef.current,
-            preSourceUserPaused: false,
-            statusNote: confirmedPaused
-              ? "AI 写入保持暂停。"
-              : "已恢复 AI 写入（请让 AI 先读取最新协作版本）。",
-          };
-          collabSessionRef.current = confirmed;
-          setCollabSession(confirmed);
-          appendCollabDiag("USER_RESUMED", `paused -> ${nextStatus}`, "用户手动恢复 AI 写入权限。");
-          return;
-        }
-        const errObj = (body.error ?? {}) as Record<string, unknown>;
-        const errCode = String(errObj.code ?? "");
-        if (httpStatus === 409 && errCode === "SESSION_RECOVERY_REQUIRED") {
-          void attemptRecoverCollabRef.current?.("USER_RESUME_RECOVERY_REQUIRED");
-          return;
-        }
-        const errMsg = String(errObj.message ?? "协作连接已失效，请重新配对。");
-        appliedAgentRequestsRef.current.clear();
-        collabSessionRef.current = null;
-        setCollabSession(null);
-        collabPausedRef.current = false;
-        collabUserPausedRef.current = false;
-        setLastCollabDisconnect(
-          classifyAgentDisconnect(String(errObj.reason_code ?? errCode) || "SESSION_CLOSED", errMsg, {
-            slotKey: latest.authorizedSlotKey,
-            slotLabel: latest.authorizedSlotLabel ?? latest.slotLabel,
-            recoverable: false,
-          })
-        );
-        appendCollabDiag(errCode || "SESSION_CLOSED", "paused -> closed", errMsg);
-      })
-      .catch(() => {
-        const latest = collabSessionRef.current;
-        if (!latest || latest.windowToken !== startedToken) return;
+    dispatchWindowAuthUpdate({
+      windowToken: startedToken,
+      authEpoch: nextAuthEpoch,
+      patch: {
+        paused: false,
+        slot_label: effLabel,
+        editable: activeViewRef.current !== "source" && Boolean(targetRevisionRef.current),
+        collab_revision: nextBinding.token,
+        reason_code: "USER_RESUMED",
+        reason_note: "用户手动恢复 AI 写入。",
+      },
+      onConfirmed: (data, latest) => {
+        const confirmedPaused = Boolean(data.paused);
+        const confirmedConnected = Boolean(data.connected);
+        collabPausedRef.current = confirmedPaused;
+        const nextStatus: AgentWindowSessionInfo["status"] = confirmedPaused
+          ? "paused"
+          : confirmedConnected
+            ? "connected"
+            : "pairing";
+        const confirmed: AgentWindowSessionInfo = {
+          ...latest,
+          status: nextStatus,
+          authEpoch: collabAuthEpochRef.current,
+          userPaused: collabUserPausedRef.current,
+          preSourceUserPaused: false,
+          statusNote: confirmedPaused
+            ? "AI 写入保持暂停。"
+            : "已恢复 AI 写入（请让 AI 先读取最新协作版本）。",
+        };
+        collabSessionRef.current = confirmed;
+        setCollabSession(confirmed);
+        appendCollabDiag("USER_RESUMED", `paused -> ${nextStatus}`, "用户手动恢复 AI 写入权限。");
+      },
+      onTransientFailure: (latest) => {
         collabPausedRef.current = true;
         const pausedBack: AgentWindowSessionInfo = {
           ...latest,
@@ -3681,8 +3773,9 @@ export const App: React.FC = () => {
         };
         collabSessionRef.current = pausedBack;
         setCollabSession(pausedBack);
-      });
-  }, [appendCollabDiag, syncCollabBinding]);
+      },
+    });
+  }, [appendCollabDiag, dispatchWindowAuthUpdate, syncCollabBinding]);
 
   const handleChangeAllowSourceRead = useCallback(
     (allow: boolean) => {
@@ -3692,7 +3785,7 @@ export const App: React.FC = () => {
       if (!curr) return;
       const nextAuthEpoch = collabAuthEpochRef.current + 1;
       collabAuthEpochRef.current = nextAuthEpoch;
-      const nextBinding = syncCollabBinding({ authEpoch: nextAuthEpoch });
+      const nextBinding = syncCollabBinding({ authEpoch: nextAuthEpoch, skipHeartbeat: true });
       const updated: AgentWindowSessionInfo = {
         ...curr,
         allowSourceRead: allow,
@@ -3701,13 +3794,16 @@ export const App: React.FC = () => {
       };
       collabSessionRef.current = updated;
       setCollabSession(updated);
-      void postAgentWindowAuth(curr.windowToken, {
-        allow_source_read: allow,
-        auth_epoch: nextAuthEpoch,
-        collab_revision: nextBinding.token,
-      }).catch(() => {});
+      dispatchWindowAuthUpdate({
+        windowToken: curr.windowToken,
+        authEpoch: nextAuthEpoch,
+        patch: {
+          allow_source_read: allow,
+          collab_revision: nextBinding.token,
+        },
+      });
     },
-    [syncCollabBinding]
+    [dispatchWindowAuthUpdate, syncCollabBinding]
   );
 
   const handleLocateAgentActivity = useCallback(
@@ -4291,6 +4387,56 @@ export const App: React.FC = () => {
       ac.abort();
     };
 
+    const syncSessionPresence = (data: Record<string, unknown>) => {
+      const backendConnected = typeof data.connected === "boolean" ? data.connected : undefined;
+      const backendPaused = typeof data.paused === "boolean" ? data.paused : undefined;
+      const bootId = typeof data.server_boot_id === "string" ? data.server_boot_id : null;
+      const incomingEpoch =
+        typeof data.auth_epoch === "number" && Number.isFinite(data.auth_epoch)
+          ? Math.trunc(data.auth_epoch)
+          : null;
+      setCollabSession((prev) => {
+        if (!prev || prev.windowToken !== activeCollabWindowToken) return prev;
+        if (prev.recovering) return prev;
+        if (incomingEpoch !== null && incomingEpoch < collabAuthEpochRef.current) {
+          return prev;
+        }
+        const effectiveConnected = backendConnected ?? prev.status !== "pairing";
+        const effectivePaused = backendPaused ?? (prev.status === "paused" || collabUserPausedRef.current);
+        if (collabUserPausedRef.current && !effectivePaused) {
+          return prev;
+        }
+        const targetStatus: AgentWindowSessionInfo["status"] = effectivePaused
+          ? "paused"
+          : effectiveConnected
+            ? "connected"
+            : "pairing";
+        if (
+          prev.status === targetStatus &&
+          (!effectiveConnected || prev.pairCode === null) &&
+          (!bootId || prev.serverBootId === bootId)
+        ) {
+          return prev;
+        }
+        const nextInfo: AgentWindowSessionInfo = {
+          ...prev,
+          status: targetStatus,
+          pairCode: effectiveConnected ? null : prev.pairCode,
+          pairExpiresAtMs: effectiveConnected ? null : prev.pairExpiresAtMs,
+          ...(bootId ? { serverBootId: bootId } : {}),
+          statusNote:
+            prev.status === "pairing" && effectiveConnected
+              ? "外部本机 agent 已配对并连接当前授权版本。"
+              : prev.statusNote,
+        };
+        collabSessionRef.current = nextInfo;
+        if (prev.status === "pairing" && effectiveConnected) {
+          appendCollabDiag("AGENT_PAIRED", "pairing -> connected", "外部 AI 客户端已完成配对连接。");
+        }
+        return nextInfo;
+      });
+    };
+
     // Periodic heartbeat keeps session alive even while a poll or result POST is slow, without delaying poll expiry.
     const heartbeatTimer = window.setInterval(() => {
       if (disposed) return;
@@ -4324,6 +4470,8 @@ export const App: React.FC = () => {
             return;
           }
           lastBridgeContactWallMsRef.current = Date.now();
+          const data = (body.data ?? {}) as Record<string, unknown>;
+          syncSessionPresence(data);
         })
         .catch(() => {
           if (disposed) return;
@@ -4366,40 +4514,7 @@ export const App: React.FC = () => {
 
           lastBridgeContactWallMsRef.current = Date.now();
           const data = (body.data ?? {}) as Record<string, unknown>;
-          const backendConnected = Boolean(data.connected);
-          const backendPaused = Boolean(data.paused);
-          const bootId = typeof data.server_boot_id === "string" ? data.server_boot_id : null;
-          setCollabSession((prev) => {
-            if (!prev || prev.windowToken !== activeCollabWindowToken) return prev;
-            const targetStatus: AgentWindowSessionInfo["status"] = backendPaused
-              ? "paused"
-              : backendConnected
-                ? "connected"
-                : "pairing";
-            if (
-              prev.status === targetStatus &&
-              (!backendConnected || prev.pairCode === null) &&
-              (!bootId || prev.serverBootId === bootId)
-            ) {
-              return prev;
-            }
-            const nextInfo: AgentWindowSessionInfo = {
-              ...prev,
-              status: targetStatus,
-              pairCode: backendConnected ? null : prev.pairCode,
-              pairExpiresAtMs: backendConnected ? null : prev.pairExpiresAtMs,
-              ...(bootId ? { serverBootId: bootId } : {}),
-              statusNote:
-                prev.status === "pairing" && backendConnected
-                  ? "外部本机 agent 已配对并连接当前授权版本。"
-                  : prev.statusNote,
-            };
-            collabSessionRef.current = nextInfo;
-            if (prev.status === "pairing" && backendConnected) {
-              appendCollabDiag("AGENT_PAIRED", "pairing -> connected", "外部 AI 客户端已完成配对连接。");
-            }
-            return nextInfo;
-          });
+          syncSessionPresence(data);
 
           const cmds = Array.isArray(data.commands) ? (data.commands as PolledAgentCommand[]) : [];
           for (const cmd of cmds) {

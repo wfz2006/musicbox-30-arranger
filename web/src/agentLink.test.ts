@@ -6,6 +6,8 @@ import {
   classifyAgentDisconnect,
   formatAgentBatchSummary,
   inspectScoreSlice,
+  isWindowAuthOutcomeSuperseded,
+  type AgentWindowSessionInfo,
 } from "./agentLink";
 import { createRevisionState, formatFraction, newScore, normalizeFraction, type ProfileWire, type ScoreWire } from "./score";
 
@@ -305,5 +307,66 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     expect(classifyAgentDisconnect("VIEW_SWITCHED").category).toBe("score_or_view_switched");
     expect(classifyAgentDisconnect("USER_DISCONNECTED").category).toBe("user_disconnected");
     expect(classifyAgentDisconnect("PROCESS_RESTARTED").category).toBe("process_restarted");
+  });
+
+  it("detects superseded window auth outcomes across epoch advance, user pause, source-hold, and session swap", () => {
+    const baseSess: AgentWindowSessionInfo = {
+      windowId: "win_1",
+      windowToken: "tok_1",
+      pairCode: null,
+      pairExpiresAtMs: null,
+      status: "paused",
+      allowSourceRead: false,
+      authEpoch: 7,
+      slotLabel: "盒谱编辑",
+      statusNote: null,
+    };
+
+    expect(
+      isWindowAuthOutcomeSuperseded({
+        startedWindowToken: "tok_1",
+        sentAuthEpoch: 7,
+        sentPaused: false,
+        currentSession: baseSess,
+        currentAuthEpoch: 7,
+        currentUserPaused: false,
+      })
+    ).toBe(false);
+
+    // Undo / newer local pause bumped authEpoch to 8 -> older epoch 7 (200 / 409 / network error) is superseded
+    expect(
+      isWindowAuthOutcomeSuperseded({
+        startedWindowToken: "tok_1",
+        sentAuthEpoch: 7,
+        sentPaused: false,
+        currentSession: { ...baseSess, authEpoch: 8, userPaused: true },
+        currentAuthEpoch: 8,
+        currentUserPaused: true,
+      })
+    ).toBe(true);
+
+    // Defensive check even before epoch change if user paused or viewing source while unpause request was in flight
+    expect(
+      isWindowAuthOutcomeSuperseded({
+        startedWindowToken: "tok_1",
+        sentAuthEpoch: 7,
+        sentPaused: false,
+        currentSession: { ...baseSess, sourceViewHold: true },
+        currentAuthEpoch: 7,
+        currentUserPaused: false,
+      })
+    ).toBe(true);
+
+    // Different window session token -> superseded
+    expect(
+      isWindowAuthOutcomeSuperseded({
+        startedWindowToken: "tok_1",
+        sentAuthEpoch: 7,
+        sentPaused: false,
+        currentSession: { ...baseSess, windowToken: "tok_2" },
+        currentAuthEpoch: 7,
+        currentUserPaused: false,
+      })
+    ).toBe(true);
   });
 });
