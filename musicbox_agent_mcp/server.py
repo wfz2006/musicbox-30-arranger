@@ -73,7 +73,7 @@ class AssignTrackOp(BaseModel):
 
     op: Literal["assign_track"]
     note_id: str = Field(min_length=1, description="要变更试听音轨归属的已有音符 ID。")
-    track_id: str = Field(min_length=1, description="目标试听音轨 ID（如 'melody'、'accompaniment'）。")
+    track_id: str = Field(min_length=1, description="目标编辑轨 ID（从当前工作台获取，支持自定义轨）。")
 
 
 class AppendMeasuresOp(BaseModel):

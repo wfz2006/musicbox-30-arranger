@@ -113,14 +113,22 @@ export const RuleAndExportPanel: React.FC<RuleAndExportPanelProps> = ({
       </section>
 
       <section className="panel-card">
-        <h2>双格式导出与回读</h2>
+        <h2>导出与回读</h2>
         <p className="muted-copy track-export-note">
-          导出包含全部音轨（完整 30 音机芯谱）；分轨音色、音量、静音与独听仅保存在工程中用于试听。
+          编曲 MIDI 保留编辑轨。三个出口均按全部音符校验机芯规则。
         </p>
         {!targetRevision ? (
           <p className="muted-copy">导出与 MIDI / MusicXML 回读状态分别独立显示。</p>
         ) : (
           <div className="readback-cards">
+            <div className={`readback-box status-${targetRevision.readback.arrangement_midi.status}`}
+              data-testid="arrangement-midi-readback-status" data-status={targetRevision.readback.arrangement_midi.status}>
+              <div className="readback-title"><strong>编曲 MIDI (.mid)</strong> · {targetRevision.readback.arrangement_midi.status}</div>
+              {targetRevision.readback.arrangement_midi.message && <div className="readback-msg">{targetRevision.readback.arrangement_midi.message}</div>}
+              {targetRevision.readback.arrangement_midi.issues?.map((issue, i) => (
+                <button type="button" key={i} className="issue-card" onClick={() => onJumpToIssue(issue)}>{issue.code}: {issue.message}</button>
+              ))}
+            </div>
             <div
               className={`readback-box status-${targetRevision.readback.midi.status}`}
               data-testid="midi-readback-status"

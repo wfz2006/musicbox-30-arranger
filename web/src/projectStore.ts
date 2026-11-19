@@ -1,6 +1,7 @@
 import { normalizeEditorTracks, stripEditorTracks } from "./editorTracks";
 import { clampVolume, normalizeAuditionTimbre, type AuditionTimbre } from "./playback";
 import { cmpFraction, parseFraction, type ScoreWire } from "./score";
+import { sanitizeVoiceDraft, type VoiceDraft } from "./voiceRoles";
 
 export interface PreviewSettingsV1 {
   timbre: AuditionTimbre;
@@ -70,6 +71,7 @@ export interface ProjectV1 {
   active_variant_key?: ProjectVariantKey | null;
   custom_draft?: ScoreWire | null;
   quantized_source?: ProjectQuantizedSourceV1 | null;
+  source_roles_v1?: VoiceDraft;
 }
 
 export interface ProjectStorageAdapter {
@@ -391,6 +393,7 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
         ? null
         : undefined;
 
+  const sourceRoles = sanitizeVoiceDraft(obj.source_roles_v1, source?.score ?? null);
   return {
     schema_version: 1,
     project_id:
@@ -424,6 +427,7 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
     ...(activeVariantKey !== undefined ? { active_variant_key: activeVariantKey } : {}),
     ...(customDraft !== undefined ? { custom_draft: customDraft } : {}),
     ...(quantizedSource !== undefined ? { quantized_source: quantizedSource } : {}),
+    ...(sourceRoles ? { source_roles_v1: sourceRoles } : {}),
   };
 }
 
@@ -444,6 +448,7 @@ export function buildProjectSnapshot(params: {
   activeVariantKey?: ProjectVariantKey | null;
   customDraft?: ScoreWire | null;
   quantizedSource?: ProjectQuantizedSourceV1 | null;
+  sourceRoles?: VoiceDraft | null;
 }): ProjectV1 {
   const isManual = params.mode === "manual";
   return validateAndSanitizeProject({
@@ -471,6 +476,7 @@ export function buildProjectSnapshot(params: {
       : {}),
     ...(params.customDraft && !isManual ? { custom_draft: params.customDraft } : {}),
     ...(params.quantizedSource && !isManual ? { quantized_source: params.quantizedSource } : {}),
+    ...(params.sourceRoles && !isManual ? { source_roles_v1: params.sourceRoles } : {}),
   });
 }
 

@@ -62,6 +62,8 @@ export interface WorkbenchPianoRollProps {
   score: ScoreWire;
   allowedPitches: readonly number[];
   readOnly: boolean;
+  sourceVoiceRoles?: ReadonlyMap<string, VoiceRole>;
+  sourceVoiceLocks?: VoiceDraft["overrides"];
   selectedId: string | null;
   selectedIds?: readonly string[];
   issues: readonly IssueWire[];
@@ -128,6 +130,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   score,
   allowedPitches,
   readOnly,
+  sourceVoiceRoles,
+  sourceVoiceLocks,
   selectedId,
   selectedIds,
   issues,
@@ -996,7 +1000,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
               maxPitch={maxPitch}
               minLength={1 / 64}
               mode="select"
-              disabled={readOnly}
+              disabled={readOnly && !sourceVoiceRoles}
               selection={selection}
               onSelectionChange={(sel) => {
                 const nextIds = sel.map(String);
@@ -1389,7 +1393,10 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                           ? " · 规则错误"
                           : "";
                     const trackSuffix = noteTrackName ? ` · 轨 ${noteTrackName}` : "";
-                    const fullTitle = `${pitchLabel} · 起音 ${wire?.onset_q ?? formatBeatDecimal(note.start)}q · 时值 ${wire?.duration_q ?? formatBeatDecimal(note.length)}q · 力度 ${effVelocity}${trackSuffix}${statusSuffix}`;
+                    const voiceRole = sourceVoiceRoles?.get(idStr);
+                    const voiceLocked = Boolean(sourceVoiceLocks?.[idStr]?.locked);
+                    const sourceVoiceLabel = voiceRole ? ` · ${VOICE_LABELS[voiceRole]}${voiceLocked ? "（锁定）" : ""}` : "";
+                    const fullTitle = `${pitchLabel} · 起音 ${wire?.onset_q ?? formatBeatDecimal(note.start)}q · 时值 ${wire?.duration_q ?? formatBeatDecimal(note.length)}q · 力度 ${effVelocity}${trackSuffix}${sourceVoiceLabel}${statusSuffix}`;
                     return (
                       <PianoRoll.Note
                         key={idStr}
@@ -1411,6 +1418,8 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         data-has-issue={hasAnyIssue ? "true" : "false"}
                         data-hint-codes={liveCodes ? Array.from(liveCodes).join(",") : ""}
                         data-role={wire?.role ?? "source"}
+                        data-voice-role={voiceRole}
+                        data-voice-locked={voiceRole ? String(voiceLocked) : undefined}
                         className={[
                           "roll-note",
                           roleClass,
@@ -1610,3 +1619,4 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
 export function createPlayheadSource(): WritableSource<number> {
   return createSource(0);
 }
+import { VOICE_LABELS, type VoiceDraft, type VoiceRole } from "./voiceRoles";

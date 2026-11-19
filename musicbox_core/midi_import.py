@@ -429,7 +429,7 @@ def load_midi(path: Path | str) -> ScoreIR:
         if ti in multi_channel_tracks or not track_names.get(ti):
             part_names[pid] = f"{tname} · Ch {ch + 1}"
         else:
-            part_names[pid] = f"{tname} (Ch {ch + 1})"
+            part_names[pid] = tname
 
     note_counter_by_part_bar: Counter[tuple[str, int]] = Counter()
     pitched_notes.sort(key=lambda n: (n["onset_q"], n["track_index"], n["channel"], n["midi"]))

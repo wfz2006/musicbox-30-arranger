@@ -2,7 +2,8 @@
 param(
     [switch]$SkipNpmCi,
     [switch]$SkipWebBuild,
-    [switch]$SkipZip
+    [switch]$SkipZip,
+    [string]$StagingRoot
 )
 
 Set-StrictMode -Version Latest
@@ -24,6 +25,12 @@ $Version = $Version.Trim()
 $BuildRoot = Join-Path $RepoRoot "build\desktop"
 $WorkDir = Join-Path $BuildRoot "pyinstaller-work"
 $DistDesktopDir = Join-Path $RepoRoot "dist\desktop"
+if ($StagingRoot) {
+    if (Test-Path -LiteralPath $StagingRoot) { throw "StagingRoot must be a new directory: $StagingRoot" }
+    $BuildRoot = Join-Path $StagingRoot "build"
+    $WorkDir = Join-Path $BuildRoot "pyinstaller-work"
+    $DistDesktopDir = Join-Path $StagingRoot "dist"
+}
 $AppDir = Join-Path $DistDesktopDir "MusicBoxWorkbench"
 $ZipName = "MusicBoxWorkbench-$Version-win-x64.zip"
 $ZipPath = Join-Path $DistDesktopDir $ZipName

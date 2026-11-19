@@ -25,6 +25,16 @@ const ALLOWED_30 = [
 ];
 
 describe("manual composition editor commands & undo/redo history", () => {
+  it("materializes the legacy imported track map on first write", () => {
+    const score = newScore();
+    score.metadata = { source_format: "midi" };
+    score.parts = ["T1_C0", "T2_C1", "T3_C2"];
+    score.part_names = { T1_C0: "Lead", T2_C1: "Bass", T3_C2: "Counter" };
+    score.events = score.parts.map((part, i) => ({ id: `src_${i}`, midi: 72 + i, onset_q: "0", duration_q: "1", role: "source", source_refs: [], part, staff: "1", voice: "1" }));
+    const next = insertNoteOnScore(score, { midi: 67, onsetQ: parseFraction("1"), durationQ: parseFraction("1"), activeTrackId: "import_3" })!;
+    expect(next.score.editor_tracks_v1?.tracks.map((t) => t.name)).toEqual(["Lead", "Bass", "Counter"]);
+    expect(next.score.editor_tracks_v1?.note_tracks).toMatchObject({ src_0: "import_1", src_1: "import_2", src_2: "import_3", [next.event.id]: "import_3" });
+  });
   it("inserts notes, rejects unavailable pitches, and expands full measures on paste/move past bar end", () => {
     const blank = newScore();
     // Disallowed pitch MIDI 54 (F#3) must not be inserted

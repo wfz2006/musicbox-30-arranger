@@ -17,6 +17,7 @@ from musicbox_web.service import (
     MAX_UPLOAD_BYTES,
     PayloadTooLargeError,
     ServiceError,
+    analyze_wire_voices,
     arrange_wire_score,
     export_wire_revision,
     get_profile,
@@ -35,6 +36,11 @@ class ArrangeRequest(BaseModel):
 class RevisionScoreRequest(BaseModel):
     revision_id: str
     score: dict[str, Any]
+
+
+class ExportRequest(RevisionScoreRequest):
+    layout: str | None = None
+    track_layout: dict[str, Any] | None = None
 
 
 def create_app(
@@ -99,16 +105,22 @@ def create_app(
     async def api_arrange(payload: ArrangeRequest) -> dict[str, Any]:
         return arrange_wire_score(payload.source, payload.options)
 
+    @app.post("/api/v1/analyze-voices")
+    async def api_analyze_voices(payload: ArrangeRequest) -> dict[str, Any]:
+        return analyze_wire_voices(payload.source, payload.options)
+
     @app.post("/api/v1/validate")
     async def api_validate(payload: RevisionScoreRequest) -> dict[str, Any]:
         return validate_wire_revision(payload.revision_id, payload.score)
 
     @app.post("/api/v1/export/{file_format}")
-    async def api_export(file_format: str, payload: RevisionScoreRequest) -> Response:
+    async def api_export(file_format: str, payload: ExportRequest) -> Response:
         file_bytes, media_type, report = export_wire_revision(
             payload.revision_id,
             payload.score,
             file_format,
+            layout=payload.layout,
+            track_layout=payload.track_layout,
         )
         fmt_lower = file_format.strip().lower()
         ext = ".mid" if fmt_lower == "midi" else ".musicxml"
@@ -119,7 +131,7 @@ def create_app(
             headers={
                 "X-Revision-Id": payload.revision_id,
                 "X-Readback-Status": str(report.get("status", "pass")),
-                "Content-Disposition": f'attachment; filename="musicbox_{safe_rev}{ext}"',
+                "Content-Disposition": f'attachment; filename="musicbox_{safe_rev}{"_tracks" if payload.layout == "arrangement" else ""}{ext}"',
                 "Cache-Control": "no-store",
             },
         )

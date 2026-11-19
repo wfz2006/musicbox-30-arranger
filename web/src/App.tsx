@@ -35,6 +35,7 @@ import {
 import { AgentCollaborationPanel } from "./AgentCollaborationPanel";
 import {
   ApiError,
+  analyzeVoiceRoles,
   arrangeScoreRequest,
   exportRevision,
   fetchProfile,
@@ -42,7 +43,9 @@ import {
   reportDesktopDraftState,
   saveClientFile,
   validateRevision,
+  type ArrangeRequestOptions,
 } from "./api";
+import { effectiveVoiceAssignments, isVoiceRole, sanitizeVoiceDraft, VOICE_LABELS, type SourceAuditionScope, type VoiceDraft, type VoiceRole } from "./voiceRoles";
 import {
   buildUnverifiedDraftFromSource,
   createRuntimeGroupFromArrangeResponse,
@@ -79,14 +82,18 @@ import {
 import {
   addTrackOnScore,
   buildAuditionMix,
+  buildImportedEditorTracks,
   deleteTrackOnScore,
+  getImportedTrackGroups,
   getNormalizedTracksForScore,
   getTrackNoteCounts,
   MELODY_TRACK_ID,
+  MAX_EDITOR_TRACKS,
   moveNotesToTrackOnScore,
   renameTrackOnScore,
   resolveNoteTrackIdFromNormalized,
   resolveValidActiveTrackId,
+  trackExportSignature,
   updateTrackSettingsOnScore,
   type EditorTrack,
 } from "./editorTracks";
@@ -310,7 +317,15 @@ export const App: React.FC = () => {
   const [draftConflictBackupSaved, setDraftConflictBackupSaved] = useState<boolean>(false);
 
   const [activeTrackId, setActiveTrackId] = useState<string>(MELODY_TRACK_ID);
-  const [sourceAuditionScope, setSourceAuditionScope] = useState<"all" | "selected">("all");
+  const [sourceAuditionScope, setSourceAuditionScope] = useState<SourceAuditionScope>("all");
+  const [importTrackSelection, setImportTrackSelection] = useState<string[] | null>(null);
+  const [voiceDraft, setVoiceDraft] = useState<VoiceDraft | null>(null);
+  const voiceDraftRef = useRef<VoiceDraft | null>(null);
+  const [voiceAnalyzing, setVoiceAnalyzing] = useState(false);
+  const voiceRequestSeq = useRef(0);
+  const voiceEditSeq = useRef(0);
+  const voiceHistory = useRef<{ past: VoiceDraft[]; future: VoiceDraft[] }>({ past: [], future: [] });
+  const currentVoiceRoles = useMemo(() => voiceDraft ? new Map(effectiveVoiceAssignments(voiceDraft).map((a) => [a.event_id, a.role])) : undefined, [voiceDraft]);
 
   const [arrangeStatusMsg, setArrangeStatusMsg] = useState<string | null>(null);
   const [arrangeSelection, setArrangeSelection] = useState<{
@@ -438,7 +453,7 @@ export const App: React.FC = () => {
   melodySelectionRef.current = { part: melodyPart, staff: melodyStaff, voice: melodyVoice };
   const activeTrackIdRef = useRef<string>(activeTrackId);
   activeTrackIdRef.current = activeTrackId;
-  const sourceAuditionScopeRef = useRef<"all" | "selected">(sourceAuditionScope);
+  const sourceAuditionScopeRef = useRef<SourceAuditionScope>(sourceAuditionScope);
   sourceAuditionScopeRef.current = sourceAuditionScope;
   const ownershipRef = useRef<WorkspaceOwnership>(createInitialOwnership());
   const selectedIdsRef = useRef<string[]>(selectedIds);
@@ -1146,6 +1161,16 @@ export const App: React.FC = () => {
   }, []);
 
   const updateSourceScore = useCallback((next: ScoreWire | null) => {
+    if (sourceScoreRef.current !== next) {
+      voiceRequestSeq.current += 1;
+      voiceEditSeq.current += 1;
+      voiceDraftRef.current = null;
+      voiceHistory.current = { past: [], future: [] };
+      setVoiceDraft(null);
+      setVoiceAnalyzing(false);
+      sourceAuditionScopeRef.current = "all";
+      setSourceAuditionScope("all");
+    }
     sourceScoreRef.current = next;
     setSourceScore(next);
   }, []);
@@ -1260,7 +1285,8 @@ export const App: React.FC = () => {
       grp?.sessions.sparse?.present?.score ??
       grp?.sessions.flowing?.present?.score ??
       null;
-    const scoreToSave = activeRev?.score ?? fallbackGroupScore ?? sourceScoreRef.current;
+    const boxDraft = projectMode === "draft_import" ? boxSessionRef.current?.present?.score : undefined;
+    const scoreToSave = activeRev?.score ?? boxDraft ?? fallbackGroupScore ?? sourceScoreRef.current;
     if (!scoreToSave) return null;
 
     const srcSnap: ProjectSourceV1 | null =
@@ -1312,6 +1338,7 @@ export const App: React.FC = () => {
       activeVariantKey: activeVarKey,
       customDraft: customSess?.present?.score ?? null,
       quantizedSource: quantizedSourceRef.current,
+      sourceRoles: voiceDraftRef.current,
     });
   }, [
     projectId,
@@ -1364,6 +1391,7 @@ export const App: React.FC = () => {
   }, [
     targetRevision,
     sourceScore,
+    voiceDraft,
     currentPreviewSettings,
     projectTitle,
     buildCurrentProjectSnapshot,
@@ -1443,7 +1471,7 @@ export const App: React.FC = () => {
   const applyAuditionFilterForSlot = useCallback(
     async (
       slot: ActiveViewSlot,
-      sourceScope: "all" | "selected" = sourceAuditionScopeRef.current,
+      sourceScope: SourceAuditionScope = sourceAuditionScopeRef.current,
       sel = melodySelectionRef.current,
       srcScore = sourceScoreRef.current,
       targetScoreOverride = targetRevisionRef.current?.score
@@ -1452,7 +1480,10 @@ export const App: React.FC = () => {
       if (!player) return;
       if (slot === "source") {
         await player.setTrackMix(null);
-        if (sourceScope === "selected" && srcScore) {
+        if (isVoiceRole(sourceScope) && voiceDraftRef.current) {
+          const ids = new Set(effectiveVoiceAssignments(voiceDraftRef.current).filter((a) => a.role === sourceScope).map((a) => a.event_id));
+          await player.setAuditionFilter("all", ids);
+        } else if (sourceScope === "selected" && srcScore) {
           const ids = filterSourceEventsForSelection(srcScore, {
             part: sel.part || undefined,
             staff: sel.staff || undefined,
@@ -1541,8 +1572,8 @@ export const App: React.FC = () => {
 
       activeViewRef.current = nextSlot;
       setActiveView(nextSlot);
-      activeTrackIdRef.current = MELODY_TRACK_ID;
-      setActiveTrackId(MELODY_TRACK_ID);
+      activeTrackIdRef.current = resolveValidActiveTrackId(nextSession.present?.score, MELODY_TRACK_ID);
+      setActiveTrackId(activeTrackIdRef.current);
       if (resolvedGroupId !== activeGroupIdRef.current) {
         activeGroupIdRef.current = resolvedGroupId;
         setActiveGroupId(resolvedGroupId);
@@ -1766,6 +1797,8 @@ export const App: React.FC = () => {
         setSourceFilename(project.source.filename);
         setSourceKind(project.source.kind);
         updateSourceScore(project.source.score);
+        voiceDraftRef.current = project.source_roles_v1 ?? null;
+        setVoiceDraft(voiceDraftRef.current);
       } else {
         setSourceFilename(null);
         setSourceKind(null);
@@ -1806,7 +1839,11 @@ export const App: React.FC = () => {
       let initialSlot: ActiveViewSlot = "target";
       let chosenGroupId: string | null = null;
       let initialSess: EditorSession;
-      if (project.mode === "manual" || project.mode === "draft_import" || (groups.length === 0 && !customSess)) {
+      if (project.mode === "arranged" && project.source && groups.length === 0 && !customSess) {
+        initialSess = createEditorSession(null);
+        initialSlot = "source";
+        boxSessionRef.current = null;
+      } else if (project.mode === "manual" || project.mode === "draft_import" || (groups.length === 0 && !customSess)) {
         const freshRev = createRevisionState(project.active_revision.score, "stale");
         initialSess = createEditorSession(freshRev);
         boxSessionRef.current = initialSess;
@@ -1836,8 +1873,9 @@ export const App: React.FC = () => {
       setActiveGroupId(chosenGroupId);
       activeViewRef.current = initialSlot;
       setActiveView(initialSlot);
-      activeTrackIdRef.current = MELODY_TRACK_ID;
-      setActiveTrackId(MELODY_TRACK_ID);
+      activeTrackIdRef.current = resolveValidActiveTrackId(initialSess.present?.score, MELODY_TRACK_ID);
+      setActiveTrackId(activeTrackIdRef.current);
+      setImportTrackSelection(null);
 
       const activeGrpObj = groups.find((g) => g.groupId === chosenGroupId) ?? null;
       const initialScale =
@@ -1864,27 +1902,28 @@ export const App: React.FC = () => {
         playerRef.current.setLoop(ps.loopEnabled, ps.loopStartQ, ps.loopEndQ);
       }
 
-      const freshRev = initialSess.present!;
+      const freshRev = initialSess.present;
+      const shown = freshRev?.score ?? project.source?.score ?? project.active_revision.score;
       ownershipRef.current = {
         contextEpoch: newEpoch,
         importSeq: nextImportSeq,
         arrangeSeq: nextArrangeSeq,
         selectionSeq: nextSelectionSeq,
-        revisionId: freshRev.revisionId,
+        revisionId: freshRev?.revisionId ?? null,
       };
       editorSessionRef.current = initialSess;
       targetRevisionRef.current = freshRev;
       setEditorSession(initialSess);
       syncCollabBinding();
-      setSelectedIds(freshRev.score.events[0] ? [freshRev.score.events[0].id] : []);
+      setSelectedIds(shown.events[0] ? [shown.events[0].id] : []);
       setPlayheadQ(0);
       setPlayheadSec(0);
       playheadSource.set(0);
       updateHasUnsavedChanges(!markClean);
-      setBpmDraft(freshRev.score.tempos[0]?.quarter_bpm ?? "120");
-      playerRef.current?.updateScoreMetadata(freshRev.score);
+      setBpmDraft(shown.tempos[0]?.quarter_bpm ?? "120");
+      playerRef.current?.updateScoreMetadata(shown);
       void applyAuditionFilterForSlot(initialSlot);
-      void validateRevisionOwned(freshRev, newEpoch);
+      if (freshRev) void validateRevisionOwned(freshRev, newEpoch);
     },
     [applyAuditionFilterForSlot, closeCollabSession, playheadSource, syncCollabBinding, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
@@ -2267,7 +2306,9 @@ export const App: React.FC = () => {
         collabBindingRef.current,
         expectedRevision,
         operations,
-        profileRef.current
+        profileRef.current,
+        undefined,
+        activeTrackIdRef.current
       );
       if (res.ok && res.status === "applied") {
         const deletedMarkers: AgentDeletedMarker[] = [];
@@ -2444,6 +2485,7 @@ export const App: React.FC = () => {
       setSourceFilename(fileName);
       setSourceKind(kind);
       updateSourceScore(imported);
+      setImportTrackSelection(null);
       setMelodyPart("");
       setMelodyStaff("");
       setMelodyVoice("");
@@ -2473,9 +2515,16 @@ export const App: React.FC = () => {
       playerRef.current?.setLoop(loopEnabled, 0, defaultLoopEnd);
 
       // Strictly separate "打开盒谱" (box_draft -> direct editable draft) from "导入钢琴谱" (auto_piano -> read-only source)
-      const openDirectAsDraft = openMode === "box_draft";
+      const importGroups = getImportedTrackGroups(imported);
+      const overflow = openMode === "box_draft" && importGroups.length > MAX_EDITOR_TRACKS;
+      const openDirectAsDraft = openMode === "box_draft" && !overflow;
       if (openDirectAsDraft) {
-        const revState = createRevisionState(imported, "stale");
+        // A one-part MusicXML still opens in the familiar melody/accompaniment workspace.
+        const draft = kind === "midi" || importGroups.length > 1
+          ? { ...imported, editor_tracks_v1: buildImportedEditorTracks(imported) } : imported;
+        const revState = createRevisionState(draft, "stale");
+        activeTrackIdRef.current = resolveValidActiveTrackId(draft, MELODY_TRACK_ID);
+        setActiveTrackId(activeTrackIdRef.current);
         const session = createEditorSession(revState);
         boxSessionRef.current = session;
         ownershipRef.current = {
@@ -2497,7 +2546,7 @@ export const App: React.FC = () => {
           "已作为可编辑盒谱草稿打开（保留原音及越界音；导出前仍须通过机芯校验）。"
         );
         playerRef.current?.updateScoreMetadata(imported);
-        await applyAuditionFilterForSlot("target", "all", { part: "", staff: "", voice: "" }, imported, imported);
+        await applyAuditionFilterForSlot("target", "all", { part: "", staff: "", voice: "" }, imported, draft);
         await validateRevisionOwned(revState, newEpoch);
       } else {
         boxSessionRef.current = null;
@@ -2518,7 +2567,8 @@ export const App: React.FC = () => {
         syncCollabBinding();
         setSelectedIds(imported.events[0] ? [imported.events[0].id] : []);
         setArrangeStatusMsg(
-          "已作为只读钢琴源谱导入（可超 30 音和 100–220 BPM）。试听并选择主旋律来源后，点击「生成简洁 / 流动两版」。"
+          overflow ? `已保留 ${importGroups.length} 个来源。请选择最多 ${MAX_EDITOR_TRACKS} 组再打开为可编辑草稿。`
+            : "已作为只读钢琴源谱导入（可超 30 音和 100–220 BPM）。试听并选择主旋律来源后，点击「生成简洁 / 流动两版」。"
         );
         playerRef.current?.updateScoreMetadata(imported);
         await applyAuditionFilterForSlot("source", "all", { part: "", staff: "", voice: "" }, imported);
@@ -2526,6 +2576,23 @@ export const App: React.FC = () => {
     },
     [applyAuditionFilterForSlot, closeCollabSession, loopEnabled, playheadSource, syncCollabBinding, updateHasUnsavedChanges, updateSourceScore, validateRevisionOwned]
   );
+
+  const importGroupsToChoose = useMemo(() => activeView === "source" && !targetRevision && sourceScore && !arrangementGroups.length
+    ? getImportedTrackGroups(sourceScore) : [], [activeView, targetRevision, sourceScore, arrangementGroups.length]);
+  const handleOpenSelectedImportTracks = async () => {
+    if (!sourceScore || !importTrackSelection?.length || importTrackSelection.length > MAX_EDITOR_TRACKS) return;
+    const selected = new Set(importTrackSelection);
+    const events = sourceScore.events.filter((ev) => selected.has(ev.part));
+    if (!events.length) return;
+    const draft = { ...sourceScore, events, event_count: events.length, parts: sourceScore.parts.filter((part) => selected.has(part)) };
+    draft.editor_tracks_v1 = buildImportedEditorTracks(draft);
+    const rev = createRevisionState(draft, "stale");
+    boxSessionRef.current = createEditorSession(rev);
+    setImportTrackSelection(null);
+    setProjectMode("draft_import");
+    updateHasUnsavedChanges(true);
+    await switchViewSlot("target");
+  };
 
   const handleSaveProjectDownload = useCallback(async (): Promise<SaveProjectDownloadOutcome> => {
     const startEpoch = ownershipRef.current.contextEpoch;
@@ -2842,11 +2909,85 @@ export const App: React.FC = () => {
     [applyAuditionFilterForSlot, arrangeBusy, infeasibleInfo]
   );
 
-  const handleArrangeSparse = async () => {
-    if (!sourceScore) return;
+  const publishVoiceDraft = (next: VoiceDraft, remember = true) => {
     userInteractedRef.current = true;
-    const usingQuantized = quantizedSourceRef.current !== null;
-    const requestedSource = quantizedSourceRef.current?.score ?? sourceScore;
+    if (remember && voiceDraftRef.current) {
+      voiceHistory.current.past = [...voiceHistory.current.past.slice(-39), voiceDraftRef.current];
+      voiceHistory.current.future = [];
+    }
+    voiceEditSeq.current += 1;
+    voiceDraftRef.current = next;
+    setVoiceDraft(next);
+    updateHasUnsavedChanges(true);
+    if (activeViewRef.current === "source" && isVoiceRole(sourceAuditionScopeRef.current)) void applyAuditionFilterForSlot("source");
+  };
+
+  const handleAnalyzeVoices = async () => {
+    const source = sourceScoreRef.current;
+    if (!source) return;
+    const before = { ...ownershipRef.current };
+    const edits = voiceEditSeq.current;
+    const seq = ++voiceRequestSeq.current;
+    const selection = melodySelectionRef.current;
+    const owns = () => seq === voiceRequestSeq.current && source === sourceScoreRef.current && edits === voiceEditSeq.current
+      && before.contextEpoch === ownershipRef.current.contextEpoch && before.importSeq === ownershipRef.current.importSeq
+      && before.revisionId === ownershipRef.current.revisionId && before.selectionSeq === ownershipRef.current.selectionSeq;
+    setVoiceAnalyzing(true);
+    setGlobalError(null);
+    try {
+      const result = await analyzeVoiceRoles(source, {
+        melody_part: selection.part || undefined, melody_staff: selection.staff || undefined, melody_voice: selection.voice || undefined,
+      });
+      if (!owns()) return;
+      const next = sanitizeVoiceDraft({ ...result, source_sha256: source.source_sha256, overrides: voiceDraftRef.current?.overrides ?? {} }, source);
+      if (!next) throw new Error("声部建议与当前源谱不一致。");
+      publishVoiceDraft(next);
+    } catch (err) {
+      if (owns()) setGlobalError(`声部分析失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (seq === voiceRequestSeq.current) setVoiceAnalyzing(false);
+    }
+  };
+
+  const editSelectedVoices = (action: VoiceRole | "lock" | "unlock" | "reset") => {
+    const current = voiceDraftRef.current;
+    if (!current || activeViewRef.current !== "source") return;
+    const selected = new Set(selectedIds);
+    const overrides = { ...current.overrides };
+    let changed = false;
+    for (const { event_id, role } of effectiveVoiceAssignments(current)) {
+      if (!selected.has(event_id)) continue;
+      const existing = Object.hasOwn(overrides, event_id) ? overrides[event_id] : undefined;
+      if (action === "reset") {
+        if (existing && !existing.locked) { delete overrides[event_id]; changed = true; }
+      } else if (action === "unlock" && existing?.locked) {
+        overrides[event_id] = { role, locked: false }; changed = true;
+      } else if (action === "lock" && !existing?.locked) {
+        overrides[event_id] = { role, locked: true }; changed = true;
+      } else if (isVoiceRole(action) && !existing?.locked && (!existing || existing.role !== action)) {
+        overrides[event_id] = { role: action, locked: false }; changed = true;
+      }
+    }
+    if (changed) publishVoiceDraft({ ...current, overrides });
+  };
+
+  const undoSourceRoles = (redo = false) => {
+    const { past, future } = voiceHistory.current;
+    const current = voiceDraftRef.current;
+    const next = (redo ? future : past).pop();
+    if (!next || !current) return;
+    (redo ? past : future).push(current);
+    publishVoiceDraft(next, false);
+  };
+
+  const handleArrangeSparse = async (useVoices = false) => {
+    if (!sourceScore) return;
+    const roleSnapshot = useVoices ? voiceDraftRef.current : null;
+    if (useVoices && !roleSnapshot) return;
+    const roleRevision = voiceEditSeq.current;
+    userInteractedRef.current = true;
+    const usingQuantized = !useVoices && quantizedSourceRef.current !== null;
+    const requestedSource = usingQuantized ? quantizedSourceRef.current!.score : sourceScore;
     const requestedSelection: MelodySelectionSnapshot = {
       part: melodySelectionRef.current.part,
       staff: melodySelectionRef.current.staff,
@@ -2866,14 +3007,8 @@ export const App: React.FC = () => {
       targetRevisionId: ownershipRef.current.revisionId,
     };
 
-    const reqOptions: {
-      texture: "both";
-      melody_part?: string;
-      melody_staff?: string;
-      melody_voice?: string;
-      transpose?: number;
-      time_scale?: string;
-    } = { texture: "both" };
+    const reqOptions: ArrangeRequestOptions = { texture: "both" };
+    if (roleSnapshot) reqOptions.source_roles = effectiveVoiceAssignments(roleSnapshot);
     if (requestedSelection.part) reqOptions.melody_part = requestedSelection.part;
     if (requestedSelection.staff) reqOptions.melody_staff = requestedSelection.staff;
     if (requestedSelection.voice) reqOptions.melody_voice = requestedSelection.voice;
@@ -2887,7 +3022,7 @@ export const App: React.FC = () => {
     setArrangeBusy(token);
     try {
       const res = await arrangeScoreRequest(requestedSource, reqOptions);
-      if (!isOwnedArrange(ownershipRef.current, token)) {
+      if (!isOwnedArrange(ownershipRef.current, token) || (useVoices && roleRevision !== voiceEditSeq.current)) {
         return;
       }
 
@@ -2926,7 +3061,9 @@ export const App: React.FC = () => {
         index: flushedGroups.length + 1,
         res,
         requestOptions: {
-          ...reqOptions,
+          melody_part: reqOptions.melody_part, melody_staff: reqOptions.melody_staff, melody_voice: reqOptions.melody_voice,
+          transpose: reqOptions.transpose, time_scale: reqOptions.time_scale,
+          used_source_roles: useVoices,
           used_quantized: usingQuantized,
         },
       });
@@ -2963,10 +3100,10 @@ export const App: React.FC = () => {
         nextGroupId: newGroup.groupId,
         overrideGroups: nextGroups,
         skipFlush: true,
-        resetAnchorToZero: true,
+        resetAnchorToZero: !useVoices,
       });
     } catch (err) {
-      if (!isOwnedArrange(ownershipRef.current, token)) {
+      if (!isOwnedArrange(ownershipRef.current, token) || (useVoices && roleRevision !== voiceEditSeq.current)) {
         return;
       }
       if (err instanceof ApiError) {
@@ -3270,10 +3407,13 @@ export const App: React.FC = () => {
     await validateRevisionOwned(rev, ownershipRef.current.contextEpoch);
   };
 
-  const handleExportFormat = async (fmt: "midi" | "musicxml") => {
+  const handleExportFormat = async (fmt: import("./score").ScoreExportFormat) => {
     const rev = targetRevisionRef.current;
     if (!rev) return;
     const prevFormatReadback: FormatReadbackState = rev.readback[fmt];
+    const layoutAtRequest = fmt === "arrangement_midi" ? trackExportSignature(rev.score) : null;
+    const stillSameLayout = (latest: WorkbenchRevisionState | null) => layoutAtRequest === null ||
+      (latest !== null && trackExportSignature(latest.score) === layoutAtRequest);
     const token: RevisionActionToken = {
       contextEpoch: ownershipRef.current.contextEpoch,
       revisionId: rev.revisionId,
@@ -3289,14 +3429,19 @@ export const App: React.FC = () => {
         return;
       }
       const latest = targetRevisionRef.current;
+      if (!stillSameLayout(latest)) {
+        setEditorNotice("音轨归属或名称已更新，请重新导出当前分轨。");
+        return;
+      }
       if (!isCurrentRevision(latest, token.revisionId) || !isCurrentRevision(latest, result.revisionId)) {
         return;
       }
-      const saveOutcome = await saveClientFile(result.blob, result.filename, fmt);
+      const saveOutcome = await saveClientFile(result.blob, result.filename, fmt === "arrangement_midi" ? "midi" : fmt);
       if (!isOwnedRevisionAction(ownershipRef.current, token)) {
         return;
       }
       const postSaveLatest = targetRevisionRef.current;
+      if (!stillSameLayout(postSaveLatest)) return;
       if (!isCurrentRevision(postSaveLatest, token.revisionId) || !isCurrentRevision(postSaveLatest, result.revisionId)) {
         return;
       }
@@ -3315,7 +3460,7 @@ export const App: React.FC = () => {
           targetRevisionRef.current = next;
           return { ...curr, present: next };
         });
-        setEditorNotice(`已取消导出 ${fmt === "midi" ? "MIDI" : "MusicXML"}`);
+        setEditorNotice(`已取消导出 ${fmt === "musicxml" ? "MusicXML" : "MIDI"}`);
       } else {
         setGlobalError(`导出写入失败: ${saveOutcome.error}`);
         setEditorSession((curr) => {
@@ -3334,7 +3479,7 @@ export const App: React.FC = () => {
         return;
       }
       const latest = targetRevisionRef.current;
-      if (!isCurrentRevision(latest, token.revisionId)) return;
+      if (!isCurrentRevision(latest, token.revisionId) || !stillSameLayout(latest)) return;
       if (err instanceof ApiError) {
         if (err.revisionId && !isCurrentRevision(latest, err.revisionId)) return;
         setEditorSession((curr) => {
@@ -3532,7 +3677,7 @@ export const App: React.FC = () => {
     [isReadOnlyView, selectedIds, syncSessionCommit]
   );
 
-  const handleSourceAuditionScopeChange = (nextScope: "all" | "selected") => {
+  const handleSourceAuditionScopeChange = (nextScope: SourceAuditionScope) => {
     userInteractedRef.current = true;
     sourceAuditionScopeRef.current = nextScope;
     setSourceAuditionScope(nextScope);
@@ -4829,6 +4974,11 @@ export const App: React.FC = () => {
               </button>
               {exportMenuOpen && targetRevision && (
                 <div className="popover-menu popover-menu--right" role="menu" data-testid="export-menu-popover">
+                  <button type="button" role="menuitem" className="menu-item-btn" data-testid="export-arrangement-midi-btn"
+                    disabled={controlsBusy} onClick={() => { setExportMenuOpen(false); void handleExportFormat("arrangement_midi"); }}>
+                    <strong>编曲 MIDI（保留分轨）</strong>
+                    <span className="menu-item-desc">保留轨名和音符归属，可在其他音乐软件继续编辑</span>
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -4840,7 +4990,7 @@ export const App: React.FC = () => {
                       void handleExportFormat("midi");
                     }}
                   >
-                    <strong>下载 MIDI (.mid)</strong>
+                    <strong>机芯 MIDI (.mid)</strong>
                     <span className="menu-item-desc">导出 Program 10 八音盒标准 MIDI 并独立回读校验</span>
                   </button>
                   <button
@@ -4854,7 +5004,7 @@ export const App: React.FC = () => {
                       void handleExportFormat("musicxml");
                     }}
                   >
-                    <strong>下载 MusicXML (.musicxml)</strong>
+                    <strong>机芯 MusicXML (.musicxml)</strong>
                     <span className="menu-item-desc">导出压缩/记谱规范 MusicXML 并独立回读校验</span>
                   </button>
                   <div className="menu-popover-note">
@@ -5370,6 +5520,31 @@ export const App: React.FC = () => {
                     : `自动估计 ${effectiveStreamPart} (${selectedSourceMatchCount} 音)`}
                 </div>
 
+                {importGroupsToChoose.length > MAX_EDITOR_TRACKS && (
+                  <section className="tempo-panel" data-testid="import-track-selection">
+                    <p>源谱包含 {importGroupsToChoose.length} 组音符。编辑草稿最多容纳 {MAX_EDITOR_TRACKS} 轨。</p>
+                    {importTrackSelection === null ? (
+                      <button type="button" className="btn" onClick={() => setImportTrackSelection([])}>选择要编辑的来源</button>
+                    ) : (
+                      <>
+                        <div className="w10-track-source-list">
+                          {importGroupsToChoose.map(({ part, name, noteCount }) => (
+                            <label key={part} className="field-row">
+                              <span>{name} · {part}（{noteCount} 音）</span>
+                              <input type="checkbox" checked={importTrackSelection.includes(part)}
+                                disabled={!importTrackSelection.includes(part) && importTrackSelection.length >= MAX_EDITOR_TRACKS}
+                                onChange={(e) => setImportTrackSelection(e.target.checked
+                                  ? [...importTrackSelection, part] : importTrackSelection.filter((id) => id !== part))} />
+                            </label>
+                          ))}
+                        </div>
+                        <button type="button" className="btn" disabled={!importTrackSelection.length}
+                          onClick={() => void handleOpenSelectedImportTracks()}>打开所选轨为草稿</button>
+                        <button type="button" className="btn" onClick={() => setImportTrackSelection(null)}>取消选择</button>
+                      </>
+                    )}
+                  </section>
+                )}
                 <button
                   type="button"
                   className="btn btn-primary full-width"
@@ -5379,6 +5554,52 @@ export const App: React.FC = () => {
                 >
                   {isCurrentArrangeBusy ? "正在生成简洁 / 流动两版…" : "生成简洁版和流动版"}
                 </button>
+
+                {activeView === "source" && (
+                  <section className="w10-voice-panel" aria-label="声部编配" data-testid="source-voice-panel">
+                    <div className="w10-voice-header"><strong>声部编配</strong>
+                      <button type="button" className="btn btn-small" data-testid="voice-analyze-btn"
+                        disabled={voiceAnalyzing || isImporting} onClick={() => void handleAnalyzeVoices()}>
+                        {voiceAnalyzing ? "正在分析…" : voiceDraft ? "重新分析" : "分析声部"}
+                      </button>
+                    </div>
+                    {voiceDraft ? (
+                      <>
+                        <p className="muted-copy">框选卷帘音符后改派角色。锁定后，先解锁才能再次改派。</p>
+                        <div className="w10-voice-actions" role="group" aria-label="所选音符的角色">
+                          {Object.entries(VOICE_LABELS).map(([key, label]) => <button key={key}
+                            type="button" className="btn btn-small" data-testid={`voice-assign-${key}`}
+                            disabled={!selectedIds.length} onClick={() => editSelectedVoices(key as VoiceRole)}>{label}</button>)}
+                          <button type="button" className="btn btn-small" data-testid="voice-lock-btn" disabled={!selectedIds.length}
+                            onClick={() => editSelectedVoices("lock")}>锁定</button>
+                          <button type="button" className="btn btn-small" disabled={!selectedIds.length}
+                            onClick={() => editSelectedVoices("unlock")}>解锁</button>
+                          <button type="button" className="btn btn-small" disabled={!selectedIds.length}
+                            onClick={() => editSelectedVoices("reset")}>采用建议</button>
+                        </div>
+                        <div className="w10-voice-actions">
+                          <button type="button" className="btn btn-small" data-testid="voice-undo-btn" disabled={!voiceHistory.current.past.length}
+                            onClick={() => undoSourceRoles()}>撤销声部改动</button>
+                          <button type="button" className="btn btn-small" data-testid="voice-redo-btn" disabled={!voiceHistory.current.future.length}
+                            onClick={() => undoSourceRoles(true)}>重做</button>
+                        </div>
+                        {voiceDraft.uncertain.length > 0 && (
+                          <details className="w10-voice-uncertain" data-testid="voice-uncertain-list">
+                            <summary>待确认位置（{voiceDraft.uncertain.length}）</summary>
+                            <ul>{voiceDraft.uncertain.map((mark, i) => (
+                              <li key={i}><button type="button" className="btn btn-small" onClick={() => {
+                                jumpToIssue({ code: "voice_review", message: mark.reason, event_ids: mark.event_ids, onset_q: mark.onset_q });
+                                setSelectedIds(mark.event_ids);
+                              }}>{sourceScore.measures.find((m) => m.measure_index === mark.measure_index)?.measure ?? "?"} 小节 · {mark.onset_q}q</button> {mark.reason}</li>
+                            ))}</ul>
+                          </details>
+                        )}
+                        <button type="button" className="btn btn-primary full-width" data-testid="voice-generate-btn"
+                          disabled={isCurrentArrangeBusy || isImporting} onClick={() => void handleArrangeSparse(true)}>按当前声部生成两版</button>
+                      </>
+                    ) : <p className="muted-copy">为原谱标出旋律、低音和伴奏，再独听并纠正。</p>}
+                  </section>
+                )}
 
                 {arrangementGroups.length > 0 && (
                   <label className="field-row">
@@ -5744,10 +5965,12 @@ export const App: React.FC = () => {
                     <select
                       data-testid="source-audition-scope-select"
                       value={sourceAuditionScope}
-                      onChange={(e) => handleSourceAuditionScopeChange(e.target.value as "all" | "selected")}
+                      onChange={(e) => handleSourceAuditionScopeChange(e.target.value as SourceAuditionScope)}
                     >
                       <option value="all">全部原谱 ({sourceScore?.event_count ?? 0} 音)</option>
                       <option value="selected">仅所选主旋律 ({selectedSourceMatchCount} 音)</option>
+                      {voiceDraft && Object.entries(VOICE_LABELS).map(([role, label]) =>
+                        <option key={role} value={role}>独听{label}</option>)}
                     </select>
                   </label>
                 )}
@@ -5948,6 +6171,8 @@ export const App: React.FC = () => {
               score={displayedScore}
               allowedPitches={profile.pitches}
               readOnly={isReadOnlyView}
+              sourceVoiceRoles={activeView === "source" ? currentVoiceRoles : undefined}
+              sourceVoiceLocks={activeView === "source" ? voiceDraft?.overrides : undefined}
               selectedId={selectedId}
               selectedIds={selectedIds}
               issues={currentIssues}
@@ -5986,8 +6211,8 @@ export const App: React.FC = () => {
               onDeleteSelection={handleDeleteSelection}
               onCopySelection={handleCopySelection}
               onPasteAtPlayhead={handlePasteAtPlayhead}
-              onUndo={handleUndo}
-              onRedo={handleRedo}
+              onUndo={activeView === "source" && voiceDraft ? () => undoSourceRoles() : handleUndo}
+              onRedo={activeView === "source" && voiceDraft ? () => undoSourceRoles(true) : handleRedo}
               onNudgeSelection={handleNudgeSelection}
               onResizeSelection={handleResizeSelection}
               onChangeLoopRange={(s, e) => handleLoopChange(true, s, e)}

@@ -1,4 +1,4 @@
-import { areScoresMechanismIdentical, commitRevisionEdit, type EditorSession } from "./editorCommands";
+import { areScoresMechanismIdentical, commitRevisionEdit, updateTrackOnlyRevision, type EditorSession } from "./editorCommands";
 import {
   ACCOMP_TRACK_ID,
   getNormalizedTracksForScore,
@@ -6,6 +6,7 @@ import {
   normalizeEditorTracks,
   resolveFallbackTrackIdForRole,
   resolveNoteTrackId,
+  resolveValidActiveTrackId,
   type EditorTracksV1,
 } from "./editorTracks";
 import {
@@ -277,6 +278,7 @@ function cloneScoreForWork(score: ScoreWire): ScoreWire {
     ...(score.editor_tracks_v1
       ? {
           editor_tracks_v1: {
+            ...score.editor_tracks_v1,
             tracks: score.editor_tracks_v1.tracks.map((t) => ({ ...t })),
             note_tracks: { ...score.editor_tracks_v1.note_tracks },
           },
@@ -345,7 +347,8 @@ function areEventsPhysicallyIdentical(a: NoteEventWire, b: NoteEventWire): boole
 export function applyAgentOperations(
   score: ScoreWire,
   operations: readonly AgentEditOp[],
-  profile: ProfileWire
+  profile: ProfileWire,
+  activeTrackId = MELODY_TRACK_ID
 ): AgentEditResult {
   if (!Array.isArray(operations)) {
     return failOp(null, "INVALID_OPERATION", "operations 必须是数组。");
@@ -411,7 +414,7 @@ export function applyAgentOperations(
           velocity = velCheck.velocity;
         }
 
-        let targetTrackId = MELODY_TRACK_ID;
+        let targetTrackId = resolveValidActiveTrackId(work, activeTrackId);
         if (rawOp.track_id !== undefined) {
           if (typeof rawOp.track_id !== "string" || !rawOp.track_id.trim()) {
             return failOp(i, "INVALID_OPERATION", "字段 'track_id' 必须是非空字符串。");
@@ -443,7 +446,7 @@ export function applyAgentOperations(
           const base = nextTracks ?? tracksMeta;
           nextTracks = normalizeEditorTracks(
             {
-              tracks: base.tracks,
+              ...base,
               note_tracks: { ...base.note_tracks, [createdId]: targetTrackId },
             },
             nextEvents
@@ -451,7 +454,7 @@ export function applyAgentOperations(
         } else if (nextTracks) {
           const cleaned = { ...nextTracks.note_tracks };
           delete cleaned[createdId];
-          nextTracks = normalizeEditorTracks({ tracks: nextTracks.tracks, note_tracks: cleaned }, nextEvents);
+          nextTracks = normalizeEditorTracks({ ...nextTracks, note_tracks: cleaned }, nextEvents);
         }
 
         work = {
@@ -603,7 +606,7 @@ export function applyAgentOperations(
           work = {
             ...work,
             editor_tracks_v1: normalizeEditorTracks(
-              { tracks: tracksMeta.tracks, note_tracks: nextMap },
+              { ...tracksMeta, note_tracks: nextMap },
               work.events
             ),
           };
@@ -844,7 +847,8 @@ export function commitAgentOperationsOnSession(
   expectedRevision: string,
   operations: readonly AgentEditOp[],
   profile: ProfileWire,
-  nonceProvider: NonceProvider = defaultNonce
+  nonceProvider: NonceProvider = defaultNonce,
+  activeTrackId = MELODY_TRACK_ID
 ): SessionAgentCommitResult {
   if (!session.present || !binding.editable || binding.physicalRevisionId === null) {
     return {
@@ -868,7 +872,7 @@ export function commitAgentOperationsOnSession(
     };
   }
 
-  const editRes = applyAgentOperations(session.present.score, operations, profile);
+  const editRes = applyAgentOperations(session.present.score, operations, profile, activeTrackId);
   if (!editRes.ok) {
     return editRes;
   }
@@ -886,10 +890,7 @@ export function commitAgentOperationsOnSession(
 
   const nextRevision: WorkbenchRevisionState = editRes.stats.mechanismChanged
     ? createRevisionState(editRes.nextScore, "stale")
-    : {
-        ...session.present,
-        score: editRes.nextScore,
-      };
+    : updateTrackOnlyRevision(session.present, editRes.nextScore);
   const nextSession = commitRevisionEdit(session, nextRevision);
   const nextBinding = advanceCollabRevisionBinding(
     binding,

@@ -18,6 +18,7 @@ export interface EditorTrack {
 export interface EditorTracksV1 {
   tracks: EditorTrack[];
   note_tracks: Record<string, string>;
+  ordered?: true;
 }
 
 export interface AuditionMixTrack extends EditorTrack {
@@ -34,11 +35,15 @@ export interface AuditionMix {
 export interface TrackAssignableEvent {
   id: string;
   role: string;
+  part?: string;
 }
 
 export interface TrackHostScore {
   events: readonly TrackAssignableEvent[];
   editor_tracks_v1?: EditorTracksV1;
+  parts?: readonly string[];
+  part_names?: Readonly<Record<string, string>>;
+  metadata?: Readonly<Record<string, unknown>>;
 }
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]);
@@ -61,7 +66,7 @@ function normalizeTrackTimbre(raw: unknown): TrackTimbreSetting {
 
 function normalizeTrackName(raw: unknown, fallback: string): string {
   if (typeof raw !== "string") return fallback;
-  const trimmed = raw.trim().slice(0, 32);
+  const trimmed = raw.trim().replaceAll("\0", "");
   return trimmed || fallback;
 }
 
@@ -79,6 +84,25 @@ export function createDefaultEditorTracks(): EditorTracksV1 {
   };
 }
 
+export function getImportedTrackGroups(score: TrackHostScore): { part: string; name: string; noteCount: number }[] {
+  const counts = new Map<string, number>();
+  for (const ev of score.events) if (ev.part) counts.set(ev.part, (counts.get(ev.part) ?? 0) + 1);
+  return [...new Set([...(score.parts ?? []), ...counts.keys()])].filter((p) => counts.has(p)).map((part) => ({
+    part, name: normalizeTrackName(score.part_names?.[part], part), noteCount: counts.get(part)!,
+  }));
+}
+
+export function buildImportedEditorTracks(score: TrackHostScore): EditorTracksV1 {
+  const groups = getImportedTrackGroups(score);
+  if (!groups.length || groups.length > MAX_EDITOR_TRACKS) return createDefaultEditorTracks();
+  const byPart = new Map(groups.map((g, i) => [g.part, `import_${i + 1}`]));
+  return {
+    ordered: true,
+    tracks: groups.map(({ part, name }) => ({ id: byPart.get(part)!, name, timbre: "inherit", volume: 1, mute: false, solo: false })),
+    note_tracks: Object.fromEntries(score.events.filter((e) => e.part && byPart.has(e.part)).map((e) => [e.id, byPart.get(e.part!)!])),
+  };
+}
+
 /**
  * Normalizes optional local track & routing metadata for editable scores.
  * Guarantees fixed melody/accompaniment IDs, caps at 8 tracks, strips prototype keys
@@ -89,10 +113,13 @@ export function normalizeEditorTracks(
   events: readonly TrackAssignableEvent[]
 ): EditorTracksV1 {
   const src = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const ordered = src.ordered === true;
   const defaults = defaultTracks();
   const tracksById = new Map<string, EditorTrack>();
-  tracksById.set(MELODY_TRACK_ID, { ...defaults[0] });
-  tracksById.set(ACCOMP_TRACK_ID, { ...defaults[1] });
+  if (!ordered) {
+    tracksById.set(MELODY_TRACK_ID, { ...defaults[0] });
+    tracksById.set(ACCOMP_TRACK_ID, { ...defaults[1] });
+  }
   const customTracks: EditorTrack[] = [];
 
   if (Array.isArray(src.tracks)) {
@@ -102,7 +129,7 @@ export function normalizeEditorTracks(
       const id = typeof tObj.id === "string" ? tObj.id.trim() : "";
       if (!isSafeKey(id)) continue;
 
-      if (id === MELODY_TRACK_ID || id === ACCOMP_TRACK_ID) {
+      if (!ordered && (id === MELODY_TRACK_ID || id === ACCOMP_TRACK_ID)) {
         const base = tracksById.get(id)!;
         tracksById.set(id, {
           id,
@@ -116,10 +143,10 @@ export function normalizeEditorTracks(
       }
 
       if (tracksById.has(id)) continue;
-      if (2 + customTracks.length >= MAX_EDITOR_TRACKS) continue;
+      if (tracksById.size >= MAX_EDITOR_TRACKS) continue;
       const normalizedCustom: EditorTrack = {
         id,
-        name: normalizeTrackName(tObj.name, `音轨 ${customTracks.length + 3}`),
+        name: normalizeTrackName(tObj.name, `音轨 ${tracksById.size + 1}`),
         timbre: normalizeTrackTimbre(tObj.timbre),
         volume: clampTrackVolume(tObj.volume, 1),
         mute: Boolean(tObj.mute),
@@ -130,10 +157,8 @@ export function normalizeEditorTracks(
     }
   }
 
-  const normalizedTracks: EditorTrack[] = [
-    tracksById.get(MELODY_TRACK_ID)!,
-    tracksById.get(ACCOMP_TRACK_ID)!,
-    ...customTracks,
+  const normalizedTracks: EditorTrack[] = ordered ? (customTracks.length ? customTracks : defaults) : [
+    tracksById.get(MELODY_TRACK_ID)!, tracksById.get(ACCOMP_TRACK_ID)!, ...customTracks,
   ];
   const validTrackIds = new Set(normalizedTracks.map((t) => t.id));
   const validEventIds = new Set<string>();
@@ -160,6 +185,7 @@ export function normalizeEditorTracks(
   }
 
   return {
+    ...(ordered && customTracks.length ? { ordered: true } : {}),
     tracks: normalizedTracks,
     note_tracks: cleanNoteTracks,
   };
@@ -183,15 +209,39 @@ export function resolveNoteTrackIdFromNormalized(
       return mapped;
     }
   }
-  return resolveFallbackTrackIdForRole(ev.role);
+  const fallback = resolveFallbackTrackIdForRole(ev.role);
+  return validIds.has(fallback) ? fallback : tracksMeta.tracks[0]?.id ?? fallback;
 }
 
 export function getNormalizedTracksForScore(score: TrackHostScore): EditorTracksV1 {
+  if (score.editor_tracks_v1 === undefined && score.events.length && score.events.every((e) => e.role === "source")
+      && (score.metadata?.source_format === "midi" || (score.parts?.length ?? 0) > 1)
+      && getImportedTrackGroups(score).length <= MAX_EDITOR_TRACKS) {
+    return buildImportedEditorTracks(score);
+  }
+  if (score.editor_tracks_v1 === undefined && (score.metadata?.variant === "sparse" || score.metadata?.variant === "flowing")) {
+    const tracks = defaultTracks();
+    tracks[0].name = normalizeTrackName(score.part_names?.P1, tracks[0].name);
+    tracks[1].name = normalizeTrackName(score.part_names?.P2, tracks[1].name);
+    return { tracks, note_tracks: {} };
+  }
   return normalizeEditorTracks(score.editor_tracks_v1, score.events);
 }
 
 export function resolveNoteTrackId(score: TrackHostScore, ev: TrackAssignableEvent): string {
   return resolveNoteTrackIdFromNormalized(getNormalizedTracksForScore(score), ev);
+}
+
+export function buildTrackExportLayout(score: TrackHostScore) {
+  const meta = getNormalizedTracksForScore(score);
+  return {
+    tracks: meta.tracks.map(({ id, name }) => ({ id, name })),
+    assignments: score.events.map((ev) => ({ event_id: ev.id, track_id: resolveNoteTrackIdFromNormalized(meta, ev) })),
+  };
+}
+
+export function trackExportSignature(score: TrackHostScore): string {
+  return JSON.stringify(buildTrackExportLayout(score));
 }
 
 export function getTrackNoteCounts(score: TrackHostScore): Record<string, number> {
@@ -268,6 +318,7 @@ export function addTrackOnScore<T extends TrackHostScore>(score: T, rawName?: st
   return {
     ...score,
     editor_tracks_v1: {
+      ...meta,
       tracks: [...meta.tracks, nextTrack],
       note_tracks: { ...meta.note_tracks },
     },
@@ -279,7 +330,7 @@ export function renameTrackOnScore<T extends TrackHostScore>(
   trackId: string,
   nextNameRaw: string
 ): T | null {
-  const trimmed = nextNameRaw.trim().slice(0, 32);
+  const trimmed = normalizeTrackName(nextNameRaw, "");
   if (!trimmed) return null;
   const meta = getNormalizedTracksForScore(score);
   const existing = meta.tracks.find((t) => t.id === trackId);
@@ -287,6 +338,7 @@ export function renameTrackOnScore<T extends TrackHostScore>(
   return {
     ...score,
     editor_tracks_v1: {
+      ...meta,
       tracks: meta.tracks.map((t) => (t.id === trackId ? { ...t, name: trimmed } : t)),
       note_tracks: { ...meta.note_tracks },
     },
@@ -306,6 +358,7 @@ export function deleteTrackOnScore<T extends TrackHostScore>(score: T, trackId: 
     return null;
   }
   const nextTracks = meta.tracks.filter((t) => t.id !== trackId);
+  if (!nextTracks.length) return null;
   const nextNoteTracks: Record<string, string> = {};
   for (const [evId, mapped] of Object.entries(meta.note_tracks)) {
     if (mapped !== trackId) {
@@ -315,6 +368,7 @@ export function deleteTrackOnScore<T extends TrackHostScore>(score: T, trackId: 
   return {
     ...score,
     editor_tracks_v1: {
+      ...meta,
       tracks: nextTracks,
       note_tracks: nextNoteTracks,
     },
@@ -349,6 +403,7 @@ export function updateTrackSettingsOnScore<T extends TrackHostScore>(
   return {
     ...score,
     editor_tracks_v1: {
+      ...meta,
       tracks: meta.tracks.map((t) =>
         t.id === trackId
           ? { ...t, timbre: nextTimbre, volume: nextVol, mute: nextMute, solo: nextSolo }
@@ -393,6 +448,7 @@ export function moveNotesToTrackOnScore<T extends TrackHostScore>(
   return {
     ...score,
     editor_tracks_v1: {
+      ...meta,
       tracks: meta.tracks,
       note_tracks: nextNoteTracks,
     },
@@ -409,5 +465,5 @@ export function resolveValidActiveTrackId(
 ): string {
   if (!score) return MELODY_TRACK_ID;
   const meta = getNormalizedTracksForScore(score);
-  return meta.tracks.some((t) => t.id === candidateTrackId) ? candidateTrackId : MELODY_TRACK_ID;
+  return meta.tracks.some((t) => t.id === candidateTrackId) ? candidateTrackId : meta.tracks[0]?.id ?? MELODY_TRACK_ID;
 }

@@ -68,13 +68,13 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
   return (
     <section className="panel-card sidebar-section tracks-panel" data-testid="tracks-mixer-panel">
       <div className="panel-card-head">
-        <h2>试听音轨 ({tracks.length}/{MAX_EDITOR_TRACKS})</h2>
+        <h2>音轨 ({tracks.length}/{MAX_EDITOR_TRACKS})</h2>
         <button
           type="button"
           className="btn btn-small"
           data-testid="add-track-btn"
           disabled={tracks.length >= MAX_EDITOR_TRACKS}
-          title={tracks.length >= MAX_EDITOR_TRACKS ? "最多支持 8 条音轨" : "新建试听音轨"}
+          title={tracks.length >= MAX_EDITOR_TRACKS ? "最多支持 8 条音轨" : "新建音轨"}
           onClick={onAddTrack}
         >
           + 新建轨
@@ -118,7 +118,6 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
                     <input
                       type="text"
                       value={nameDraft}
-                      maxLength={32}
                       autoFocus
                       data-testid={`track-rename-input-${track.id}`}
                       aria-label="轨名称"
@@ -278,7 +277,7 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
       )}
 
       <p className="muted-copy track-export-note" data-testid="track-export-clarity-note">
-        导出包含全部音轨（完整 30 音谱）；音色/音量/静音/独听仅作工程内试听，不影响主导出与校验。
+        编曲 MIDI 保留分轨。所有成品均校验全谱，音色、音量、静音和独听仅作用于试听。
       </p>
     </section>
   );

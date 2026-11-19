@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ACCOMP_TRACK_ID,
   addTrackOnScore,
+  buildImportedEditorTracks,
   buildAuditionMix,
   deleteTrackOnScore,
   getTrackNoteCounts,
@@ -49,6 +50,22 @@ function sampleScore(): ScoreWire {
 }
 
 describe("editorTracks normalization, isolation, mix routing and stripping", () => {
+  it("preserves eight imported groups, display order and full names through a rename", () => {
+    const score = sampleScore();
+    score.parts = Array.from({ length: 8 }, (_, i) => `T1_C${i}`);
+    score.part_names = Object.fromEntries(score.parts.map((part, i) => [part, `相同轨名 · Ch ${i + 1}`]));
+    score.metadata = { source_format: "midi", tracks: [{ track_index: 1, name: "相同轨名", pitched_note_count: 8 }] };
+    score.events = score.parts.map((part, i) => ({ ...score.events[0], id: `src_${i}`, part, role: "source",
+      source_refs: [{ ...score.events[0].source_refs[0], track_index: 1, channel: i }] }));
+    const draft = { ...score, editor_tracks_v1: buildImportedEditorTracks(score) };
+    const first = draft.editor_tracks_v1.tracks[0].id;
+    const longName = "松风与远山".repeat(10);
+    const renamed = renameTrackOnScore(draft, first, longName)!;
+    const meta = normalizeEditorTracks(renamed.editor_tracks_v1, score.events);
+    expect(meta.tracks.map((t) => t.name)).toEqual([longName, ...score.parts.slice(1).map((p) => score.part_names[p])]);
+    expect(Object.values(getTrackNoteCounts(renamed))).toEqual(Array(8).fill(1));
+    expect(resolveValidActiveTrackId(renamed, "missing")).toBe(first);
+  });
   it("normalizes corrupt metadata safely, blocks prototype keys, and caps at 8 tracks", () => {
     const sc = sampleScore();
     const pollutedRaw = JSON.parse(

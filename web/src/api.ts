@@ -1,5 +1,6 @@
-import { stripEditorTracks } from "./editorTracks";
+import { buildTrackExportLayout, stripEditorTracks } from "./editorTracks";
 import type { ArrangeResponseWire, IssueWire, ProfileWire, ScoreWire } from "./score";
+import type { VoiceAnalysis, VoiceAssignment } from "./voiceRoles";
 
 export class ApiError extends Error {
   status: number;
@@ -81,6 +82,16 @@ export interface ArrangeRequestOptions {
   melody_voice?: string;
   transpose?: number;
   time_scale?: string;
+  source_roles?: VoiceAssignment[];
+}
+
+export async function analyzeVoiceRoles(source: ScoreWire, options?: Pick<ArrangeRequestOptions, "melody_part" | "melody_staff" | "melody_voice">): Promise<VoiceAnalysis> {
+  const res = await fetch("/api/v1/analyze-voices", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source: stripEditorTracks(source), options }),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  return (await res.json()) as VoiceAnalysis;
 }
 
 export async function arrangeScoreRequest(
@@ -120,16 +131,20 @@ function filenameFromDisposition(header: string | null, fallback: string): strin
 export async function exportRevision(
   revisionId: string,
   score: ScoreWire,
-  fileFormat: "midi" | "musicxml"
+  fileFormat: "midi" | "musicxml" | "arrangement_midi"
 ): Promise<{ blob: Blob; filename: string; revisionId: string; readbackStatus: string }> {
-  const res = await fetch(`/api/v1/export/${fileFormat}`, {
+  const wireFormat = fileFormat === "arrangement_midi" ? "midi" : fileFormat;
+  const layout = fileFormat === "arrangement_midi" ? buildTrackExportLayout(score) : null;
+  const res = await fetch(`/api/v1/export/${wireFormat}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ revision_id: revisionId, score: stripEditorTracks(score) }),
+    body: JSON.stringify({ revision_id: revisionId, score: stripEditorTracks(score), ...(layout ? {
+      layout: "arrangement", track_layout: layout,
+    } : {}) }),
   });
   if (!res.ok) throw await parseErrorResponse(res);
   const blob = await res.blob();
-  const ext = fileFormat === "midi" ? ".mid" : ".musicxml";
+  const ext = wireFormat === "midi" ? ".mid" : ".musicxml";
   const filename = filenameFromDisposition(
     res.headers.get("Content-Disposition"),
     `musicbox_${revisionId}${ext}`

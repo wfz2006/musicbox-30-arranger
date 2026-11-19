@@ -10,11 +10,13 @@ from musicbox_core.exporter import export_score_file
 from musicbox_core.importer import load_score
 from musicbox_core.midi_import import load_midi
 from musicbox_core.model import UnsupportedScoreError, serialize_rationals
-from musicbox_core.validation import validate_score_file
+from musicbox_core.voice_roles import suggest_source_roles
+from musicbox_core.validation import validate_arrangement_midi, validate_score_file
 from musicbox_web.contracts import (
     _strip_local_paths,
     check_score,
     get_profile,
+    project_midi_tracks,
     score_from_wire,
     score_to_wire,
 )
@@ -120,6 +122,13 @@ def import_uploaded_score(
     return {"score": wire}
 
 
+def analyze_wire_voices(source_wire: dict[str, Any], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        return suggest_source_roles(score_from_wire(source_wire), options)
+    except UnsupportedScoreError as exc:
+        raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues) from exc
+
+
 def arrange_wire_score(source_wire: dict[str, Any], options: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run the existing arranger on a ScoreWire payload and return ScoreWire variants."""
     try:
@@ -145,6 +154,8 @@ def arrange_wire_score(source_wire: dict[str, Any], options: dict[str, Any] | No
             ) from exc
     if "time_scale" in opts and opts["time_scale"] is not None:
         allowed_opts["time_scale"] = opts["time_scale"]
+    if "source_roles" in opts:
+        allowed_opts["source_roles"] = opts["source_roles"]
 
     try:
         res = arrange_score(source_score, options=allowed_opts)
@@ -190,6 +201,9 @@ def export_wire_revision(
     revision_id: str,
     score_wire: dict[str, Any],
     file_format: str,
+    *,
+    layout: str | None = None,
+    track_layout: dict[str, Any] | None = None,
 ) -> tuple[bytes, str, dict[str, Any]]:
     """Validate rules, write a single format in an isolated temp dir, independently read back, and return bytes."""
     rev = str(revision_id or "").strip()
@@ -197,6 +211,8 @@ def export_wire_revision(
         raise BadRequestError("missing_revision_id", "revision_id is required.")
 
     fmt = str(file_format or "").strip().lower()
+    if layout not in (None, "arrangement") or (layout == "arrangement" and fmt != "midi") or (layout is None and track_layout is not None):
+        raise BadRequestError("invalid_export_layout", "分轨布局仅用于编曲 MIDI。", revision_id=rev)
     if fmt == "midi":
         ext = ".mid"
         media_type = "audio/midi"
@@ -225,6 +241,12 @@ def export_wire_revision(
             revision_id=rev,
         )
 
+    if layout == "arrangement":
+        try:
+            score = project_midi_tracks(score, track_layout)
+        except UnsupportedScoreError as exc:
+            raise ValidationFailedError("invalid_track_layout", exc.message, issues=exc.issues, revision_id=rev) from exc
+
     with tempfile.TemporaryDirectory(prefix="musicbox_export_") as tmp_dir:
         out_path = Path(tmp_dir) / f"export{ext}"
         try:
@@ -232,7 +254,8 @@ def export_wire_revision(
         except UnsupportedScoreError as exc:
             raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues, revision_id=rev) from exc
 
-        report = _strip_local_paths(validate_score_file(score, out_path, fmt))
+        report = _strip_local_paths(validate_arrangement_midi(score, out_path) if layout == "arrangement"
+                                    else validate_score_file(score, out_path, fmt))
         if not report.get("passed"):
             issues = report.get("issues", [])
             first_code = str(issues[0].get("code", "export_readback_failed")) if issues else "export_readback_failed"

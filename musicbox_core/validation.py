@@ -32,6 +32,7 @@ from .exporter import (
     MUSICXML_TEMPO_PRECISION,
     encode_tempo_us,
     encode_tempo_xml,
+    midi_note_velocity,
 )
 from .importer import LEGACY_AUDITOR_PATH, load_score
 from .model import ALLOWED_MIDI, ScoreIR, pitch_name, serialize_rationals
@@ -74,6 +75,7 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
     tempo_events: list[dict[str, Any]] = []
     time_signature_events: list[dict[str, Any]] = []
     track_eot_ticks: dict[int, int] = {}
+    track_names: dict[int, str] = {}
 
     try:
         while parsed_tracks < ntrks:
@@ -144,6 +146,8 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
                         )
                     elif meta_type == 0x2F:
                         track_eot_ticks[track_idx] = tick
+                    elif meta_type == 0x03:
+                        track_names.setdefault(track_idx, payload.hex())
                 elif status in (0xF0, 0xF7):
                     slen, pos = _read_vlq(data, pos, cend)
                     if pos + slen > cend:
@@ -210,6 +214,7 @@ def extract_midi_note_intervals(midi_path: Path | str) -> dict[str, Any]:
         "status": "ok",
         "format": fmt,
         "num_tracks": ntrks,
+        "track_names": track_names,
         "ppq": ppq,
         "intervals": intervals,
         "overlap_events": overlap_events,
@@ -1009,6 +1014,26 @@ def _validate_midi_file(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
             },
         }
     )
+
+
+def validate_arrangement_midi(score: ScoreIR, path: Path) -> dict[str, Any]:
+    """Check track fidelity as well as the existing whole-file MIDI rules."""
+    report = _validate_midi_file(score, path)
+    parsed = extract_midi_note_intervals(path)
+    track_index = {part: i for i, part in enumerate(score.parts, start=1)}
+    names = {0: b"MusicBox Meta".hex(), **{i: score.part_names[part].encode("utf-8").hex() for part, i in track_index.items()}}
+    expected = Counter((track_index[e.part], track_index[e.part] - 1, e.midi, e.onset_q, e.duration_q,
+                        midi_note_velocity(e, is_flowing=score.metadata.get("variant") == "flowing")) for e in score.events)
+    actual = Counter((n["track"], n["channel"], n["midi"], n["onset_q"], n["duration_q"], n["velocity"])
+                     for n in parsed.get("intervals", []))
+    passed = (parsed.get("format") == 1 and parsed.get("num_tracks") == len(names)
+              and parsed.get("track_names") == names and expected == actual
+              and all(n["track"] == 0 for n in parsed.get("tempo_events", []) + parsed.get("time_signature_events", [])))
+    report["checks"]["track_layout"] = {"passed": passed, "note_tracks": len(score.parts)}
+    if not passed:
+        report["issues"].append({"code": "midi_track_layout_mismatch", "message": "MIDI 回读的轨名、通道或音符归属与工程不一致。", "event_ids": []})
+        report.update(passed=False, status="fail")
+    return report
 
 
 def validate_score_file(score: ScoreIR, path: Path | str, file_format: str) -> dict[str, Any]:

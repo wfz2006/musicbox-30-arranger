@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from fractions import Fraction as F
 from typing import Any
 
 from musicbox_core.arrange import MAX_BPM, MIN_BPM
+from musicbox_core.exporter import midi_note_velocity
 from musicbox_core.model import (
     ALLOWED_MIDI,
     MeasureSpan,
@@ -23,6 +25,44 @@ SCHEMA_VERSION = 1
 PROFILE_ID = "musicbox-30-v1"
 MIN_REPEAT_Q = F(1)
 _REDACTED_KEYS = frozenset({"source_path", "output_dir", "temp_dir", "file_path"})
+
+
+def project_midi_tracks(score: ScoreIR, layout: dict[str, Any] | None) -> ScoreIR:
+    """Project a revision onto explicit MIDI tracks without changing the source score."""
+    def fail(message: str, *event_ids: str) -> None:
+        raise UnsupportedScoreError(message, [{"code": "invalid_track_layout", "message": message, "event_ids": list(event_ids)}])
+
+    tracks = layout.get("tracks") if layout else None
+    assignments = layout.get("assignments") if layout else None
+    if not isinstance(tracks, list) or not 1 <= len(tracks) <= 8 or not isinstance(assignments, list):
+        fail("编曲 MIDI 需要 1–8 条已定义的编辑轨，以及完整的音符归属。")
+    names: dict[str, str] = {}
+    for row in tracks:
+        key, name = (row.get("id"), row.get("name")) if isinstance(row, dict) else (None, None)
+        if (not isinstance(key, str) or not key.strip() or len(key) > 64 or key in names
+                or not isinstance(name, str) or not name.strip() or "\0" in name):
+            fail("编辑轨 ID 必须唯一，轨名不能为空。")
+        try:
+            name.encode("utf-8")
+        except UnicodeError:
+            fail("轨名必须是有效的 Unicode 文本。")
+        names[key] = name
+    event_ids = {ev.id for ev in score.events}
+    routing: dict[str, str] = {}
+    for row in assignments:
+        eid, tid = (row.get("event_id"), row.get("track_id")) if isinstance(row, dict) else (None, None)
+        if (not isinstance(eid, str) or eid not in event_ids or eid in routing
+                or not isinstance(tid, str) or tid not in names):
+            fail("发现重复或无效的音符归属，请确认轨道后重试。", *([eid] if isinstance(eid, str) else []))
+        routing[eid] = tid
+    missing = event_ids - routing.keys()
+    if missing:
+        fail("部分音符缺少编辑轨归属。", *sorted(missing))
+    used = set(routing.values())
+    flowing = score.metadata.get("variant") == "flowing"
+    return replace(score, parts=[key for key in names if key in used], part_names=names,
+                   events=[replace(ev, part=routing[ev.id], velocity=midi_note_velocity(ev, is_flowing=flowing))
+                           for ev in score.events], metadata=dict(score.metadata))
 
 
 def get_profile() -> dict[str, Any]:

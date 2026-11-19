@@ -146,6 +146,12 @@ def _build_track_chunk(events_with_abs_tick: list[tuple[int, int, bytes]], eot_t
     return b"MTrk" + struct.pack(">I", len(body)) + bytes(body)
 
 
+def midi_note_velocity(ev: NoteEvent, *, is_flowing: bool) -> int:
+    if ev.velocity is not None:
+        return max(1, min(127, ev.velocity))
+    return 94 if ev.part == "P1" or ev.role == "melody" else (62 if is_flowing else 68)
+
+
 def _export_midi(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
     """Write Format-1 Standard MIDI File directly with exact rational tick grid."""
     ppq = _compute_exact_ppq(score)
@@ -194,7 +200,6 @@ def _export_midi(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
             (0, 0, b"\xFF\x03" + _encode_vlq(len(p_name)) + p_name),
             (0, 1, bytes([0xC0 | ch, 10])),  # GM Program 10: Music Box
         ]
-        default_vel = 94 if part_id == "P1" else (62 if is_flowing else 68)
         for ev in score.events:
             if ev.part != part_id:
                 continue
@@ -202,10 +207,7 @@ def _export_midi(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
             off_tick = to_tick(ev.onset_q + ev.duration_q)
             if off_tick <= on_tick:
                 raise AssertionError(f"Zero/negative MIDI duration tick on {ev.id}")
-            if ev.velocity is not None:
-                vel = max(1, min(127, int(ev.velocity)))
-            else:
-                vel = 94 if ev.role == "melody" else default_vel
+            vel = midi_note_velocity(ev, is_flowing=is_flowing)
             # Order note-off (prio 2) strictly before note-on (prio 3) at matching ticks.
             msgs.append((off_tick, 2, bytes([0x80 | ch, ev.midi & 0x7F, 0])))
             msgs.append((on_tick, 3, bytes([0x90 | ch, ev.midi & 0x7F, vel & 0x7F])))

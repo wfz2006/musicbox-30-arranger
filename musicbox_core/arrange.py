@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from fractions import Fraction as F
 import math
 from typing import Any
@@ -18,6 +19,7 @@ from .model import (
     pitch_name,
     serialize_rationals,
 )
+from .voice_roles import parse_source_roles
 
 ALLOWED_LIST: tuple[int, ...] = tuple(sorted(ALLOWED_MIDI))
 ALLOWED_SET: frozenset[int] = frozenset(ALLOWED_MIDI)
@@ -199,6 +201,7 @@ def _decompose_score(
     melody_part: str | None = None,
     melody_staff: str | None = None,
     melody_voice: str | None = None,
+    source_roles: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[NoteEvent], list[NoteEvent], list[dict[str, Any]], str]:
     """Separate score into primary melody strikes, accompaniment source pool, and harmony windows."""
     if not score.parts:
@@ -360,10 +363,12 @@ def _decompose_score(
     melody_by_onset: dict[F, list[NoteEvent]] = defaultdict(list)
     accomp_pool: list[NoteEvent] = []
     for ev in sorted(score.events, key=lambda e: (e.onset_q, e.midi)):
-        if _event_matches_melody_selection(ev, chosen_part, melody_staff, melody_voice):
+        matches = (source_roles[ev.id] == "melody" if source_roles is not None
+                   else _event_matches_melody_selection(ev, chosen_part, melody_staff, melody_voice))
+        if matches:
             melody_by_onset[ev.onset_q].append(ev)
         else:
-            accomp_pool.append(ev)
+            accomp_pool.append(replace(ev, role=source_roles[ev.id]) if source_roles is not None else ev)
 
     if not melody_by_onset:
         raise UnsupportedScoreError(
@@ -381,6 +386,10 @@ def _decompose_score(
     melody_strikes: list[NoteEvent] = []
     for idx, onset_q in enumerate(sorted(melody_by_onset.keys()), start=1):
         at_onset = sorted(melody_by_onset[onset_q], key=lambda e: (-e.midi, e.voice))
+        if source_roles is not None and len(at_onset) > 1:
+            raise UnsupportedScoreError("同一拍有多个音被分为主旋律。请选择其中一个作为主旋律。", issues=[{
+                "code": "simultaneous_melody_roles", "onset_q": str(onset_q), "event_ids": [e.id for e in at_onset],
+            }])
         top_midi = at_onset[0].midi
         top_events = [e for e in at_onset if e.midi == top_midi]
         lower_events = [e for e in at_onset if e.midi < top_midi]
@@ -402,6 +411,7 @@ def _decompose_score(
                 voice=selected_voice,
                 staff=selected_staff,
                 original_midi=top_midi,
+                basis_source_id=at_onset[0].id if source_roles is not None else None,
             )
         )
         accomp_pool.extend(lower_events)
@@ -454,7 +464,9 @@ def _decompose_score(
                 weights = all_weights
                 basis = "accompaniment_plus_melody_fallback"
 
-            bass_midi = min(bass_candidates) if bass_candidates else None
+            preferred = [ev.midi for ev in accomp_pool if ev.role == "bass" and ev.onset_q < w_end
+                         and ev.onset_q + ev.duration_q > w_start] if source_roles is not None else []
+            bass_midi = min(preferred or bass_candidates, default=None)
             chord = _infer_chord_for_window(weights, bass_midi=bass_midi)
             harmony_windows.append(
                 {
@@ -509,7 +521,7 @@ def _decompose_score(
         "selected_melody_part": chosen_part,
         "selected_melody_staff": melody_staff,
         "selected_melody_voice": melody_voice,
-        "melody_selection_method": selection_method,
+        "melody_selection_method": "explicit_source_roles" if source_roles is not None else selection_method,
         "is_heuristic_selection": True,
         "selection_scope": (
             "explicit_staff_voice"
@@ -521,7 +533,8 @@ def _decompose_score(
             "pitch_range": [pitch_name(min(mel_midis)), pitch_name(max(mel_midis))] if mel_midis else None,
             "min_same_pitch_gap_q": min(mel_gaps) if mel_gaps else None,
             "source_self_conflict_count": mel_self_conflicts,
-            "extraction_rule": "highest_pitch_per_distinct_onset_preserving_all_top_source_refs",
+            "extraction_rule": ("source_role_assignments" if source_roles is not None
+                                else "highest_pitch_per_distinct_onset_preserving_all_top_source_refs"),
         },
         "accompaniment_pool_count": len(accomp_pool),
         "tempos": {
@@ -710,6 +723,7 @@ def _build_melody_events(
                 original_midi=src_ev.midi,
                 octave_adjusted=octave_adj,
                 adjustment_reason=reason,
+                basis_source_id=src_ev.basis_source_id,
             )
         )
     return events, adj_records
@@ -766,6 +780,7 @@ def _window_harmony_candidates(
         upper_ceiling = 69
 
     bass_candidates: list[int] = []
+    bass_sources: dict[int, NoteEvent] = {}
     upper_candidates: list[int] = []
 
     def add_bass(p: int | None) -> None:
@@ -776,7 +791,16 @@ def _window_harmony_candidates(
         if p is not None and p in ALLOWED_SET and (p % 12) in allowed_pc_set and p not in upper_candidates:
             upper_candidates.append(p)
 
-    # 1. Preserve lowest overlapping source bass pitch class first (register-shifted cleanly if needed).
+    # A deliberate bass role wins over the generic lower-register heuristic.
+    for ev in sorted((e for e in overlapping if e.role == "bass"), key=lambda e: (e.midi, e.onset_q, e.id)):
+        raw = ev.midi + transpose
+        legal = sorted((p for p in ALLOWED_LIST if p % 12 == raw % 12 and 53 <= p <= min(69, upper_ceiling)),
+                       key=lambda p: (abs(p - raw), p))
+        for p in legal:
+            add_bass(p)
+            bass_sources.setdefault(p, ev)
+
+    # Preserve lowest overlapping source bass pitch class as a fallback.
     bass_src = min(ev.midi for ev in overlapping) + transpose
     add_bass(_closest_in_register(bass_src % 12, 53, min(69, upper_ceiling), target=max(53, min(65, bass_src))))
 
@@ -811,6 +835,7 @@ def _window_harmony_candidates(
 
     return {
         "bass_candidates": bass_candidates,
+        "bass_sources": bass_sources,
         "upper_candidates": upper_candidates,
         "source_refs": window_refs,
         "raw_source_pc_nums": raw_source_pc_nums,
@@ -946,6 +971,7 @@ def _generate_accompaniment(
                 if mode in ("bass_only", "bass_and_top"):
                     for b in bass_cands:
                         if _can_strike(b, slot_t, strike_map):
+                            basis = cand.get("bass_sources", {}).get(b)
                             placed_idx += 1
                             acc_events.append(
                                 NoteEvent(
@@ -954,7 +980,9 @@ def _generate_accompaniment(
                                     onset_q=slot_t,
                                     duration_q=slot_dur,
                                     role="accompaniment",
-                                    source_refs=refs[:2],
+                                    source_refs=basis.source_refs if basis else refs[:2],
+                                    basis_source_id=basis.id if basis else None,
+                                    original_midi=basis.midi if basis else None,
                                     part="P2",
                                     voice="1",
                                     staff="1",
@@ -1063,7 +1091,8 @@ def _generate_accompaniment(
                 high_up = list(reversed(ordered_up))
                 mid_up = ordered_up[len(ordered_up) // 2 :] + ordered_up[: len(ordered_up) // 2]
 
-                if slot_t == m_start:
+                prefer_bass_slot = slot_t == m_start or (is_strong and bool(cand.get("bass_sources")))
+                if prefer_bass_slot:
                     cand_pool = bass_cands + ordered_up
                     hold_dur = min(max(slot_dur, m_len / 2), scaled_total_q - slot_t)
                 elif idx_in_bar % 4 == 1:
@@ -1090,6 +1119,7 @@ def _generate_accompaniment(
                             break
 
                 if picked is not None:
+                    basis = cand.get("bass_sources", {}).get(picked) if prefer_bass_slot else None
                     placed_idx += 1
                     acc_events.append(
                         NoteEvent(
@@ -1098,7 +1128,9 @@ def _generate_accompaniment(
                             onset_q=slot_t,
                             duration_q=hold_dur,
                             role="accompaniment",
-                            source_refs=refs[:2],
+                            source_refs=basis.source_refs if basis else refs[:2],
+                            basis_source_id=basis.id if basis else None,
+                            original_midi=basis.midi if basis else None,
                             part="P2",
                             voice="1",
                             staff="1",
@@ -1239,6 +1271,7 @@ def _finalize_variant_score(
     acc_stats: dict[str, Any],
     source_melody_count: int,
     source_accomp_pool_count: int,
+    source_roles: dict[str, str] | None = None,
 ) -> tuple[ScoreIR, dict[str, Any]]:
     """Combine melody & accompaniment, merge simultaneous same-pitch events, clamp overlapping durations."""
     # Deduplicate simultaneous (midi, onset_q) events if any arose, keeping melody role precedence.
@@ -1276,6 +1309,7 @@ def _finalize_variant_score(
                 original_midi=chosen.original_midi,
                 octave_adjusted=chosen.octave_adjusted,
                 adjustment_reason=chosen.adjustment_reason,
+                basis_source_id=chosen.basis_source_id,
             )
         )
 
@@ -1359,12 +1393,38 @@ def _finalize_variant_score(
         "duration_clamps": clamped_records,
         "duration_clamps_sample": clamped_records[:25],
     }
+    if source_roles is not None:
+        by_basis: dict[str, list[NoteEvent]] = defaultdict(list)
+        for e in merged_events:
+            if e.basis_source_id is not None:
+                by_basis[e.basis_source_id].append(e)
+        outcomes = []
+        for source in source_score.events:
+            role = source_roles[source.id]
+            if role == "accompaniment":
+                continue
+            info = {"source_event_id": source.id, "role": role, "source_onset_q": str(source.onset_q),
+                    "source_midi": source.midi, "measure": source.source_refs[0].measure if source.source_refs else None}
+            targets = by_basis.get(source.id)
+            if not targets:
+                reason = ("机芯没有同音级的可用音高。" if not _legal_octaves_for_midi(source.midi + transpose)
+                          else "该织体没有为此源音分配可用低音落点，未覆盖旋律或重复击发其他音符。")
+                outcomes.append({**info, "status": "omitted", "reason": reason})
+            else:
+                for target in targets:
+                    moved = target.midi != source.midi + transpose
+                    outcomes.append({**info, "status": "octave_shifted" if moved else "placed",
+                                     "target_event_id": target.id, "target_onset_q": str(target.onset_q),
+                                     "target_midi": target.midi,
+                                     **({"reason": "按机芯音域、音区或重复击发间距选择可用八度。"} if moved else {})})
+        change_log["source_role_outcomes"] = outcomes
     return out_score, serialize_rationals(change_log)
 
 
 def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict[str, Any]:
     """Search feasible (time_scale, transpose) candidates and synthesize sparse/flowing ScoreIR variants."""
     opts = options or {}
+    source_roles = parse_source_roles(opts["source_roles"], score) if "source_roles" in opts else None
     melody_part = opts.get("melody_part")
     melody_staff = opts.get("melody_staff")
     melody_voice = opts.get("melody_voice")
@@ -1386,9 +1446,10 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
 
     analysis, melody_strikes, accomp_pool, harmony_windows, chosen_part = _decompose_score(
         score,
-        melody_part=melody_part,
-        melody_staff=melody_staff,
-        melody_voice=melody_voice,
+        melody_part=melody_part if source_roles is None else None,
+        melody_staff=melody_staff if source_roles is None else None,
+        melody_voice=melody_voice if source_roles is None else None,
+        source_roles=source_roles,
     )
 
     scales = (explicit_scale,) if explicit_scale is not None else DEFAULT_SCALES
@@ -1583,6 +1644,7 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
             acc_stats=acc_stats,
             source_melody_count=len(melody_strikes),
             source_accomp_pool_count=len(accomp_pool),
+            source_roles=source_roles,
         )
         variants[tex] = v_score
         variant_changes[tex] = v_changes

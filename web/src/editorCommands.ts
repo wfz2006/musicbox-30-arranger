@@ -1,8 +1,10 @@
 import {
   ACCOMP_TRACK_ID,
+  getNormalizedTracksForScore,
   MELODY_TRACK_ID,
   normalizeEditorTracks,
   stripEditorTracks,
+  trackExportSignature,
   type EditorTracksV1,
 } from "./editorTracks";
 import {
@@ -91,8 +93,15 @@ export function areScoresMechanismIdentical(a: ScoreWire, b: ScoreWire): boolean
 }
 
 function preserveOrPruneTracks(sourceScore: ScoreWire, nextEvents: readonly NoteEventWire[]): EditorTracksV1 | undefined {
-  if (!sourceScore.editor_tracks_v1) return undefined;
-  return normalizeEditorTracks(sourceScore.editor_tracks_v1, nextEvents);
+  const meta = sourceScore.editor_tracks_v1 ?? getNormalizedTracksForScore(sourceScore);
+  return sourceScore.editor_tracks_v1 || meta.ordered ? normalizeEditorTracks(meta, nextEvents) : undefined;
+}
+
+export function updateTrackOnlyRevision(rev: WorkbenchRevisionState, score: ScoreWire): WorkbenchRevisionState {
+  const sameLayout = trackExportSignature(score) === trackExportSignature(rev.score);
+  return { ...rev, score, readback: sameLayout ? rev.readback : {
+    ...rev.readback, arrangement_midi: { status: "idle", revisionId: rev.revisionId },
+  } };
 }
 
 export function undoEditor(session: EditorSession): { session: EditorSession; changed: boolean } {
@@ -103,10 +112,7 @@ export function undoEditor(session: EditorSession): { session: EditorSession; ch
   const restPast = session.past.slice(0, -1);
   const onlyTracksChanged = areScoresMechanismIdentical(session.present.score, previous.score);
   const restored: WorkbenchRevisionState = onlyTracksChanged
-    ? {
-        ...session.present,
-        score: previous.score,
-      }
+    ? updateTrackOnlyRevision(session.present, previous.score)
     : createRevisionState(previous.score, "stale");
   return {
     session: {
@@ -126,10 +132,7 @@ export function redoEditor(session: EditorSession): { session: EditorSession; ch
   const restFuture = session.future.slice(1);
   const onlyTracksChanged = areScoresMechanismIdentical(session.present.score, nextSnapshot.score);
   const restored: WorkbenchRevisionState = onlyTracksChanged
-    ? {
-        ...session.present,
-        score: nextSnapshot.score,
-      }
+    ? updateTrackOnlyRevision(session.present, nextSnapshot.score)
     : createRevisionState(nextSnapshot.score, "stale");
   return {
     session: {
@@ -178,11 +181,11 @@ export function insertNoteOnScore(
   const sortedEvents = sortNoteEvents([...score.events, created]);
   let nextTracks = preserveOrPruneTracks(score, sortedEvents);
   if (targetTrackId && targetTrackId !== MELODY_TRACK_ID) {
-    const baseTracks = nextTracks ?? normalizeEditorTracks(score.editor_tracks_v1, sortedEvents);
+    const baseTracks = nextTracks ?? getNormalizedTracksForScore(score);
     if (baseTracks.tracks.some((t) => t.id === targetTrackId)) {
       nextTracks = normalizeEditorTracks(
         {
-          tracks: baseTracks.tracks,
+          ...baseTracks,
           note_tracks: {
             ...baseTracks.note_tracks,
             ...(targetTrackId === ACCOMP_TRACK_ID ? {} : { [created.id]: targetTrackId }),
@@ -343,7 +346,7 @@ export function pasteClipboardOnScore(
   const sortedEvents = sortNoteEvents(runningEvents);
   let nextTracks = preserveOrPruneTracks(score, sortedEvents);
   if (activeTrackId) {
-    const baseTracks = nextTracks ?? normalizeEditorTracks(score.editor_tracks_v1, sortedEvents);
+    const baseTracks = nextTracks ?? getNormalizedTracksForScore(score);
     if (baseTracks.tracks.some((t) => t.id === activeTrackId)) {
       const nextMap = { ...baseTracks.note_tracks };
       for (const id of createdIds) {
@@ -355,7 +358,7 @@ export function pasteClipboardOnScore(
       }
       if (Object.keys(nextMap).length > 0 || baseTracks.tracks.length > 2 || score.editor_tracks_v1) {
         nextTracks = normalizeEditorTracks(
-          { tracks: baseTracks.tracks, note_tracks: nextMap },
+          { ...baseTracks, note_tracks: nextMap },
           sortedEvents
         );
       }
@@ -383,10 +386,7 @@ export function applyTrackMutationCommand(
   if (!nextScore || nextScore === session.present.score) {
     return { session, changed: false };
   }
-  const preservedRev: WorkbenchRevisionState = {
-    ...session.present,
-    score: nextScore,
-  };
+  const preservedRev = updateTrackOnlyRevision(session.present, nextScore);
   return {
     session: commitRevisionEdit(session, preservedRev),
     changed: true,

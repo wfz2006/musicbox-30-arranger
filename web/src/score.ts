@@ -287,8 +287,11 @@ export interface WorkbenchRevisionState {
   readback: {
     midi: FormatReadbackState;
     musicxml: FormatReadbackState;
+    arrangement_midi: FormatReadbackState;
   };
 }
+
+export type ScoreExportFormat = keyof WorkbenchRevisionState["readback"];
 
 export interface TempoSegment {
   startQ: number;
@@ -517,6 +520,7 @@ export function createRevisionState(
     readback: {
       midi: { status: "idle", revisionId },
       musicxml: { status: "idle", revisionId },
+      arrangement_midi: { status: "idle", revisionId },
     },
   };
 }
@@ -547,7 +551,7 @@ export function applyValidationResponse(
 
 export function applyExportPending(
   state: WorkbenchRevisionState,
-  format: "midi" | "musicxml",
+  format: ScoreExportFormat,
   revisionId: string
 ): WorkbenchRevisionState {
   if (!isCurrentRevision(state, revisionId)) return state;
@@ -565,7 +569,7 @@ export function applyExportPending(
 
 export function applyExportSuccess(
   state: WorkbenchRevisionState,
-  format: "midi" | "musicxml",
+  format: ScoreExportFormat,
   revisionId: string,
   filename?: string
 ): WorkbenchRevisionState {
@@ -580,7 +584,8 @@ export function applyExportSuccess(
         status: "pass",
         revisionId,
         filename,
-        message: format === "midi" ? "MIDI 导出并独立回读通过" : "MusicXML 导出并独立回读通过",
+        message: format === "arrangement_midi" ? "编曲 MIDI 逐轨回读通过"
+          : format === "midi" ? "MIDI 导出并独立回读通过" : "MusicXML 导出并独立回读通过",
       },
     },
   };
@@ -588,7 +593,7 @@ export function applyExportSuccess(
 
 export function applyExportFailure(
   state: WorkbenchRevisionState,
-  format: "midi" | "musicxml",
+  format: ScoreExportFormat,
   revisionId: string,
   error: { code: string; message: string; issues: IssueWire[] }
 ): WorkbenchRevisionState {
@@ -612,7 +617,7 @@ export function applyExportFailure(
 
 export function applyExportCancelled(
   state: WorkbenchRevisionState,
-  format: "midi" | "musicxml",
+  format: ScoreExportFormat,
   revisionId: string,
   prevFormatState?: FormatReadbackState | null
 ): WorkbenchRevisionState {

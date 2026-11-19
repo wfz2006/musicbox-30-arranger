@@ -2584,3 +2584,12 @@ summary:focus-visible,
     scroll-behavior: auto !important;
   }
 }
+.w10-voice-panel { display: grid; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid #ded9d1; }
+.w10-voice-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.w10-voice-panel p { margin: 0; }
+.w10-voice-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.w10-voice-uncertain ul, .w10-track-source-list { max-height: 168px; overflow: auto; }
+.roll-note[data-voice-role="melody"] { background-color: #b36e3c; }
+.roll-note[data-voice-role="bass"] { background-color: #456b8d; }
+.roll-note[data-voice-role="accompaniment"] { background-color: #757685; }
+.roll-note[data-voice-locked="true"] .roll-note-label::after { content: " · 锁"; }

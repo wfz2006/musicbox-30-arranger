@@ -108,6 +108,7 @@ export function createRuntimeGroupFromArrangeResponse(params: {
     transpose?: number;
     time_scale?: string;
     used_quantized?: boolean;
+    used_source_roles?: boolean;
   };
 }): RuntimeArrangementGroup {
   const { res, requestOptions, index } = params;

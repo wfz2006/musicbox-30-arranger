@@ -96,6 +96,8 @@ class NoteEvent:
     adjustment_reason: str | None = None
     duration_clamped_from_q: F | None = None
     velocity: int | None = None
+    # Internal arrangement provenance; serialized only in the candidate's change report.
+    basis_source_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
