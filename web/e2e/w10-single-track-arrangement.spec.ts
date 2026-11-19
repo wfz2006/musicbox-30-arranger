@@ -61,6 +61,15 @@ test("B01/B02/A06: hear source roles, keep locked corrections, ignore a stale an
   } finally {
     allow();
   }
+  for (const [voice, note] of [["melody", g], ["accompaniment", e]] as const) {
+    await note.click();
+    await page.getByTestId(`voice-assign-${voice}`).click();
+    await page.getByTestId("voice-lock-btn").click();
+    await expect(note).toHaveAttribute("data-voice-locked", "true");
+  }
+  await page.getByTestId("advanced-arrange-toggle").click();
+  await page.getByTestId("arrange-timescale-select").selectOption("1");
+  await page.getByTestId("arrange-transpose-select").selectOption("0");
   await page.screenshot({ path: info.outputPath("b02-voice-roles.png") });
   const arranged = page.waitForResponse("**/api/v1/arrange");
   await page.getByTestId("voice-generate-btn").click();
@@ -69,11 +78,14 @@ test("B01/B02/A06: hear source roles, keep locked corrections, ignore a stale an
   const result = await reply.json();
   expect(result.status).toBe("ok");
   expect(Object.keys(result.variants).sort()).toEqual(["flowing", "sparse"]);
+  for (const variant of Object.values(result.variants) as any[]) {
+    expect(variant.events.filter((n: any) => n.role === "melody" && n.onset_q === "6").map((n: any) => n.original_midi)).toEqual([67]);
+  }
   const project = info.outputPath("b02-corrected.musicbox.json");
   const [download] = await Promise.all([page.waitForEvent("download"), page.getByTestId("save-project-btn").click()]);
   await download.saveAs(project);
   const json = JSON.parse(fs.readFileSync(project, "utf8"));
-  expect(Object.values(json.source_roles_v1.overrides).filter((v: any) => v.locked)).toHaveLength(2);
+  expect(Object.values(json.source_roles_v1.overrides).filter((v: any) => v.locked)).toHaveLength(4);
   await page.reload();
   await page.getByTestId("open-project-input").setInputFiles(project);
   await page.getByTestId("view-tab-source").click();
