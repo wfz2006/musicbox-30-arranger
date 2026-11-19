@@ -13,6 +13,12 @@ export const SOFT_MUSIC_BOX_ENVELOPE = {
   modulationIndex: 3.4,
   afterResonanceAttackLowSec: 0.028,
   afterResonanceAttackHighSec: 0.019,
+  afterResonanceDecayLowSec: 7.1,
+  afterResonanceDecayHighSec: 4.9,
+  afterResonanceHoldLowSec: 4.2,
+  afterResonanceHoldHighSec: 3.1,
+  afterResonanceReleaseLowSec: 0.28,
+  afterResonanceReleaseHighSec: 0.25,
   lowRegisterCutoffMidi: 67,
 } as const;
 
@@ -157,16 +163,16 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
   let resHighSynth: Tone.PolySynth | null = null;
 
   if (normalized === "soft_music_box") {
-    const voiceGain = new Tone.Gain(0.86).connect(output);
+    const voiceGain = new Tone.Gain(0.62).connect(output);
     const bodyPeak = new Tone.Filter({
       type: "peaking",
-      frequency: 480,
-      Q: 0.85,
-      gain: 1.6,
+      frequency: 260,
+      Q: 0.65,
+      gain: 1.8,
     }).connect(voiceGain);
     const softLp = new Tone.Filter(4200, "lowpass").connect(bodyPeak);
-    const thumpHp = new Tone.Filter(125, "highpass").connect(softLp);
-    const mainGain = new Tone.Gain(0.82).connect(thumpHp);
+    const thumpHp = new Tone.Filter(85, "highpass").connect(softLp);
+    const mainGain = new Tone.Gain(0.74).connect(thumpHp);
     synth = new Tone.PolySynth(Tone.FMSynth, {
       harmonicity: 3.5,
       modulationIndex: SOFT_MUSIC_BOX_ENVELOPE.modulationIndex,
@@ -174,9 +180,9 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       modulation: { type: "sine" },
       envelope: {
         attack: SOFT_MUSIC_BOX_ENVELOPE.mainAttackSec,
-        decay: 0.72,
+        decay: 0.92,
         sustain: 0.0,
-        release: 0.36,
+        release: 0.24,
       },
       modulationEnvelope: {
         attack: 0.008,
@@ -187,30 +193,30 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
     }).connect(mainGain);
     synth.maxPolyphony = 24;
 
-    const resLp = new Tone.Filter(1900, "lowpass").connect(thumpHp);
-    const resGain = new Tone.Gain(0.38).connect(resLp);
+    const resLp = new Tone.Filter(1850, "lowpass").connect(thumpHp);
+    const resGain = new Tone.Gain(0.44).connect(resLp);
     const SynthCtor = Tone.Synth ?? Tone.FMSynth;
     resLowSynth = new Tone.PolySynth(SynthCtor, {
       oscillator: { type: "sine" },
       envelope: {
         attack: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceAttackLowSec,
-        decay: 1.48,
+        decay: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceDecayLowSec,
         sustain: 0.0,
-        release: 0.68,
+        release: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceReleaseLowSec,
       },
     }).connect(resGain);
-    resLowSynth.maxPolyphony = 16;
+    resLowSynth.maxPolyphony = 32;
 
     resHighSynth = new Tone.PolySynth(SynthCtor, {
       oscillator: { type: "sine" },
       envelope: {
         attack: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceAttackHighSec,
-        decay: 1.12,
+        decay: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceDecayHighSec,
         sustain: 0.0,
-        release: 0.54,
+        release: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceReleaseHighSec,
       },
     }).connect(resGain);
-    resHighSynth.maxPolyphony = 20;
+    resHighSynth.maxPolyphony = 32;
 
     extraSynths.push(resLowSynth, resHighSynth);
     ownedNodes.push(
@@ -308,15 +314,21 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       const freq = Tone.Frequency(midi, "midi").toFrequency();
       const effDur = clampDurationForTimbre(normalized, durationSec);
       const effVel = computeEffectiveVoiceVelocity(midi, velocity, normalized);
-      synth.triggerAttackRelease(freq, effDur, at, effVel);
       if (resLowSynth && resHighSynth) {
-        const resDur = Math.min(1.6, Math.max(effDur, 0.32));
+        // Music-box tines ring freely through natural decay instead of choking on short written note gates;
+        // explicit stop/pause/timbre-switch still cuts promptly via releaseAll() with short release.
+        const mainGate = Math.max(effDur, 0.72);
+        synth.triggerAttackRelease(freq, mainGate, at, effVel);
         if (midi <= SOFT_MUSIC_BOX_ENVELOPE.lowRegisterCutoffMidi) {
-          resLowSynth.triggerAttackRelease(freq, resDur, at, Math.min(1, effVel * 0.92));
+          const lowGate = Math.max(effDur, SOFT_MUSIC_BOX_ENVELOPE.afterResonanceHoldLowSec);
+          resLowSynth.triggerAttackRelease(freq, lowGate, at, effVel);
         } else {
-          resHighSynth.triggerAttackRelease(freq, resDur, at, effVel);
+          const highGate = Math.max(effDur, SOFT_MUSIC_BOX_ENVELOPE.afterResonanceHoldHighSec);
+          resHighSynth.triggerAttackRelease(freq, highGate, at, effVel);
         }
+        return;
       }
+      synth.triggerAttackRelease(freq, effDur, at, effVel);
     },
     releaseAll() {
       try {

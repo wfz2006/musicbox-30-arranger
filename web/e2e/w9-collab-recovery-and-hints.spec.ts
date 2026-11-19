@@ -429,3 +429,240 @@ test("W9-1 & W9-2 & W9-4: source-hold return, 13s blackout recovery, live mechan
   expect(win2Code).toMatch(/^[A-Z0-9]{5}-[A-Z0-9]{5}$/);
   await page2.close();
 });
+
+test("W9-R1: undo during recovery preserves paused state and syncs epoch across both request-held and response-delayed orders", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(150_000);
+  const w9r1Dir = path.join(REPO_ROOT, "verification", "web-w9-r1");
+  fs.mkdirSync(w9r1Dir, { recursive: true });
+  const baseUrl = String(testInfo.project.use.baseURL || "http://127.0.0.1:41736");
+
+  const postAgent = async (endpoint: string, payload: Record<string, unknown>, token?: string) => {
+    const res = await fetch(`${baseUrl}/api/v1/agent/${endpoint}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json()) as Record<string, unknown>;
+    return { http: res.status, body };
+  };
+
+  const runRecoveryUndoOrder = async (mode: "hold_request" | "hold_response") => {
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.goto(baseUrl);
+    await page.getByTestId("new-score-btn").click();
+    const discardBtn = page.getByTestId("unsaved-discard-btn");
+    if (await discardBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+      await discardBtn.click();
+    }
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+
+    const badge = page.getByTestId("agent-collab-status-badge");
+    await page.getByTestId("agent-collab-enable-btn").click();
+    const pairCode = ((await page.getByTestId("agent-pair-code").textContent()) ?? "").trim();
+    const conn = await postAgent("connect", { pair_code: pairCode });
+    expect(conn.http).toBe(200);
+    expect(conn.body.ok).toBe(true);
+    const token = String((conn.body.data as { agent_token: string }).agent_token);
+    await expect(badge).toHaveText("已连接", { timeout: 10_000 });
+
+    const ctx0 = await postAgent("tools/get_context", {}, token);
+    expect(ctx0.http).toBe(200);
+    expect(ctx0.body.ok).toBe(true);
+    const rev0 = String((ctx0.body.data as { revision: string }).revision);
+
+    // Write 1 note via AI so undo has a real batch to revert
+    const b1 = await postAgent(
+      "tools/apply_batch",
+      {
+        request_id: `w9r1_${mode}_seed`,
+        expected_revision: rev0,
+        reason: `W9-R1(${mode})写入一颗待撤销音符`,
+        operations: [{ op: "add_note", midi: 72, onset_q: "0", duration_q: "1", track_id: "melody" }],
+      },
+      token
+    );
+    expect(b1.http).toBe(200);
+    expect(b1.body.ok).toBe(true);
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(1);
+
+    // Block poll + heartbeat > 12s after first intercepted poll so server moves session to suspended
+    let sawBlockedPoll = false;
+    const blockPoll = async (route: import("@playwright/test").Route) => {
+      sawBlockedPoll = true;
+      await route.abort("failed");
+    };
+    const blockHb = async (route: import("@playwright/test").Route) => {
+      await route.abort("failed");
+    };
+    await page.route("**/api/v1/agent/window/poll*", blockPoll);
+    await page.route("**/api/v1/agent/window/heartbeat", blockHb);
+    await expect.poll(() => sawBlockedPoll, { timeout: 12_000 }).toBe(true);
+    await page.waitForTimeout(12_800);
+
+    const susp = await postAgent("tools/get_context", {}, token);
+    expect(susp.http).toBe(409);
+    expect((susp.body.error as { code: string }).code).toBe("SESSION_SUSPENDED");
+
+    let releaseResume!: () => void;
+    let resumeIntercepted!: () => void;
+    const holdResume = new Promise<void>((r) => {
+      releaseResume = r;
+    });
+    const resumeCaught = new Promise<void>((r) => {
+      resumeIntercepted = r;
+    });
+    let sentPausedOnResume: boolean | null = null;
+    let serverProcessedBeforeUndo = false;
+
+    const resumeHandler = async (route: import("@playwright/test").Route) => {
+      const reqBody = route.request().postDataJSON() as { paused?: boolean };
+      sentPausedOnResume = reqBody?.paused === true;
+      if (mode === "hold_request") {
+        resumeIntercepted();
+        await holdResume;
+        await route.continue();
+      } else {
+        // Server processes /window/resume BEFORE undo, then response is delayed until AFTER undo!
+        const upstream = await route.fetch();
+        serverProcessedBeforeUndo = upstream.status() === 200;
+        resumeIntercepted();
+        await holdResume;
+        await route.fulfill({ response: upstream });
+      }
+    };
+    await page.route("**/api/v1/agent/window/resume", resumeHandler);
+
+    try {
+      await page.unroute("**/api/v1/agent/window/poll*", blockPoll);
+      await page.unroute("**/api/v1/agent/window/heartbeat", blockHb);
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await resumeCaught;
+      expect(sentPausedOnResume).toBe(true);
+      if (mode === "hold_response") {
+        expect(serverProcessedBeforeUndo).toBe(true);
+      }
+
+      // Click Undo while /window/resume is either held pre-server or awaiting response post-server
+      const undoAuthRespPromise = page.waitForResponse(
+        (resp) => resp.url().endsWith("/api/v1/agent/window/auth")
+      );
+      await page.getByTestId("undo-btn").click();
+      await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+      const undoAuthResp = await undoAuthRespPromise;
+      const undoAuthBody = (await undoAuthResp.json()) as Record<string, unknown>;
+      if (mode === "hold_request") {
+        expect(undoAuthResp.status()).toBe(409);
+        expect((undoAuthBody.error as { code: string }).code).toBe("SESSION_RECOVERY_REQUIRED");
+      } else {
+        expect(undoAuthResp.status()).toBe(200);
+        expect((undoAuthBody.data as { paused: boolean }).paused).toBe(true);
+      }
+
+      // Release the held resume request or response
+      const resumeRespPromise = page.waitForResponse(
+        (resp) => resp.url().endsWith("/api/v1/agent/window/resume")
+      );
+      releaseResume();
+      const resumeResp = await resumeRespPromise;
+      expect(resumeResp.status()).toBe(200);
+
+      // Recovery completes and converges to 已暂停 (NEVER 已连接)
+      await expect(page.getByTestId("agent-diag-logs")).toContainText("WINDOW_RECOVERED", { timeout: 6_000 });
+      await expect(badge).toHaveText("已暂停", { timeout: 6_000 });
+      await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+
+      // get_context succeeds with latest revision and paused=true
+      const postCtx = await postAgent("tools/get_context", {}, token);
+      expect(postCtx.http).toBe(200);
+      expect(postCtx.body.ok).toBe(true);
+      const postCtxData = postCtx.body.data as { paused: boolean; editable: boolean; revision: string };
+      expect(postCtxData.paused).toBe(true);
+      expect(postCtxData.editable).toBe(true);
+      const uiRevPrefix = ((await page.getByTestId("agent-collab-revision").textContent()) ?? "").trim();
+      expect(postCtxData.revision.startsWith(uiRevPrefix)).toBe(true);
+
+      // AI write is rejected with COLLAB_PAUSED
+      const blockedWrite = await postAgent(
+        "tools/apply_batch",
+        {
+          request_id: `w9r1_${mode}_blocked`,
+          expected_revision: postCtxData.revision,
+          reason: "确认撤销后仍被暂停拦截",
+          operations: [{ op: "add_note", midi: 74, onset_q: "0", duration_q: "1", track_id: "melody" }],
+        },
+        token
+      );
+      expect(blockedWrite.http).toBe(200);
+      expect(blockedWrite.body.ok).toBe(false);
+      expect((blockedWrite.body.error as { code: string }).code).toBe("COLLAB_PAUSED");
+      await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+
+      // User explicitly clicks Resume -> AI reads latest revision, writes 1 note, and Undo works again!
+      await page.getByTestId("agent-collab-resume-btn").click();
+      await expect(badge).toHaveText("已连接", { timeout: 6_000 });
+      const resumedCtx = await postAgent("tools/get_context", {}, token);
+      expect(resumedCtx.http).toBe(200);
+      expect(resumedCtx.body.ok).toBe(true);
+      const resumedData = resumedCtx.body.data as { paused: boolean; revision: string };
+      expect(resumedData.paused).toBe(false);
+
+      const postResumeWrite = await postAgent(
+        "tools/apply_batch",
+        {
+          request_id: `w9r1_${mode}_after_resume`,
+          expected_revision: resumedData.revision,
+          reason: `W9-R1(${mode})恢复后按最新版本写入`,
+          operations: [{ op: "add_note", midi: 74, onset_q: "1", duration_q: "1", track_id: "melody" }],
+        },
+        token
+      );
+      expect(postResumeWrite.http).toBe(200);
+      expect(postResumeWrite.body.ok).toBe(true);
+      await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(1);
+
+      await page.getByTestId("undo-btn").click();
+      await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(0);
+      await expect(badge).toHaveText("已暂停", { timeout: 6_000 });
+
+      await page.getByTestId("agent-collab-disconnect-btn").click();
+      await expect(badge).toHaveText("未开启", { timeout: 6_000 });
+
+      return {
+        mode,
+        sentPausedOnResume,
+        serverProcessedBeforeUndo,
+        undoAuthHttp: undoAuthResp.status(),
+        undoAuthCode:
+          (undoAuthBody.error as { code?: string } | undefined)?.code ??
+          ((undoAuthBody.data as { paused?: boolean } | undefined)?.paused ? "OK_PAUSED" : "OK"),
+        badgeAfterRecovery: "已暂停",
+        postUndoGetContext: {
+          http: postCtx.http,
+          ok: postCtx.body.ok,
+          paused: postCtxData.paused,
+          editable: postCtxData.editable,
+          revisionMatchesUi: postCtxData.revision.startsWith(uiRevPrefix),
+        },
+        blockedWriteCode: (blockedWrite.body.error as { code: string }).code,
+        postResumeWriteApplied: postResumeWrite.body.ok === true,
+        postResumeUndoClearedAndPaused: true,
+      };
+    } finally {
+      releaseResume();
+      await page.unroute("**/api/v1/agent/window/resume", resumeHandler).catch(() => {});
+    }
+  };
+
+  const orderA = await runRecoveryUndoOrder("hold_request");
+  const orderB = await runRecoveryUndoOrder("hold_response");
+  fs.writeFileSync(
+    path.join(w9r1Dir, "w9-r1-recovery-undo.json"),
+    JSON.stringify({ orderA_hold_request: orderA, orderB_hold_response: orderB }, null, 2) + "\n",
+    "utf-8"
+  );
+});

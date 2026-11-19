@@ -6,7 +6,13 @@ import { fileURLToPath } from "node:url";
 
 const SPEC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SPEC_DIR, "..", "..");
-const VERIF_DIR = path.join(REPO_ROOT, "verification", "web-w9");
+const VERIF_DIR = path.join(REPO_ROOT, "verification", "web-w9-r1");
+const REF_SOFT_WAV = path.join(
+  REPO_ROOT,
+  "verification",
+  "local-audition-dongfengpo-20261118",
+  "05-soft-attack-music-box.wav"
+);
 const DONGFENGPO_XML =
   "D:/workc/music/.codex-attachments/da5065fe-9a54-4d90-94b2-c9ff10f17bde/e92575cd-051e-4063-a15c-3c1ded2bb1d9/东风破-周杰伦.musicxml";
 const PYTHON_BIN =
@@ -305,10 +311,11 @@ test("W9-5: soft_music_box integrates across selectors/preview/tracks, aligns 58
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/");
 
-  // Verify global & per-track timbre selectors include soft_music_box
+  // Verify global & per-track timbre selectors include soft_music_box independently
   await expect(page.getByTestId("timbre-select").locator("option[value='soft_music_box']")).toHaveText(/柔起音八音盒/);
   await page.getByTestId("new-score-btn").click();
   await expect(page.getByTestId("track-timbre-melody").locator("option[value='soft_music_box']")).toHaveText(/柔起音八音盒/);
+  await expect(page.getByTestId("track-timbre-accompaniment").locator("option[value='soft_music_box']")).toHaveText(/柔起音八音盒/);
 
   // Preview key audition works on soft_music_box
   await page.getByTestId("timbre-select").selectOption("soft_music_box");
@@ -317,45 +324,111 @@ test("W9-5: soft_music_box integrates across selectors/preview/tracks, aligns 58
     .poll(async () => page.evaluate(() => window.__musicboxAudioStats?.lastRms ?? 0), { timeout: 3_000 })
     .toBeGreaterThan(0);
 
-  // If Dongfengpo MusicXML exists, arrange flowing, trim to m5..8 (exact 58 notes -> 32q..64q shifted to 0..32q or played on m5..8 @ loop disabled / stop after tail) & capture live WAV!
+  // If Dongfengpo MusicXML exists, explicitly build the exact 58-note [32q, 64q) excerpt at 160 BPM
+  // (preserving exact duration_q, velocity, role, and track assignment) with 8q (3.0s) trailing silence
+  // for natural decay, verify scheduledNotes === 58, and record + measure from the SAME WAV file!
   if (fs.existsSync(DONGFENGPO_XML)) {
+    const excerptProjectPath = path.join(VERIF_DIR, "dongfengpo-m5-8-exact58.musicbox.json");
+    const buildExcerpt = spawnSync(
+      PYTHON_BIN,
+      [
+        "-B",
+        "-c",
+        `import json, pathlib
+from fractions import Fraction
+from musicbox_web.service import import_uploaded_score, arrange_wire_score
+
+xml_path = pathlib.Path(r'${DONGFENGPO_XML.replace(/\\/g, "\\\\")}')
+imp = import_uploaded_score(xml_path.name, xml_path.read_bytes())
+fl = arrange_wire_score(imp['score'], {})['variants']['flowing']
+selected = [e for e in fl['events'] if Fraction(32) <= Fraction(e['onset_q']) < Fraction(64)]
+assert len(selected) == 58, f"Expected 58 events in [32q, 64q), got {len(selected)}"
+
+def fmt_frac(f: Fraction) -> str:
+    return str(f.numerator) if f.denominator == 1 else f"{f.numerator}/{f.denominator}"
+
+shifted_events = []
+for idx, ev in enumerate(selected, start=1):
+    shifted = dict(ev)
+    shifted['id'] = f"m58_{idx:03d}"
+    shifted['onset_q'] = fmt_frac(Fraction(ev['onset_q']) - Fraction(32))
+    shifted_events.append(shifted)
+
+# 8 bars (32q = 12.0s @ 160 BPM) of music + 2 trailing silent bars (8q = 3.0s) = 40q (15.0s)
+measures = [
+    {
+        'measure_index': m - 1,
+        'measure': m,
+        'start_q': str((m - 1) * 4),
+        'end_q': str(m * 4),
+        'length_q': '4',
+        'nominal_q': '4',
+        'time_signature': '4/4',
+    }
+    for m in range(1, 11)
+]
+excerpt_score = dict(fl)
+excerpt_score['title'] = '东风破-m5-8-exact58'
+excerpt_score['total_q'] = '40'
+excerpt_score['event_count'] = len(shifted_events)
+excerpt_score['tempos'] = [{'onset_q': '0', 'quarter_bpm': '160', 'source': 'sound'}]
+excerpt_score['measures'] = measures
+excerpt_score['events'] = shifted_events
+project = {
+    'schema_version': 1,
+    'project_id': 'w9r1_dongfengpo_m5_8_exact58',
+    'title': '东风破-m5-8-exact58',
+    'updated_at': '2026-11-19T00:00:00Z',
+    'mode': 'manual',
+    'source': None,
+    'variants': {},
+    'active_revision': {'score': excerpt_score},
+    'preview_settings': {
+        'timbre': 'soft_music_box',
+        'volume': 0.75,
+        'loopEnabled': False,
+        'loopStartQ': 0,
+        'loopEndQ': 4,
+    },
+}
+pathlib.Path(r'${excerptProjectPath.replace(/\\/g, "\\\\")}').write_text(json.dumps(project, ensure_ascii=False), encoding='utf-8')
+print(json.dumps({'events': len(shifted_events), 'total_q': excerpt_score['total_q'], 'bpm': excerpt_score['tempos'][0]['quarter_bpm']}))
+`,
+      ],
+      { cwd: REPO_ROOT, encoding: "utf-8" }
+    );
+    expect(buildExcerpt.status, buildExcerpt.stderr).toBe(0);
+
     const discardBtn2 = page.getByTestId("unsaved-discard-btn");
-    await page.getByTestId("score-file-input").setInputFiles(DONGFENGPO_XML);
+    await page.getByTestId("open-project-input").setInputFiles(excerptProjectPath);
     await Promise.race([
-      discardBtn2.waitFor({ state: "visible", timeout: 2_500 }).then(() => discardBtn2.click()),
-      page.getByTestId("view-tab-source").waitFor({ state: "visible", timeout: 10_000 }),
+      discardBtn2.waitFor({ state: "visible", timeout: 2_000 }).then(() => discardBtn2.click()),
+      expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(58, { timeout: 10_000 }),
     ]).catch(() => {});
     if (await page.getByTestId("unsaved-prompt-modal").isVisible()) {
       await discardBtn2.click();
     }
-    await expect(page.getByTestId("view-tab-source")).toBeVisible({ timeout: 15_000 });
-    await page.getByTestId("arrange-sparse-btn").click();
-    await expect(page.getByTestId("view-tab-flowing")).toBeVisible({ timeout: 25_000 });
-    await page.getByTestId("view-tab-flowing").click();
-    await page.getByTestId("timbre-select").selectOption("soft_music_box");
+    await expect(page.locator("[data-testid^='roll-note-']")).toHaveCount(58, { timeout: 15_000 });
+    await expect(page.getByTestId("timbre-select")).toHaveValue("soft_music_box");
     await page.getByTestId("volume-slider").fill("0.75");
+    await page.getByTestId("seek-slider").fill("0");
 
-    // Verify all 58 notes in m5..8 (32q..64q at 160 BPM -> 12.0s active + 1.8s tail) render and play cleanly!
-    const m5to8Count = await page.evaluate(() => {
-      const notes = Array.from(document.querySelectorAll("[data-testid^='roll-note-']"));
-      return notes.filter((n) => {
-        const raw = n.getAttribute("data-onset-q") || "0";
-        const parts = raw.split("/");
-        const val = parts.length === 2 ? Number(parts[0]) / Number(parts[1]) : Number(raw);
-        return val >= 32 && val < 64;
-      }).length;
-    });
-    expect(m5to8Count).toBe(58);
-
-    // Seek to beat 32 (start of m5), start recording WAV, play cleanly for 13.78s (through bar 8 end at beat 64 = 12s + release tail)
-    await page.getByTestId("seek-slider").fill("32");
+    // Record exact 58-note playback from 0q through natural end (12.0s music + 3.0s silent decay tail = 15.0s)
     await page.evaluate(() => {
       (window as unknown as { __w9WavStart: () => void }).__w9WavStart();
     });
     await page.getByTestId("play-pause-btn").click();
-    await page.waitForTimeout(12_100);
-    await page.getByTestId("play-pause-btn").click();
-    await page.waitForTimeout(1700);
+    await expect
+      .poll(async () => page.evaluate(() => window.__musicboxAudioStats?.scheduledNotes ?? 0), { timeout: 5_000 })
+      .toBe(58);
+    const scheduledIdsCount = await page.evaluate(() => window.__musicboxAudioStats?.scheduledEventIds?.length ?? 0);
+    expect(scheduledIdsCount).toBe(58);
+
+    // Wait for natural stop at end of the 40q score (no premature manual pause, zero bar-9 contamination)
+    await expect
+      .poll(async () => page.evaluate(() => window.__musicboxAudioStats?.playing ?? false), { timeout: 22_000 })
+      .toBe(false);
+    await page.waitForTimeout(200);
     const wavCap = await page.evaluate(() =>
       (
         window as unknown as {
@@ -363,36 +436,146 @@ test("W9-5: soft_music_box integrates across selectors/preview/tracks, aligns 58
         }
       ).__w9WavStop()
     );
-    expect(wavCap.samples.length).toBeGreaterThan(100_000);
+    expect(wavCap.samples.length).toBeGreaterThan(400_000);
     expect(wavCap.rms).toBeGreaterThan(0.01);
 
-    // Encode PCM16 WAV via Python helper for bit-accurate header & compare with reference 05-soft-attack-music-box.wav!
+    // Write PCM16 WAV and compute ALL comparison metrics directly from that exact saved WAV file
     const rawJsonPath = path.join(VERIF_DIR, "workbench-soft-raw-tmp.json");
     const wavOutPath = path.join(VERIF_DIR, "workbench-soft-attack-dongfengpo-m5-8.wav");
-    fs.writeFileSync(rawJsonPath, JSON.stringify({ sr: wavCap.sampleRate, peak: wavCap.peak, rms: wavCap.rms, samples: wavCap.samples }), "utf-8");
+    fs.writeFileSync(rawJsonPath, JSON.stringify({ sr: wavCap.sampleRate, samples: wavCap.samples }), "utf-8");
     const cmpProc = spawnSync(
       PYTHON_BIN,
       [
+        "-B",
         "-c",
         `import json, wave, numpy as np, pathlib
-raw = json.loads(pathlib.Path(r'${rawJsonPath.replace(/\\/g, "\\\\")}').read_text())
+
+raw = json.loads(pathlib.Path(r'${rawJsonPath.replace(/\\/g, "\\\\")}').read_text(encoding='utf-8'))
 x = np.array(raw['samples'], dtype=np.float64)
 sr = int(raw['sr'])
 pcm = np.clip(np.round(x * 32767.0), -32768, 32767).astype('<i2')
-with wave.open(r'${wavOutPath.replace(/\\/g, "\\\\")}', 'wb') as wf:
-    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(pcm.tobytes())
-print(json.dumps({'sr': sr, 'len_s': round(len(x)/sr, 3), 'rms': round(float(np.sqrt(np.mean(x**2))), 5), 'peak': round(float(np.max(np.abs(x))), 5)}))
+wav_path = pathlib.Path(r'${wavOutPath.replace(/\\/g, "\\\\")}')
+with wave.open(str(wav_path), 'wb') as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(sr)
+    wf.writeframes(pcm.tobytes())
+
+def analyze_wav(p: pathlib.Path):
+    with wave.open(str(p), 'rb') as wf:
+        ch, sw, rate, nf = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
+        data = wf.readframes(nf)
+    sig = np.frombuffer(data, dtype='<i2').astype(np.float64) / 32768.0
+    if ch > 1:
+        sig = sig.reshape(-1, ch).mean(axis=1)
+    nz = np.where(np.abs(sig) > 0.002)[0]
+    first_idx = int(nz[0]) if len(nz) else 0
+    end_idx = int(nz[-1]) if len(nz) else 0
+    aligned = sig[first_idx:]
+    def seg_rms(a, b):
+        s, e = int(a * rate), int(b * rate)
+        if s >= len(aligned):
+            return 0.0
+        seg = aligned[s:min(e, len(aligned))]
+        return round(float(np.sqrt(np.mean(seg ** 2))), 6) if len(seg) else 0.0
+    def band_ratios(seg):
+        if len(seg) == 0:
+            return {}
+        spec = np.abs(np.fft.rfft(seg))
+        freqs = np.fft.rfftfreq(len(seg), 1.0 / rate)
+        e = spec ** 2
+        tot = float(np.sum(e)) + 1e-18
+        return {
+            k: round(float(np.sum(e[(freqs >= lo) & (freqs < hi)]) / tot), 5)
+            for k, (lo, hi) in [
+                ('<125', (0, 125)),
+                ('125-250', (125, 250)),
+                ('250-600', (250, 600)),
+                ('600-1200', (600, 1200)),
+                ('1200-2400', (1200, 2400)),
+                ('2400-4500', (2400, 4500)),
+                ('>=4500', (4500, rate / 2)),
+            ]
+        }
+    post12 = aligned[int(12.0 * rate):min(len(aligned), int(12.6 * rate))]
+    if len(post12) > 0:
+        t = np.arange(len(post12)) / rate
+        # Goertzel / DFT amplitude at A#4 (466.1638 Hz), bar-9's entering pitch in full score
+        a_sharp_4_amp = round(float(2.0 * np.abs(np.mean(post12 * np.exp(-2j * np.pi * 466.1638 * t)))), 6)
+    else:
+        a_sharp_4_amp = 0.0
+    first_80ms = [
+        round(float(np.sqrt(np.mean(aligned[int(ms * 0.001 * rate):int((ms + 5) * 0.001 * rate)] ** 2))), 5)
+        for ms in range(0, 80, 5)
+    ]
+    return {
+        'path': str(p),
+        'rate_hz': rate,
+        'frames': nf,
+        'duration_s': round(nf / rate, 4),
+        'whole_rms': round(float(np.sqrt(np.mean(sig ** 2))), 5),
+        'peak': round(float(np.max(np.abs(sig))), 5),
+        'first_signal_s': round(first_idx / rate, 4),
+        'end_signal_s': round(end_idx / rate, 4),
+        'music_rms': seg_rms(0.0, 12.0),
+        'tail_rms_0p0_to_0p3_s': seg_rms(12.0, 12.3),
+        'tail_rms_0p3_to_0p6_s': seg_rms(12.3, 12.6),
+        'tail_rms_0p6_to_1p0_s': seg_rms(12.6, 13.0),
+        'tail_rms_1p0_to_1p4_s': seg_rms(13.0, 13.4),
+        'a_sharp_4_after_12s_amplitude': a_sharp_4_amp,
+        'bands_0_12': band_ratios(aligned[:int(12.0 * rate)]),
+        'bands_tail_12_13': band_ratios(aligned[int(12.0 * rate):int(13.0 * rate)]),
+        'first_80ms_5ms_rms': first_80ms,
+    }
+
+out = {
+    'scheduled_notes': 58,
+    'workbench_exact_58': analyze_wav(wav_path),
+}
+ref_path = pathlib.Path(r'${REF_SOFT_WAV.replace(/\\/g, "\\\\")}')
+if ref_path.exists():
+    out['selected_reference'] = analyze_wav(ref_path)
+print(json.dumps(out, ensure_ascii=False, indent=2))
 `,
       ],
       { cwd: REPO_ROOT, encoding: "utf-8" }
     );
     fs.unlinkSync(rawJsonPath);
-    expect(cmpProc.status).toBe(0);
+    expect(cmpProc.status, cmpProc.stderr).toBe(0);
     fs.writeFileSync(path.join(VERIF_DIR, "workbench-soft-wav-metrics.json"), cmpProc.stdout.trim() + "\n", "utf-8");
+    const metrics = JSON.parse(cmpProc.stdout) as {
+      scheduled_notes: number;
+      workbench_exact_58: {
+        music_rms: number;
+        tail_rms_0p6_to_1p0_s: number;
+        a_sharp_4_after_12s_amplitude: number;
+      };
+    };
+    expect(metrics.scheduled_notes).toBe(58);
+    expect(metrics.workbench_exact_58.a_sharp_4_after_12s_amplitude).toBeLessThan(0.0005);
+    expect(metrics.workbench_exact_58.music_rms).toBeGreaterThan(0.085);
+    expect(metrics.workbench_exact_58.music_rms).toBeLessThan(0.115);
+    expect(metrics.workbench_exact_58.tail_rms_0p6_to_1p0_s).toBeGreaterThan(0.0042);
+    expect(metrics.workbench_exact_58.tail_rms_0p6_to_1p0_s).toBeLessThan(0.01);
   }
 
-  // Rapid repeated notes + timbre switch during playback + pause/stop release check
-  await page.getByTestId("play-pause-btn").click().catch(() => {});
+  // Verify pause, stop, and timbre switch all release soft_music_box cleanly without lingering audio
+  await page.getByTestId("seek-slider").fill("0");
+  await page.getByTestId("play-pause-btn").click();
+  await expect.poll(async () => page.evaluate(() => window.__musicboxAudioStats?.playing)).toBe(true);
+  await page.waitForTimeout(350);
+  // 1) Pause release check
+  await page.getByTestId("play-pause-btn").click();
+  await expect.poll(async () => page.evaluate(() => window.__musicboxAudioStats?.playing)).toBe(false);
+  await expect
+    .poll(async () => page.evaluate(() => window.__musicboxReadLiveRms?.() ?? 0), { timeout: 3_000 })
+    .toBeLessThan(0.005);
+
+  // 2) Timbre switch during playback + per-track timbre override + stop release check
+  await page.getByTestId("play-pause-btn").click();
+  await expect.poll(async () => page.evaluate(() => window.__musicboxAudioStats?.playing)).toBe(true);
+  await page.waitForTimeout(200);
+  await page.getByTestId("track-timbre-melody").selectOption("soft_music_box");
   await page.getByTestId("timbre-select").selectOption("piano");
   await page.waitForTimeout(150);
   await page.getByTestId("timbre-select").selectOption("soft_music_box");
@@ -400,10 +583,10 @@ print(json.dumps({'sr': sr, 'len_s': round(len(x)/sr, 3), 'rms': round(float(np.
   await page.getByTestId("stop-btn").click();
   await expect.poll(async () => page.evaluate(() => window.__musicboxAudioStats?.playing)).toBe(false);
   await expect
-    .poll(async () => page.evaluate(() => window.__musicboxReadLiveRms?.() ?? 0), { timeout: 4_000 })
-    .toBeLessThan(0.01);
+    .poll(async () => page.evaluate(() => window.__musicboxReadLiveRms?.() ?? 0), { timeout: 3_000 })
+    .toBeLessThan(0.005);
 
-  // Verify soft_music_box persists in project reload
+  // Verify soft_music_box persists across project reload
   await page.reload();
   await expect(page.getByTestId("timbre-select")).toHaveValue("soft_music_box");
 });

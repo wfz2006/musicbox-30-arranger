@@ -853,6 +853,114 @@ class TestW8AgentBridgeSecurityAndQueue(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_w9_r1_resume_paused_and_post_recovery_auth_sync_returns_collab_revision(self) -> None:
+        now = [2000.0]
+        mgr = AgentBridgeManager(clock=lambda: now[0], heartbeat_ttl_s=12.0, recovery_grace_s=60.0)
+        app = create_app(agent_bridge=mgr)
+
+        async def run() -> None:
+            transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50003))
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:41745") as client:
+                opened = (
+                    await client.post(
+                        "/api/v1/agent/window/open",
+                        headers={"origin": "http://127.0.0.1:41745"},
+                        json={
+                            "window_id": "win_w9r1",
+                            "project_id": "proj_w9r1",
+                            "slot_key": "target:blank",
+                            "slot_label": "盒谱编辑",
+                            "editable": True,
+                            "collab_revision": "rev_1",
+                            "auth_epoch": 1,
+                        },
+                    )
+                ).json()["data"]
+                wt = opened["window_token"]
+                boot_id = opened["server_boot_id"]
+                win_hdr = {"x-musicbox-window-token": wt}
+                agent_tok = (
+                    await client.post("/api/v1/agent/connect", json={"pair_code": opened["pair_code"]})
+                ).json()["data"]["agent_token"]
+                auth_hdr = {"authorization": f"Bearer {agent_tok}"}
+
+                # Suspend after 13s blackout
+                now[0] += 13.0
+                auth_during_susp = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={"paused": True, "auth_epoch": 3, "collab_revision": "rev_after_undo"},
+                )
+                self.assertEqual(auth_during_susp.status_code, 409)
+                self.assertEqual(auth_during_susp.json()["error"]["code"], "SESSION_RECOVERY_REQUIRED")
+
+                # Resume keeps writes paused (paused=True) until browser reconciles latest auth_epoch + revision
+                res = await client.post(
+                    "/api/v1/agent/window/resume",
+                    headers=win_hdr,
+                    json={
+                        "window_id": "win_w9r1",
+                        "project_id": "proj_w9r1",
+                        "authorized_slot_key": "target:blank",
+                        "paused": True,
+                        "auth_epoch": 2,
+                        "collab_revision": "rev_1",
+                        "server_boot_id": boot_id,
+                    },
+                )
+                self.assertEqual(res.status_code, 200)
+                self.assertTrue(res.json()["data"]["paused"])
+                self.assertEqual(res.json()["data"]["auth_epoch"], 2)
+
+                # Writes are blocked while paused during recovery
+                blocked_write = await client.post(
+                    "/api/v1/agent/tools/apply_batch",
+                    headers=auth_hdr,
+                    json={
+                        "request_id": "req_blocked_during_rec",
+                        "expected_revision": "rev_1",
+                        "reason": "恢复期写入应被暂停拦截",
+                        "operations": [{"op": "add_note", "midi": 72, "onset_q": "0", "duration_q": "1"}],
+                    },
+                )
+                self.assertEqual(blocked_write.status_code, 200)
+                self.assertFalse(blocked_write.json()["ok"])
+                self.assertEqual(blocked_write.json()["error"]["code"], "COLLAB_PAUSED")
+
+                # Post-recovery auth reconciliation confirms paused=True, auth_epoch=3, collab_revision="rev_after_undo"
+                reconciled = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": True,
+                        "auth_epoch": 3,
+                        "collab_revision": "rev_after_undo",
+                        "reason_code": "RECOVERY_PAUSE_CONFIRMED",
+                    },
+                )
+                self.assertEqual(reconciled.status_code, 200)
+                rec_data = reconciled.json()["data"]
+                self.assertTrue(rec_data["paused"])
+                self.assertEqual(rec_data["auth_epoch"], 3)
+                self.assertEqual(rec_data["collab_revision"], "rev_after_undo")
+
+                # Idempotent re-sync (Sequence B delayed resume reconciliation) keeps exact state
+                reconciled_again = await client.post(
+                    "/api/v1/agent/window/auth",
+                    headers=win_hdr,
+                    json={
+                        "paused": True,
+                        "auth_epoch": 3,
+                        "collab_revision": "rev_after_undo",
+                    },
+                )
+                self.assertEqual(reconciled_again.status_code, 200)
+                self.assertEqual(reconciled_again.json()["data"]["auth_epoch"], 3)
+                self.assertTrue(reconciled_again.json()["data"]["paused"])
+                self.assertEqual(reconciled_again.json()["data"]["collab_revision"], "rev_after_undo")
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

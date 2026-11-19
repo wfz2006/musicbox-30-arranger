@@ -930,6 +930,7 @@ class AgentBridgeManager:
                         "allow_source_read": sess.allow_source_read,
                         "slot_label": sess.slot_label,
                         "editable": sess.editable,
+                        "collab_revision": sess.collab_revision,
                         "server_boot_id": self._boot_id,
                     }
                 ),

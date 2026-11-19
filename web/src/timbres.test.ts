@@ -119,11 +119,17 @@ describe("timbres preset catalog and shared voice factory", () => {
     expect((highResCfg.options.envelope as { attack: number }).attack).toBeCloseTo(0.019, 6);
 
     // Trigger simultaneous low bass note (G3=55) and mid/high melody note (D5=74)
-    softVoice.trigger(55, 0.5, 1.0, 0.8);
-    softVoice.trigger(74, 0.5, 1.0, 0.8);
+    softVoice.trigger(55, 0.25, 1.0, 0.8);
+    softVoice.trigger(74, 0.25, 1.0, 0.8);
     expect(mainCfg.triggers).toHaveLength(2);
     expect(lowResCfg.triggers).toHaveLength(1);
     expect(highResCfg.triggers).toHaveLength(1);
+    // Natural tine ring holds long enough for tail decay without choking on short 1/8 note gates,
+    // while explicit release remains short for clean stop/pause/timbre-switch cutoff.
+    expect(lowResCfg.triggers[0].dur).toBeGreaterThanOrEqual(SOFT_MUSIC_BOX_ENVELOPE.afterResonanceHoldLowSec);
+    expect(highResCfg.triggers[0].dur).toBeGreaterThanOrEqual(SOFT_MUSIC_BOX_ENVELOPE.afterResonanceHoldHighSec);
+    expect((lowResCfg.options.envelope as { release: number }).release).toBeLessThanOrEqual(0.4);
+    expect((highResCfg.options.envelope as { release: number }).release).toBeLessThanOrEqual(0.4);
 
     softVoice.releaseAll();
     expect(mainCfg.released).toBe(1);
