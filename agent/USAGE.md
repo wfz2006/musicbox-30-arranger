@@ -43,6 +43,7 @@ Windows 桌面压缩包解压后，目录内会同时包含 `MusicBoxWorkbench.e
 ```
 
 - 默认连接独立桌面窗口 `http://127.0.0.1:41745`。若要改为连接脚本启动的网页工作台，仅需传入参数：`"args": ["--workbench-url", "http://127.0.0.1:41735"]`。
+- Windows 上可给同一个可信 MCP 客户端设置 `"args": ["--remember-session", "codex"]`。只要原工作台协作会话有效，Codex 换聊天或重启适配器时可继续使用原授权。为其他客户端分别指定独立的小写配置名。
 - 从解包目录之外快速自检：`D:\你的解压目录\MusicBoxWorkbench\MusicBoxAgent.exe --help` 应正常打印参数说明。
 
 ---
@@ -97,7 +98,7 @@ pip install --no-deps -e D:\path\to\musicbox-web-dev
 
 ### 3. 日常配对与协作操作
 
-1. 在工作台左侧「AI 协作」面板点击 **开启 AI 配对**（生成 3 分钟内有效的一次性配对码，形如 `XXXXX-XXXXX`）。
+1. 让 Agent 先读工作台上下文。首次连接或原授权终止后，在工作台左侧「AI 协作」面板点击 **开启 AI 配对**（生成 3 分钟内有效的一次性配对码，形如 `XXXXX-XXXXX`）。
 2. 在你的 MCP 客户端用自然语言下发指令（例如：`配对码 ABCDE-FGHIJ，保留第 1–4 小节和全部主旋律，给第 5–8 小节伴奏减密度`）。
 3. 适配器固定只将 6 个工具暴露给模型：`musicbox_connect`、`musicbox_get_context`、`musicbox_inspect_score`、`musicbox_apply_batch`、`musicbox_validate`、`musicbox_request_status`。
 4. 工作台支持随时介入：
@@ -107,7 +108,7 @@ pip install --no-deps -e D:\path\to\musicbox-web-dev
 
 ### 4. 安全与隐私提示
 
-- 适配器所有诊断日志仅输出到 `stderr`，`stdout` 严格保留给 MCP JSON-RPC；`agent_token` 仅保存在适配器进程内存中，不落盘、不写入模型对话返回值。
+- 适配器所有诊断日志仅输出到 `stderr`，`stdout` 严格保留给 MCP JSON-RPC。会话凭据默认保留在适配器内存中；启用 `--remember-session` 后，Windows 凭据管理器在同一登录会话内按客户端配置名和工作台地址保留凭据。工作台重启、主动断开、切换工程或切换授权版本后，原授权失效。凭据不进入配置、日志或模型返回值。
 - 适配器强制仅接受 `127.0.0.1` / `localhost` / `[::1]` 的 `http://` 本地回环地址；本地桥接强制校验 `Host` 与 `Origin` 同源回环，忽略系统代理变量（`trust_env=False`），且**不会**读取未勾选「允许读取关联原谱」时的原谱数据。
 - 若你使用的是连接云端大模型的 MCP 客户端，模型读取到的小节工作草稿音符数据取决于客户端自身的传输策略；若需全链路离线运行，请配合本地大模型 MCP 客户端使用。
 

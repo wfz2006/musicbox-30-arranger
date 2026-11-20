@@ -19,7 +19,7 @@ from .server import build_mcp_server
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m musicbox_agent_mcp",
-        description="Thirty-Note Music Box Workbench local loopback MCP stdio adapter (W8).",
+        description="Thirty-Note Music Box Workbench local loopback MCP stdio adapter.",
     )
     parser.add_argument(
         "--workbench-url",
@@ -28,6 +28,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"Loopback workbench base URL (default: $MUSICBOX_WORKBENCH_URL or {DEFAULT_WORKBENCH_URL}). "
             "Use http://127.0.0.1:41735 for start-musicbox.ps1 or http://127.0.0.1:41745 for MusicBoxWorkbench.exe."
         ),
+    )
+    parser.add_argument(
+        "--remember-session",
+        metavar="PROFILE",
+        help="Windows only: reuse the workbench authorization within this Windows sign-in and adapter profile.",
     )
     return parser.parse_args(argv)
 
@@ -40,8 +45,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"[musicbox-agent-mcp] Invalid --workbench-url / MUSICBOX_WORKBENCH_URL: {exc}", file=sys.stderr)
         return 2
+    try:
+        client = LoopbackAgentClient(base_url, remember_session=args.remember_session)
+    except ValueError as exc:
+        print(f"[musicbox-agent-mcp] {exc}", file=sys.stderr)
+        return 2
 
-    client = LoopbackAgentClient(base_url)
     mcp = build_mcp_server(client)
     mcp.run(transport="stdio")
     return 0

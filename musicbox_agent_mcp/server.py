@@ -12,9 +12,11 @@ from .client import LoopbackAgentClient
 _SERVER_INSTRUCTIONS = (
     "你正在通过本地回环 MCP 适配器协同编辑「三十音八音盒（30-Note Music Box）」工作台的当前乐谱。\n"
     "严格遵守以下规则：\n"
-    "1. 先调用 musicbox_connect(pair_code) 配对用户提供的一次性配对码；若遇短暂休眠导致的 SESSION_SUSPENDED 或调用超时，"
-    "对已提交过的写请求先调用 musicbox_request_status(request_id) 核对回执状态，再决定是否重新 get_context 或重发新批次。\n"
-    "2. 每次读取或修改前先调用 musicbox_get_context 获取最新 revision、权限（editable / paused / allow_source_read）、音域/机制档位和轨道列表。\n"
+    "1. 开始协作、切换聊天或工具重新连接后，先调用 musicbox_get_context 尝试恢复已有授权。仅在 NOT_CONNECTED 时请用户提供新配对码，"
+    "通过 musicbox_connect(pair_code) 连接；收到 SESSION_CLOSED 或 PROCESS_RESTARTED 时，先再读一次上下文以检查另一个适配器是否已完成新配对。\n"
+    "2. 修改前读取最新 revision 和权限（editable / paused / allow_source_read）。暂停或撤销后等待用户在工作台恢复写入。"
+    "SESSION_SUSPENDED、WORKBENCH_TIMEOUT 和 WORKBENCH_UNREACHABLE 属于暂时不可用；恢复后先通过 "
+    "musicbox_request_status(request_id) 核对已提交批次的回执，再重新读上下文。\n"
     "3. 使用 musicbox_inspect_score 分段检查需要的小节（单次最多 8 小节，必要时用 next_cursor 翻页），修改时引用准确 note_id；若遇到 REVISION_CONFLICT，先重新调用 musicbox_get_context 获取最新 revision。\n"
     "4. 提交编辑时使用 musicbox_apply_batch，必须携带最新 expected_revision、唯一 request_id、简短中文 reason 和不超过 32 条 operations。"
     "每批成功后，立即按回执返回的新 revision 检查其中的 live_hints 与 live_hint_count（若 live_hints_truncated 为 true，须用 musicbox_validate(expected_revision) 查看完整问题）。\n"
@@ -104,8 +106,8 @@ def build_mcp_server(client: LoopbackAgentClient) -> MCPServer:
         name="musicbox_connect",
         title="连接三十音八音盒工作台",
         description=(
-            "使用工作台「AI 协作」面板显示的一次性配对码连接当前活跃的工作台窗口。"
-            "会话凭据仅保留在本机适配器进程内存中，不会回传或落盘。"
+            "在 musicbox_get_context 确认没有可用授权后，使用工作台「AI 协作」面板显示的一次性配对码连接。"
+            "凭据不会返回给模型。"
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -123,7 +125,7 @@ def build_mcp_server(client: LoopbackAgentClient) -> MCPServer:
         name="musicbox_get_context",
         title="获取工作台当前上下文",
         description=(
-            "读取当前协作窗口的实时状态、最新 revision、协作权限（editable / paused / allow_source_read / auth_epoch）、"
+            "优先调用此工具恢复已有授权并读取当前协作窗口的实时状态、最新 revision、协作权限（editable / paused / allow_source_read / auth_epoch）、"
             "总小节数、拍号、速度、可用试听音轨、机芯 30 音支持表、当前机芯问题摘要及最近一次请求回执。"
         ),
         annotations=ToolAnnotations(

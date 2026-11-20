@@ -1,6 +1,7 @@
 """Loopback HTTP client connecting the MCP stdio adapter to the local workbench bridge."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import logging
 import os
@@ -8,6 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+
+from .session import SessionCredentials, WindowsSessionStore
 
 _LOGGER = logging.getLogger("musicbox_agent_mcp.client")
 
@@ -90,7 +93,7 @@ def _strip_sensitive_connect_fields(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 class LoopbackAgentClient:
-    """In-memory credentialed client bound strictly to one local workbench loopback URL."""
+    """Credentialed client bound strictly to one local workbench loopback URL."""
 
     def __init__(
         self,
@@ -98,25 +101,26 @@ class LoopbackAgentClient:
         *,
         timeout_s: float = 20.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        remember_session: str | None = None,
     ) -> None:
         self.base_url = validate_loopback_workbench_url(workbench_url)
         self._timeout_s = float(timeout_s)
         self._transport = transport
-        # Token lives exclusively in this adapter instance's process memory; never persisted or echoed.
-        self._agent_token: str | None = None
-        self._window_id: str | None = None
-        self._server_boot_id: str | None = None
+        self._store = WindowsSessionStore(self.base_url, remember_session) if remember_session else None
+        self._session_lock = asyncio.Lock()
+        self._session: SessionCredentials | None = None
+        self._rejected_session: SessionCredentials | None = None
         self._last_reason_code: str | None = None
         self._last_reason_message: str | None = None
         self._transitions: list[dict[str, Any]] = []
 
     @property
     def is_connected(self) -> bool:
-        return self._agent_token is not None
+        return self._session is not None
 
     @property
     def window_id(self) -> str | None:
-        return self._window_id
+        return self._session.window_id if self._session else None
 
     @property
     def last_reason_code(self) -> str | None:
@@ -129,7 +133,7 @@ class LoopbackAgentClient:
             "ts_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "reason_code": reason_code,
             "state": state,
-            "window_id": self._window_id or "",
+            "window_id": self.window_id or "",
             "message": message,
         }
         self._transitions.append(entry)
@@ -139,23 +143,22 @@ class LoopbackAgentClient:
             "mcp_client transition code=%s state=%s win=%s msg=%s",
             reason_code,
             state,
-            self._window_id or "-",
+            self.window_id or "-",
             message,
         )
 
     def get_diagnostics(self) -> dict[str, Any]:
         return {
             "connected": self.is_connected,
-            "window_id": self._window_id,
+            "window_id": self.window_id,
             "last_reason_code": self._last_reason_code,
             "last_reason_message": self._last_reason_message,
             "transitions": list(self._transitions),
         }
 
     def clear_session(self, reason_code: str = "SESSION_CLEARED", message: str = "已清除本地会话凭据。") -> None:
-        self._agent_token = None
-        self._window_id = None
-        self._server_boot_id = None
+        self._rejected_session = self._session or self._rejected_session
+        self._session = None
         self._record_transition(reason_code, "disconnected", message)
 
     def _new_http_client(self) -> httpx.AsyncClient:
@@ -191,32 +194,57 @@ class LoopbackAgentClient:
         if not payload.get("ok"):
             return payload
 
-        data = payload.get("data")
-        token = data.get("agent_token") if isinstance(data, dict) else None
-        if not isinstance(token, str) or not token.strip():
+        session = SessionCredentials.from_bridge(payload.get("data"))
+        if session is None:
             return _bridge_error("INVALID_BRIDGE_RESPONSE", "工作台未返回有效的会话凭据。")
 
-        self._agent_token = token.strip()
-        win_id = data.get("window_id") if isinstance(data, dict) else None
-        self._window_id = str(win_id) if isinstance(win_id, str) and win_id else None
-        boot_id = data.get("server_boot_id") if isinstance(data, dict) else None
-        self._server_boot_id = str(boot_id) if isinstance(boot_id, str) and boot_id else None
-        self._record_transition("AGENT_PAIRED", "connected", "单次配对成功，已在内存中建立本机工作台连接。")
+        async with self._session_lock:
+            self._session = session
+            self._rejected_session = None
+            if self._store:
+                self._store.remember(session)
+            self._record_transition("AGENT_PAIRED", "connected", "单次配对成功，已建立本机工作台连接。")
         return _strip_sensitive_connect_fields(payload)
 
-    async def invoke_tool(self, tool_name: str, body: dict[str, Any]) -> dict[str, Any]:
-        if not self._agent_token:
+    async def _restore_session(self, client: httpx.AsyncClient) -> dict[str, Any] | None:
+        cached = self._store.load() if self._store else None
+        if cached is None or cached == self._rejected_session:
             return _bridge_error(
                 "NOT_CONNECTED",
-                "尚未连接工作台窗口。请先让用户在工作台点击「开启 AI 配对」并提供配对码，然后调用 musicbox_connect。",
+                "没有可以恢复的工作台会话。请让用户在授权窗口点击「开启 AI 配对」，再调用 musicbox_connect。",
             )
 
-        headers = {"Authorization": f"Bearer {self._agent_token}"}
+        response = await client.get("/api/v1/agent/diagnostics")
+        payload = self._decode_json_response(response)
+        data = payload.get("data")
+        boot_id = data.get("server_boot_id") if isinstance(data, dict) else None
+        if not response.is_success or not payload.get("ok") or not isinstance(boot_id, str) or not boot_id:
+            return _bridge_error("INVALID_BRIDGE_RESPONSE", "暂时无法确认工作台后台身份，请确认已打开兼容的工作台。")
+        if boot_id != cached.boot_id:
+            self._rejected_session = cached
+            message = "工作台后台进程已重启，原会话已失效。请在工作台重新开启 AI 配对。"
+            self._record_transition("PROCESS_RESTARTED", "disconnected", message)
+            return _bridge_error("PROCESS_RESTARTED", message)
+
+        self._session = cached
+        return None
+
+    async def invoke_tool(self, tool_name: str, body: dict[str, Any]) -> dict[str, Any]:
+        session: SessionCredentials | None = None
         try:
             async with self._new_http_client() as client:
+                if self._session is None:
+                    async with self._session_lock:
+                        if self._session is None:
+                            error = await self._restore_session(client)
+                            if error:
+                                return error
+                session = self._session
+                assert session is not None
+                headers = {"Authorization": f"Bearer {session.token}"}
                 resp = await client.post(f"/api/v1/agent/tools/{tool_name}", json=body, headers=headers)
         except httpx.TimeoutException:
-            self._record_transition("TRANSIENT_COMM_DROP", "connected", f"调用 {tool_name} 请求超时。")
+            self._record_transition("TRANSIENT_COMM_DROP", "disconnected_transient", f"调用 {tool_name} 请求超时。")
             return _bridge_error(
                 "WORKBENCH_TIMEOUT",
                 f"请求工作台工具 {tool_name} 超时，可稍后用 musicbox_request_status 检查或确认工作台是否仍在运行。",
@@ -239,17 +267,17 @@ class LoopbackAgentClient:
             )
             return payload
 
-        if resp.status_code == 401:
+        if resp.status_code == 401 and session == self._session:
             remote_boot = err_obj.get("server_boot_id")
             raw_reason = str(err_obj.get("reason_code") or err_code or "SESSION_CLOSED")
-            if isinstance(remote_boot, str) and remote_boot and self._server_boot_id and remote_boot != self._server_boot_id:
+            if isinstance(remote_boot, str) and remote_boot and session.boot_id and remote_boot != session.boot_id:
                 raw_reason = "PROCESS_RESTARTED"
                 err_obj = dict(err_obj)
                 err_obj["code"] = "PROCESS_RESTARTED"
                 err_obj["reason_code"] = "PROCESS_RESTARTED"
                 err_obj["message"] = "工作台后台进程已重启，原会话凭据已失效；请向工作台获取新的单次配对码重连。"
                 payload = {**payload, "error": err_obj}
-            # Drop stale in-memory token cleanly once session is permanently closed or restarted.
+            # Ignore this revoked credential locally. Another adapter may already have paired and saved a newer one.
             self.clear_session(reason_code=raw_reason, message=str(err_obj.get("message") or "会话已断开。"))
         return payload
 
