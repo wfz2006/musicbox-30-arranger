@@ -84,6 +84,7 @@ def create_app(
     async def api_import(
         file: UploadFile = File(...),
         initial_bpm: str | None = Form(default=None),
+        import_choice: list[str] | None = Form(default=None),
     ) -> dict[str, Any]:
         chunks: list[bytes] = []
         total = 0
@@ -99,7 +100,8 @@ def create_app(
                 )
             chunks.append(chunk)
         content = b"".join(chunks)
-        return import_uploaded_score(file.filename or "upload", content, initial_bpm=initial_bpm)
+        return import_uploaded_score(file.filename or "upload", content, initial_bpm=initial_bpm,
+                                     import_choices=frozenset(import_choice or ()))
 
     @app.post("/api/v1/arrange")
     async def api_arrange(payload: ArrangeRequest) -> dict[str, Any]:

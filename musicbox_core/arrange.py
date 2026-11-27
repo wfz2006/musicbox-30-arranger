@@ -1337,6 +1337,7 @@ def _finalize_variant_score(
                         "role": cur.role,
                         "midi": midi_val,
                         "pitch": pitch_name(midi_val),
+                        "measure": cur.source_refs[0].measure if cur.source_refs else None,
                         "onset_q": str(cur.onset_q),
                         "next_same_pitch_event_id": nxt.id,
                         "next_same_pitch_role": nxt.role,

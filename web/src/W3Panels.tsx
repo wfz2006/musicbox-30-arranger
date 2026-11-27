@@ -1,7 +1,7 @@
 import React from "react";
 import type { RuntimeArrangementGroup } from "./arrangementState";
 import type { QuantizationPreview } from "./quantize";
-import type { ScoreWire } from "./score";
+import { fractionToNumber, parseFraction, type ScoreWire } from "./score";
 import {
   resolveDurationClampTarget,
   resolveOctaveAdjustmentTarget,
@@ -15,14 +15,20 @@ interface ArrangeSummaryCardProps {
   onJumpToResolvedTarget: (
     target: Extract<ResolvedChangeTarget, { status: "matched" | "historical" }>
   ) => void;
+  onAuditionMeasure: (startQ: number, endQ: number) => void;
 }
+
+const EMPTY_CHANGES: Record<string, unknown>[] = [];
 
 export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
   group,
   activeVariant,
   activeTargetScore,
   onJumpToResolvedTarget,
+  onAuditionMeasure,
 }) => {
+  const [expanded, setExpanded] = React.useState(false);
+  const [locatedQ, setLocatedQ] = React.useState<number | null>(null);
   const sel = group.selected as Record<string, unknown> | null;
   const analysis = group.analysis as Record<string, unknown>;
   const melodySummary = (analysis.melody ?? {}) as Record<string, unknown>;
@@ -31,10 +37,10 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
 
   const sparseScore = group.sessions.sparse?.present?.score ?? group.snapshots.sparse;
   const flowingScore = group.sessions.flowing?.present?.score ?? group.snapshots.flowing;
-  const sparseMelCount = sparseScore ? sparseScore.events.filter((e) => e.role === "melody").length : 0;
-  const sparseAccCount = sparseScore ? sparseScore.events.filter((e) => e.role !== "melody").length : 0;
-  const flowingMelCount = flowingScore ? flowingScore.events.filter((e) => e.role === "melody").length : 0;
-  const flowingAccCount = flowingScore ? flowingScore.events.filter((e) => e.role !== "melody").length : 0;
+  const sparseMelCount = React.useMemo(() => sparseScore?.events.filter(e => e.role === "melody").length ?? 0, [sparseScore]);
+  const sparseAccCount = (sparseScore?.events.length ?? 0) - sparseMelCount;
+  const flowingMelCount = React.useMemo(() => flowingScore?.events.filter(e => e.role === "melody").length ?? 0, [flowingScore]);
+  const flowingAccCount = (flowingScore?.events.length ?? 0) - flowingMelCount;
 
   const chosenPart = String(analysis.selected_melody_part ?? group.options.resolved_part ?? "auto");
   const chosenStaff = analysis.selected_melody_staff ?? group.options.resolved_staff;
@@ -43,10 +49,36 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
 
   const octAdjustments = Array.isArray(activeVarChanges.melody_octave_adjustments)
     ? (activeVarChanges.melody_octave_adjustments as Array<Record<string, unknown>>)
-    : [];
-  const durationClamps = Array.isArray(activeVarChanges.duration_clamps_sample)
-    ? (activeVarChanges.duration_clamps_sample as Array<Record<string, unknown>>)
-    : [];
+    : EMPTY_CHANGES;
+  const clampRecords = activeVarChanges.duration_clamps ?? activeVarChanges.duration_clamps_sample;
+  const durationClamps = Array.isArray(clampRecords)
+    ? (clampRecords as Array<Record<string, unknown>>)
+    : EMPTY_CHANGES;
+  const totalClamps = Number(activeVarChanges.duration_clamped_count ?? durationClamps.length);
+  const originalVariant = group.snapshots[activeVariant];
+  const targetScore = activeTargetScore ?? (activeVariant === "flowing" ? flowingScore : sparseScore);
+  const bars = React.useMemo(() => targetScore?.measures.map(m => ({
+    number: m.measure_index + 1, start: fractionToNumber(parseFraction(m.start_q)), end: fractionToNumber(parseFraction(m.end_q)),
+  })) ?? [], [targetScore?.measures]);
+  const located = locatedQ === null ? undefined : bars.find(bar => bar.start <= locatedQ && locatedQ < bar.end);
+  // Transport ticks update the parent. Resolve against the current editorial revision only when it changes.
+  const rows = React.useMemo(() => {
+    function resolveRows(records: Record<string, unknown>[], resolve: typeof resolveDurationClampTarget) {
+      return (expanded ? records : records.slice(0, 4)).map(record => {
+        const resolved = resolve(record, targetScore);
+        const bar = resolved.status === "unlocatable" ? undefined
+          : bars.find(b => b.start <= resolved.targetOnsetNum && resolved.targetOnsetNum < b.end);
+        const source = record.measure ?? originalVariant?.events.find(ev => ev.id === record.event_id)?.source_refs?.[0]?.measure;
+        const label = `原谱 ${source ?? "未标记"} · 目标 ${bar?.number ?? "未标记"}`;
+        return { record, resolved, label };
+      });
+    }
+    return { octaves: resolveRows(octAdjustments, resolveOctaveAdjustmentTarget), clamps: resolveRows(durationClamps, resolveDurationClampTarget) };
+  }, [bars, durationClamps, expanded, octAdjustments, originalVariant, targetScore]);
+  function locate(target: Extract<ResolvedChangeTarget, {status: "matched" | "historical"}>) {
+    setLocatedQ(target.targetOnsetNum);
+    onJumpToResolvedTarget(target);
+  }
   const dedupMerged = Number(activeVarChanges.simultaneous_same_pitch_merged ?? 0);
   const accStats = (activeVarChanges.accompaniment_stats ?? {}) as Record<string, unknown>;
   const harmonySum = (activeVarChanges.harmony_window_summary ?? {}) as Record<string, unknown>;
@@ -115,14 +147,18 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
               <strong>已记录改编取舍:</strong>{" "}
               {octAdjustments.length > 0 ? `八度折返 ${octAdjustments.length} 处` : ""}
               {octAdjustments.length > 0 && durationClamps.length > 0 ? " · " : ""}
-              {durationClamps.length > 0 ? `同音重击缩时值 ${durationClamps.length} 处` : ""}
+              {totalClamps > 0 ? `同音重击缩时值 ${totalClamps} 处` : ""}
               {dedupMerged > 0 ? ` · 同刻同音合并 ${dedupMerged} 处` : ""}
             </div>
-            <div className="evidence-chips">
-              {octAdjustments.slice(0, 4).map((adj, idx) => {
-                const targetScore =
-                  activeTargetScore ?? (activeVariant === "flowing" ? flowingScore : sparseScore);
-                const resolved = resolveOctaveAdjustmentTarget(adj, targetScore);
+            {(octAdjustments.length > 4 || durationClamps.length > 4) &&
+              <button type="button" className="btn btn-small" aria-expanded={expanded} data-testid="change-list-toggle"
+                onClick={() => setExpanded(!expanded)}>{expanded ? "收起明细" : "展开全部改动"}</button>}
+            {durationClamps.length < totalClamps && <p>此旧工程保存了 {durationClamps.length} 处缩时明细。</p>}
+            {located && <button type="button" className="btn btn-small" data-testid="change-audition"
+              onClick={() => onAuditionMeasure(located.start, located.end)}>
+              循环试听第 {located.number} 小节</button>}
+            <div className="evidence-chips" style={expanded ? {maxHeight: "22rem", overflowY: "auto"} : undefined}>
+              {rows.octaves.map(({resolved, label}, idx) => {
                 if (resolved.status === "unlocatable") {
                   return (
                     <span
@@ -132,7 +168,7 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
                       data-locatable="false"
                       title={resolved.reason}
                     >
-                      八度折返: {resolved.rawPitchLabel} → {resolved.assignedPitchLabel} · 无可定位拍位
+                      八度折返: {resolved.rawPitchLabel} → {resolved.assignedPitchLabel} · 无可定位拍位 · {label}
                     </span>
                   );
                 }
@@ -146,18 +182,16 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
                     data-target-status={resolved.status}
                     data-target-onset-q={resolved.targetOnsetQ}
                     data-target-midi={resolved.assignedMidi ?? ""}
-                    onClick={() => onJumpToResolvedTarget(resolved)}
+                    onClick={() => locate(resolved)}
                   >
                     八度@{resolved.targetOnsetQ}q: {resolved.rawPitchLabel} →{" "}
                     {resolved.assignedPitchLabel}
+                    {" · "}{label}
                     {resolved.status === "historical" ? "（原落点）" : ""}
                   </button>
                 );
               })}
-              {durationClamps.slice(0, 4).map((cl, idx) => {
-                const targetScore =
-                  activeTargetScore ?? (activeVariant === "flowing" ? flowingScore : sparseScore);
-                const resolved = resolveDurationClampTarget(cl, targetScore);
+              {rows.clamps.map(({record: cl, resolved, label}, idx) => {
                 if (resolved.status === "unlocatable") {
                   return (
                     <span
@@ -167,7 +201,7 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
                       data-locatable="false"
                       title={resolved.reason}
                     >
-                      缩时 {resolved.assignedPitchLabel} · 无可定位拍位
+                      缩时 {resolved.assignedPitchLabel} · 无可定位拍位 · {label}
                     </span>
                   );
                 }
@@ -180,10 +214,11 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
                     data-locatable="true"
                     data-target-status={resolved.status}
                     data-target-onset-q={resolved.targetOnsetQ}
-                    onClick={() => onJumpToResolvedTarget(resolved)}
+                    onClick={() => locate(resolved)}
                   >
                     缩时@{resolved.targetOnsetQ}q {resolved.assignedPitchLabel}:{" "}
                     {String(cl.clamped_from_q)}→{String(cl.clamped_to_q)}
+                    {" · "}{label}
                     {resolved.status === "historical" ? "（原落点）" : ""}
                   </button>
                 );

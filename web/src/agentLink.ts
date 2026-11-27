@@ -58,7 +58,7 @@ export interface AgentActivityEntry {
   requestId: string;
   timestamp: string;
   reason: string;
-  status: "applied" | "no_change" | "rejected";
+  status: "applied" | "no_change" | "rejected" | "proposed";
   summaryText: string;
   errorCode?: string;
   errorMessage?: string;

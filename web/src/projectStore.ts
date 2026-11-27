@@ -1,3 +1,4 @@
+import { blobToBase64 } from "./api";
 import { normalizeEditorTracks, stripEditorTracks } from "./editorTracks";
 import { clampVolume, normalizeAuditionTimbre, type AuditionTimbre } from "./playback";
 import { cmpFraction, parseFraction, type ScoreWire } from "./score";
@@ -44,6 +45,17 @@ export interface ProjectQuantizedSourceV1 {
   score: ScoreWire;
 }
 
+export interface ProjectPhraseComparison {
+  id: string;
+  name: string;
+  slotKey: string;
+  fromMeasure: number;
+  toMeasure: number;
+  before: ScoreWire;
+  after: ScoreWire;
+  summary?: string;
+}
+
 export interface ProjectV1 {
   schema_version: 1;
   project_id: string;
@@ -72,6 +84,7 @@ export interface ProjectV1 {
   custom_draft?: ScoreWire | null;
   quantized_source?: ProjectQuantizedSourceV1 | null;
   source_roles_v1?: VoiceDraft;
+  phrase_comparisons?: ProjectPhraseComparison[];
 }
 
 export interface ProjectStorageAdapter {
@@ -89,6 +102,7 @@ export class ProjectFormatError extends Error {
 const DB_NAME = "musicbox_workbench_v1";
 const STORE_NAME = "projects";
 const RECENT_KEY = "recent_project";
+const COMPRESSION_THRESHOLD = 8 * 1024 * 1024;
 
 const FORBIDDEN_PATH_KEYS = new Set([
   "source_path",
@@ -234,6 +248,32 @@ function normalizePreviewSettings(raw: unknown): PreviewSettingsV1 {
     loopStartQ,
     loopEndQ,
   };
+}
+
+function readPhraseComparisons(raw: unknown): ProjectPhraseComparison[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw new ProjectFormatError("工程的乐句对照列表格式无效。");
+  const ids = new Set<string>();
+  return raw.map((item, index) => {
+    const label = `乐句对照 ${index + 1}`;
+    if (
+      !item || typeof item.id !== "string" || !item.id.trim() || ids.has(item.id) ||
+      typeof item.name !== "string" || typeof item.slotKey !== "string" || !item.slotKey ||
+      !Number.isSafeInteger(item.fromMeasure) || !Number.isSafeInteger(item.toMeasure) ||
+      item.fromMeasure < 1 || item.toMeasure < item.fromMeasure
+    ) throw new ProjectFormatError(`${label} 的标识或小节范围无效。`);
+    ids.add(item.id);
+    return {
+      id: item.id,
+      name: stripPathsDeep(item.name.trim()) || label,
+      slotKey: item.slotKey,
+      fromMeasure: item.fromMeasure,
+      toMeasure: item.toMeasure,
+      before: assertValidScoreWire(item.before, `${label} 原稿`),
+      after: assertValidScoreWire(item.after, `${label} 改稿`),
+      ...(typeof item.summary === "string" ? { summary: stripPathsDeep(item.summary) } : {}),
+    };
+  });
 }
 
 export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
@@ -394,6 +434,7 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
         : undefined;
 
   const sourceRoles = sanitizeVoiceDraft(obj.source_roles_v1, source?.score ?? null);
+  const comparisons = readPhraseComparisons(obj.phrase_comparisons);
   return {
     schema_version: 1,
     project_id:
@@ -428,6 +469,7 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
     ...(customDraft !== undefined ? { custom_draft: customDraft } : {}),
     ...(quantizedSource !== undefined ? { quantized_source: quantizedSource } : {}),
     ...(sourceRoles ? { source_roles_v1: sourceRoles } : {}),
+    ...(comparisons ? { phrase_comparisons: comparisons } : {}),
   };
 }
 
@@ -449,6 +491,7 @@ export function buildProjectSnapshot(params: {
   customDraft?: ScoreWire | null;
   quantizedSource?: ProjectQuantizedSourceV1 | null;
   sourceRoles?: VoiceDraft | null;
+  phraseComparisons?: ProjectPhraseComparison[];
 }): ProjectV1 {
   const isManual = params.mode === "manual";
   return validateAndSanitizeProject({
@@ -477,22 +520,77 @@ export function buildProjectSnapshot(params: {
     ...(params.customDraft && !isManual ? { custom_draft: params.customDraft } : {}),
     ...(params.quantizedSource && !isManual ? { quantized_source: params.quantizedSource } : {}),
     ...(params.sourceRoles && !isManual ? { source_roles_v1: params.sourceRoles } : {}),
+    ...(params.phraseComparisons?.length ? { phrase_comparisons: params.phraseComparisons } : {}),
   });
 }
 
 export function serializeProjectFile(project: ProjectV1): string {
   const clean = validateAndSanitizeProject(project);
-  return `${JSON.stringify(clean, null, 2)}\n`;
+  return `${JSON.stringify(clean)}\n`;
 }
 
-export function parseProjectFile(rawJson: string): ProjectV1 {
-  let parsed: unknown;
+function parseJson(rawJson: string): unknown {
   try {
-    parsed = JSON.parse(rawJson);
+    return JSON.parse(rawJson);
   } catch (err) {
     throw new ProjectFormatError(`工程文件 JSON 解析失败: ${String(err)}`);
   }
-  return validateAndSanitizeProject(parsed);
+}
+
+export function parseProjectFile(rawJson: string): ProjectV1 {
+  return validateAndSanitizeProject(parseJson(rawJson));
+}
+
+// Small projects retain the plain JSON format understood by older workbenches.
+async function compressLargeProject(plain: Blob): Promise<Blob | null> {
+  if (plain.size < COMPRESSION_THRESHOLD || typeof CompressionStream === "undefined") return null;
+  const zipped = await new Response(plain.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+  const envelope = {
+    schema_version: 2,
+    encoding: "gzip+base64",
+    byte_length: plain.size,
+    payload: await blobToBase64(zipped),
+  };
+  const packed = new Blob([JSON.stringify(envelope)], { type: "application/json;charset=utf-8" });
+  return packed.size < plain.size ? packed : null;
+}
+
+export async function encodeProjectFile(project: ProjectV1): Promise<Blob> {
+  const plain = new Blob([serializeProjectFile(project)], { type: "application/json;charset=utf-8" });
+  return (await compressLargeProject(plain)) ?? plain;
+}
+
+export async function decodeProjectFile(file: Blob): Promise<ProjectV1> {
+  const parsed = parseJson(await file.text());
+  if (!parsed || typeof parsed !== "object" || !("schema_version" in parsed) || parsed.schema_version !== 2) {
+    return validateAndSanitizeProject(parsed);
+  }
+  const entry = parsed as Record<string, unknown>;
+  const size = entry.byte_length;
+  if (entry.encoding !== "gzip+base64" || typeof entry.payload !== "string" ||
+      typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) {
+    throw new ProjectFormatError("工程压缩格式或长度无效。");
+  }
+  if (typeof DecompressionStream === "undefined") throw new ProjectFormatError("请用新版 Chrome 或 Edge 打开压缩工程。");
+  let json: string;
+  try {
+    const binary = atob(entry.payload);
+    const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0));
+    let count = 0;
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))
+      .pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          count += chunk.byteLength;
+          if (count > size) throw new Error("length mismatch");
+          controller.enqueue(chunk);
+        },
+      }));
+    json = await new Response(stream).text();
+    if (count !== size) throw new Error("length mismatch");
+  } catch {
+    throw new ProjectFormatError("工程压缩数据损坏或不完整。");
+  }
+  return parseProjectFile(json);
 }
 
 function createIndexedDbStorageAdapter(): ProjectStorageAdapter {
@@ -521,35 +619,44 @@ function createIndexedDbStorageAdapter(): ProjectStorageAdapter {
     });
   };
 
+  async function write(key: string, project: ProjectV1): Promise<void> {
+    const packed = await compressLargeProject(new Blob([JSON.stringify(project)]));
+    const db = await openDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const putReq = tx.objectStore(STORE_NAME).put(packed ?? project, key);
+        putReq.onerror = () => reject(putReq.error ?? new Error("写入 IndexedDB 失败。"));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 事务失败。"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 事务中止。"));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  // A large compression job must not overtake a later edit or a switch of the active project.
+  let pendingWrite = Promise.resolve();
   return {
-    async put(key: string, value: ProjectV1): Promise<void> {
-      const db = await openDatabase();
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(STORE_NAME, "readwrite");
-          const store = tx.objectStore(STORE_NAME);
-          const putReq = store.put(value, key);
-          putReq.onerror = () => reject(putReq.error ?? new Error("写入 IndexedDB 失败。"));
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 事务失败。"));
-          tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 事务中止。"));
-        });
-      } finally {
-        db.close();
-      }
+    put(key: string, value: ProjectV1): Promise<void> {
+      const next = pendingWrite.then(() => write(key, value));
+      pendingWrite = next.catch(() => {});
+      return next;
     },
     async get(key: string): Promise<ProjectV1 | null> {
       const db = await openDatabase();
       try {
-        return await new Promise<ProjectV1 | null>((resolve, reject) => {
+        const stored = await new Promise<ProjectV1 | Blob | null>((resolve, reject) => {
           const tx = db.transaction(STORE_NAME, "readonly");
           const store = tx.objectStore(STORE_NAME);
           const getReq = store.get(key);
-          getReq.onsuccess = () => resolve((getReq.result as ProjectV1 | undefined) ?? null);
+          getReq.onsuccess = () => resolve(getReq.result ?? null);
           getReq.onerror = () => reject(getReq.error ?? new Error("读取 IndexedDB 失败。"));
           tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 读取事务失败。"));
           tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 读取事务中止。"));
         });
+        return stored instanceof Blob ? await decodeProjectFile(stored) : stored;
       } finally {
         db.close();
       }
@@ -557,18 +664,26 @@ function createIndexedDbStorageAdapter(): ProjectStorageAdapter {
   };
 }
 
+const defaultStorage = createIndexedDbStorageAdapter();
+
 export async function saveProject(
   project: ProjectV1,
-  storage: ProjectStorageAdapter = createIndexedDbStorageAdapter()
+  storage: ProjectStorageAdapter = defaultStorage
 ): Promise<void> {
   const sanitized = validateAndSanitizeProject(project);
   await storage.put(RECENT_KEY, sanitized);
 }
 
 export async function loadRecentProject(
-  storage: ProjectStorageAdapter = createIndexedDbStorageAdapter()
+  storage: ProjectStorageAdapter = defaultStorage
 ): Promise<ProjectV1 | null> {
-  const raw = await storage.get(RECENT_KEY);
+  let raw: ProjectV1 | null;
+  try {
+    raw = await storage.get(RECENT_KEY);
+  } catch (error) {
+    if (error instanceof ProjectFormatError) return null;
+    throw error;
+  }
   if (!raw) return null;
   try {
     return validateAndSanitizeProject(raw);

@@ -26,6 +26,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from inspect_notation_midi import inspect_notation_durations  # noqa: E402
+from musicbox_core.repeats import expand_written_repeats
 
 LEGACY_AUDITOR_PATH = TOOLS_DIR / "audit_musicxml.py"
 
@@ -351,7 +352,18 @@ def _parse_optional_initial_bpm(raw: F | int | str | None) -> F | None:
     return bpm
 
 
-def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> ScoreIR:
+IMPORT_CHOICE_CODES = {
+    "written_order": {"unexpanded_navigation"},
+    "omit_grace": {"unresolved_grace"},
+    "written_notes": {"unresolved_ornament"},
+    "written_pitch": {"unresolved_octave_shift"},
+    "written_tempo": {"unresolved_playback_text"},
+    "repair_ties": {"orphan_tie_stop", "broken_tie_chain", "unclosed_tie"},
+}
+
+
+def load_score(path: Path | str, initial_bpm: F | int | str | None = None,
+               *, import_choices: frozenset[str] = frozenset()) -> ScoreIR:
     """Parse a MusicXML (.musicxml/.xml/.mxl) file into an exact-rational ScoreIR.
 
     When initial_bpm is supplied and the XML has no initial tempo at or before onset 0,
@@ -366,6 +378,9 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
         )
 
     parsed_initial_bpm = _parse_optional_initial_bpm(initial_bpm)
+    if not import_choices.issubset(IMPORT_CHOICE_CODES):
+        raise UnsupportedScoreError("未知的导入处理选择。", [{"code": "unknown_import_choice"}])
+    resolved_codes = {code for choice in import_choices for code in IMPORT_CHOICE_CODES[choice]}
     am = _load_legacy_auditor()
     try:
         file_bytes = score_path.read_bytes()
@@ -373,6 +388,7 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
         raw_xml = _read_musicxml_source_bytes(score_path)
         parsed = am.parse_text(raw_xml)
         part_names, note_index_by_key, extra_blockers = _inspect_aux_xml_structure(raw_xml)
+        measure_map = [] if "written_order" in import_choices else expand_written_repeats(raw_xml, parsed, parsed_initial_bpm)
     except UnsupportedScoreError:
         raise
     except (ET.ParseError, ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
@@ -383,7 +399,14 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
 
     blockers: list[dict[str, Any]] = []
     for err in parsed["errors"]:
-        if err.get("code") in STRUCTURAL_BLOCKER_CODES:
+        if err.get("code") == "unresolved_playback_text" and any(
+            s in err.get("text", "") for s in ("d.c.", "d.s.", "da capo", "dal segno")
+        ):
+            # A written D.C. / D.S. is navigation, not a request to ignore expressive tempo text.
+            if "written_order" in import_choices:
+                continue
+            blockers.append(dict(err))
+        elif err.get("code") in STRUCTURAL_BLOCKER_CODES and err["code"] not in resolved_codes:
             blockers.append(dict(err))
     blockers.extend(extra_blockers)
 
@@ -393,6 +416,8 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
     part_strikes: list[dict[str, Any]] = []
 
     for ev in events_sorted:
+        if ev["grace"] and "omit_grace" in import_choices:
+            continue
         midi_frac = F(ev["midi"])
         if midi_frac.denominator != 1:
             blockers.append(
@@ -407,7 +432,7 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
             )
             continue
         midi_int = int(midi_frac)
-        note_idx = note_index_by_key.get((ev["part"], ev["measure_index"], ev["order"]), ev["order"] + 1)
+        note_idx = note_index_by_key.get((ev["part"], ev.get("written_measure_index", ev["measure_index"]), ev["order"]), ev["order"] + 1)
         ref = SourceRef(
             part=ev["part"],
             measure=str(ev["measure"]),
@@ -422,9 +447,11 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
         )
 
         key = (ev["part"], str(ev["voice"]), midi_int)
-        if "stop" in ev["ties"]:
-            prev = active.pop(key, None)
-            if prev is None or prev["end_q"] != F(ev["onset"]):
+        previous = active.get(key)
+        continuation = "stop" in ev["ties"] and previous is not None and previous["end_q"] == F(ev["onset"])
+        if "stop" in ev["ties"] and not continuation:
+            active.pop(key, None)
+            if "repair_ties" not in import_choices:
                 blockers.append(
                     {
                         "code": "orphan_tie_stop",
@@ -436,12 +463,14 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
                     }
                 )
                 continue
+        if continuation:
+            prev = active.pop(key)
             prev["duration_q"] += F(ev["dur"])
             prev["end_q"] = prev["onset_q"] + prev["duration_q"]
             prev["refs"].append(ref)
             chain = prev
         else:
-            if key in active:
+            if key in active and "repair_ties" not in import_choices:
                 old = active.pop(key)
                 blockers.append(
                     {
@@ -454,6 +483,7 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
                         "previous_measure": old["refs"][-1].measure,
                     }
                 )
+            active.pop(key, None)
             chain = {
                 "part": ev["part"],
                 "part_index": int(ev["part_index"]),
@@ -471,7 +501,7 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
         if "start" in ev["ties"]:
             active[key] = chain
 
-    for unclosed in active.values():
+    for unclosed in active.values() if "repair_ties" not in import_choices else ():
         last_ref = unclosed["refs"][-1]
         blockers.append(
             {
@@ -663,6 +693,10 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None) -> Sc
         "source_transpositions": transpositions_recorded,
         "raw_pitched_notehead_count": len(parsed["events"]),
     }
+    if measure_map:
+        meta["playback_measure_map"] = measure_map
+    if import_choices:
+        meta["import_choices"] = sorted(import_choices)
     if supplied_initial_tempo is not None:
         meta["initial_bpm_assumption"] = {
             "onset_q": "0",

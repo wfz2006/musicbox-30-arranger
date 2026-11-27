@@ -33,6 +33,7 @@ import {
   type PolledAgentCommand,
 } from "./agentLink";
 import { AgentCollaborationPanel } from "./AgentCollaborationPanel";
+import { ImportDiagnostics, RepeatSourceMap } from "./ImportDiagnostics";
 import {
   ApiError,
   analyzeVoiceRoles,
@@ -128,9 +129,10 @@ import {
   buildProjectSnapshot,
   cleanFilenameOnly,
   loadRecentProject,
-  parseProjectFile,
+  decodeProjectFile,
   saveProject,
-  serializeProjectFile,
+  encodeProjectFile,
+  type ProjectPhraseComparison,
   type PreviewSettingsV1,
   type ProjectQuantizedSourceV1,
   type ProjectSourceV1,
@@ -172,6 +174,8 @@ import {
   type WorkspaceOwnership,
 } from "./score";
 import { ArrangeSummaryCard, DraftConflictModal, InitialBpmPromptCard, QuantizePreviewModal } from "./W3Panels";
+import { buildPhraseCandidate, type PhraseRequest } from "./phrase";
+import { PhraseWorkspace, matchesPhraseScore } from "./PhraseWorkspace";
 
 const FALLBACK_ALLOWED_PITCHES = [
   53, 55, 60, 62, 64, 65, 67, 69, 70, 71,
@@ -275,6 +279,22 @@ export const App: React.FC = () => {
   });
 
   const [projectId, setProjectId] = useState<string>(() => makeProjectId());
+  const [phraseComparisons, setPhraseComparisons] = useState<ProjectPhraseComparison[]>([]);
+  const [phraseError, setPhraseError] = useState<string | null>(null);
+  const [selectedPhraseId, setSelectedPhraseId] = useState("");
+  const [phraseOpen, setPhraseOpen] = useState(false);
+  const phrasePanelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (phraseOpen) phrasePanelRef.current?.scrollIntoView({ block: "nearest" });
+  }, [phraseOpen, selectedPhraseId]);
+  const phraseComparisonsRef = useRef(phraseComparisons);
+  function loadPhrases(items: ProjectPhraseComparison[]) {
+    phraseComparisonsRef.current = items;
+    setPhraseComparisons(items);
+    setSelectedPhraseId("");
+    setPhraseError(null);
+    setPhraseOpen(items.length > 0);
+  }
   const projectIdRef = useRef<string>(projectId);
   projectIdRef.current = projectId;
   const profileRef = useRef<ProfileWire>(profile);
@@ -310,7 +330,12 @@ export const App: React.FC = () => {
     openMode: "auto_piano" | "box_draft";
     locationMsg: string;
     bpmDraft: string;
+    choices: readonly string[];
     importSeq: number;
+  } | null>(null);
+  const [importFailure, setImportFailure] = useState<{
+    file: File; openMode: "auto_piano" | "box_draft"; initialBpm?: string;
+    importSeq: number; choices: readonly string[]; issues: IssueWire[]; message: string;
   } | null>(null);
   const [infeasibleInfo, setInfeasibleInfo] = useState<InfeasibleArrangeInfo | null>(null);
   const [draftConflictOpen, setDraftConflictOpen] = useState<boolean>(false);
@@ -1176,6 +1201,7 @@ export const App: React.FC = () => {
   }, []);
 
   const claimImportOwnership = useCallback(() => {
+    setImportFailure(null);
     const myImportSeq = ownershipRef.current.importSeq + 1;
     ownershipRef.current = {
       ...ownershipRef.current,
@@ -1339,6 +1365,7 @@ export const App: React.FC = () => {
       customDraft: customSess?.present?.score ?? null,
       quantizedSource: quantizedSourceRef.current,
       sourceRoles: voiceDraftRef.current,
+      phraseComparisons: phraseComparisonsRef.current,
     });
   }, [
     projectId,
@@ -1393,6 +1420,7 @@ export const App: React.FC = () => {
     sourceScore,
     voiceDraft,
     currentPreviewSettings,
+    phraseComparisons,
     projectTitle,
     buildCurrentProjectSnapshot,
     persistSnapshotToIdb,
@@ -1786,6 +1814,7 @@ export const App: React.FC = () => {
       setLatestSelectionSeq(nextSelectionSeq);
 
       setProjectId(project.project_id);
+      loadPhrases(project.phrase_comparisons ?? []);
       projectIdRef.current = project.project_id;
       setProjectTitle(project.title);
       setProjectMode(project.mode);
@@ -2347,6 +2376,30 @@ export const App: React.FC = () => {
   const agentBatchHandlerRef = useRef(applyAgentBatchInWindow);
   agentBatchHandlerRef.current = applyAgentBatchInWindow;
 
+  function proposePhrase(request: PhraseRequest) {
+    const base = targetRevisionRef.current;
+    if (!base || activeViewRef.current === "source") throw new Error("请先选择可编辑的盒谱版本。");
+    const candidate = buildPhraseCandidate(base.score, profileRef.current, base.revisionId, request);
+    const entry: ProjectPhraseComparison = {
+      id: crypto.randomUUID(), name: candidate.name, summary: candidate.summary,
+      slotKey: formatCollabSlotKey(activeViewRef.current, activeGroupIdRef.current),
+      fromMeasure: request.from_measure, toMeasure: request.to_measure,
+      before: candidate.before, after: candidate.after,
+    };
+    userInteractedRef.current = true;
+    const next = [...phraseComparisonsRef.current, entry];
+    phraseComparisonsRef.current = next;
+    setPhraseComparisons(next);
+    setSelectedPhraseId(entry.id);
+    setPhraseOpen(true);
+    if (isNarrowDesktop) setRightDrawerOpen(true);
+    setPhraseError(null);
+    updateHasUnsavedChanges(true);
+    return { entry, candidate };
+  }
+  const proposePhraseRef = useRef(proposePhrase);
+  proposePhraseRef.current = proposePhrase;
+
   const executeBlankNewScore = useCallback(() => {
     closeCollabSession("已新建工程，原 AI 协作会话已断开。", true, "PROJECT_SWITCHED");
     const blank = createInitialBlankScore();
@@ -2383,6 +2436,7 @@ export const App: React.FC = () => {
     const blankProjId = makeProjectId();
     projectIdRef.current = blankProjId;
     setProjectId(blankProjId);
+    loadPhrases([]);
     setProjectTitle("未命名八音盒作品");
     setProjectMode("manual");
     setInitialVariants({});
@@ -2471,6 +2525,7 @@ export const App: React.FC = () => {
       const nextImportedProjectId = makeProjectId();
       projectIdRef.current = nextImportedProjectId;
       setProjectId(nextImportedProjectId);
+      loadPhrases([]);
       setProjectTitle(cleanFilenameOnly(fileName, "未命名八音盒作品").replace(/\.[^.]+$/, "") || "未命名八音盒作品");
       setInitialVariants({});
       arrangementGroupsRef.current = [];
@@ -2617,11 +2672,10 @@ export const App: React.FC = () => {
     const savedContextEpoch = startEpoch;
     const savedMutationSeq = startMutationSeq;
     const savedAutosaveSeq = autosaveSeqRef.current;
-    const jsonStr = serializeProjectFile(snap);
-    const blob = new Blob([jsonStr], { type: "application/json;charset=utf-8" });
     const safeName = (snap.title || "musicbox_project").replace(/[<>:"/\\|?*]+/g, "_");
     saveBusyRef.current = true;
     try {
+      const blob = await encodeProjectFile(snap);
       const outcome = await saveClientFile(blob, `${safeName}.musicbox.json`, "project");
       const sameProject = ownershipRef.current.contextEpoch === savedContextEpoch;
       const sameRevision = editMutationSeqRef.current === savedMutationSeq;
@@ -2672,6 +2726,11 @@ export const App: React.FC = () => {
         contextEpoch: savedContextEpoch,
         mutationSeq: savedMutationSeq,
       };
+    } catch (err) {
+      if (ownershipRef.current.contextEpoch === startEpoch) {
+        setGlobalError(`保存工程失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { fileWritten: false, savedCurrentRevision: false, contextEpoch: startEpoch, mutationSeq: startMutationSeq };
     } finally {
       saveBusyRef.current = false;
     }
@@ -2689,13 +2748,14 @@ export const App: React.FC = () => {
     file: File,
     openMode: "auto_piano" | "box_draft",
     myImportSeq: number,
-    initialBpm?: string
+    initialBpm?: string,
+    choices: readonly string[] = []
   ) => {
     try {
       const lower = file.name.toLowerCase();
       const kind: "midi" | "musicxml" =
         lower.endsWith(".mid") || lower.endsWith(".midi") ? "midi" : "musicxml";
-      const res = await importScoreFile(file, initialBpm);
+      const res = await importScoreFile(file, initialBpm, choices);
       if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
         return;
       }
@@ -2734,13 +2794,17 @@ export const App: React.FC = () => {
             openMode,
             locationMsg: locMsg,
             bpmDraft: "120",
+            choices,
             importSeq: myImportSeq,
           });
         } else {
           setPendingInitialBpmPrompt(null);
         }
-        const detail = err.issues.length > 0 ? ` (${err.issues[0].message})` : "";
-        setGlobalError(`导入失败 [${err.code}]: ${err.message}${detail}`);
+        const message = err.issues.length
+          ? `《${file.name}》导入失败 [${err.code}] · ${err.issues.length} 处问题`
+          : `导入失败 [${err.code}]: ${err.message}`;
+        setImportFailure({ file, openMode, importSeq: myImportSeq, initialBpm, choices, issues: err.issues, message });
+        setGlobalError(message);
       } else {
         setPendingInitialBpmPrompt(null);
         setGlobalError(`导入失败: ${String(err)}`);
@@ -2772,7 +2836,7 @@ export const App: React.FC = () => {
     userInteractedRef.current = true;
     const myImportSeq = claimImportOwnership();
     setGlobalError(null);
-    await executeOwnedUpload(promptState.file, promptState.openMode, myImportSeq, promptState.bpmDraft);
+    await executeOwnedUpload(promptState.file, promptState.openMode, myImportSeq, promptState.bpmDraft, promptState.choices);
   };
 
   const handleOpenProjectFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2784,11 +2848,7 @@ export const App: React.FC = () => {
     const myImportSeq = claimImportOwnership();
     setGlobalError(null);
     try {
-      const text = await file.text();
-      if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
-        return;
-      }
-      const parsed = parseProjectFile(text);
+      const parsed = await decodeProjectFile(file);
       if (!isOwnedImport(ownershipRef.current, myImportSeq)) {
         return;
       }
@@ -3577,6 +3637,50 @@ export const App: React.FC = () => {
     playerRef.current?.setLoop(nextEnabled, safeStart, safeEnd);
   };
 
+  function auditionPhrase(score: ScoreWire, start: number, end: number) {
+    const player = playerRef.current;
+    if (!player) return;
+    player.pause();
+    handleLoopChange(true, start, end);
+    setScrollTrigger(prev => ({ q: start, seq: (prev?.seq ?? 0) + 1 }));
+    // Both takes use the current slot's audition mix; only their notes differ.
+    void player.playScoreFrom(score, start).catch(err => setGlobalError(String(err)));
+  }
+
+  function focusPhrase(item: ProjectPhraseComparison) {
+    const measure = item.before.measures[item.fromMeasure - 1];
+    if (measure) {
+      const q = fractionToNumber(parseFraction(measure.start_q));
+      setScrollTrigger(prev => ({ q, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  }
+
+  function adoptPhrase(item: ProjectPhraseComparison) {
+    const present = editorSessionRef.current.present;
+    if (!present || item.slotKey !== formatCollabSlotKey(activeViewRef.current, activeGroupIdRef.current)
+      || !matchesPhraseScore(present.score, item.before)) {
+      setPhraseError("当前谱面与候选基准已不同，请重新生成。");
+      return;
+    }
+    playerRef.current?.pause();
+    const next = applyScoreMutationCommand(editorSessionRef.current, () => item.after);
+    if (!next.changed) return;
+    syncSessionCommit(next.session, []);
+    focusPhrase(item);
+    setPhraseError(null);
+    setEditorNotice(`已采用「${item.name}」，可一次撤销。`);
+  }
+
+  function discardPhrase(id: string) {
+    playerRef.current?.pause();
+    const next = phraseComparisonsRef.current.filter(item => item.id !== id);
+    phraseComparisonsRef.current = next;
+    setPhraseComparisons(next);
+    setSelectedPhraseId("");
+    setPhraseError(null);
+    updateHasUnsavedChanges(true);
+  }
+
   const handleSelectActiveTrack = useCallback((trackId: string) => {
     const resolved = resolveValidActiveTrackId(targetRevisionRef.current?.score, trackId);
     activeTrackIdRef.current = resolved;
@@ -4191,7 +4295,8 @@ export const App: React.FC = () => {
         const expectedRevision = String(cmd.payload.expected_revision ?? "");
         const reason = String(cmd.payload.reason ?? "").trim();
         const requestId = String(cmd.payload.request_id ?? "");
-        const operations = (Array.isArray(cmd.payload.operations) ? cmd.payload.operations : []) as AgentEditOp[];
+        const operations = (Array.isArray(cmd.payload.operations) ? cmd.payload.operations : []) as
+          Array<AgentEditOp | (PhraseRequest & {op: "propose_phrase"})>;
 
         if (collabBindingRef.current.token !== expectedRevision) {
           return failResult(
@@ -4307,7 +4412,45 @@ export const App: React.FC = () => {
           );
         }
 
-        const commitRes = agentBatchHandlerRef.current(expectedRevision, operations);
+        const proposal = operations.find(op => op?.op === "propose_phrase");
+        if (proposal?.op === "propose_phrase") {
+          if (operations.length !== 1) return failResult("INVALID_OPERATION", "乐句候选须单独提交。");
+          try {
+            const { entry, candidate } = proposePhraseRef.current(proposal);
+            const first = candidate.changes[0];
+            const activity: AgentActivityEntry = {
+              id: cmd.command_id, requestId, reason, status: "proposed",
+              timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+              summaryText: `待试听「${entry.name}」：${entry.summary}`,
+              affectedMeasures: [...new Set(candidate.changes.map(change => change.measure))],
+              focusOnsetQ: first?.onsetQ ?? null, focusMidi: first?.fromMidi ?? null, focusNoteId: first?.noteId ?? null,
+            };
+            setAgentActivityFeed(prev => [activity, ...prev].slice(0, 20));
+            if (first && followAgentEditsRef.current && !playingRef.current && !controlsBusyRef.current &&
+                !anyModalOpenRef.current && activeBusyGesturesRef.current.size === 0) {
+              setAgentFocusRequest({
+                q: fractionToNumber(parseFraction(first.onsetQ)), midi: first.fromMidi,
+                noteIds: candidate.changedIds, deletedMarkers: [], onlyIfOffscreen: true, seq: ++agentFocusSeqRef.current,
+              });
+            }
+            const out = okResult({
+              status: "proposed", request_id: requestId, revision: expectedRevision,
+              candidate_id: entry.id, name: entry.name, summary: candidate.summary,
+              changed_note_count: candidate.changedIds.length,
+              changed_note_ids: candidate.changedIds.slice(0, 32),
+              awaiting_user_adoption: true,
+            }, leaseToken);
+            appliedAgentRequestsRef.current.set(requestId, out.resultPayload);
+            if (appliedAgentRequestsRef.current.size > 128) {
+              const oldest = appliedAgentRequestsRef.current.keys().next().value;
+              if (oldest !== undefined) appliedAgentRequestsRef.current.delete(oldest);
+            }
+            return out;
+          } catch (err) {
+            return failResult("INVALID_OPERATION", err instanceof Error ? err.message : String(err));
+          }
+        }
+        const commitRes = agentBatchHandlerRef.current(expectedRevision, operations as AgentEditOp[]);
 
         const nowLabel = new Date().toLocaleTimeString("zh-CN", {
           hour: "2-digit",
@@ -5259,6 +5402,15 @@ export const App: React.FC = () => {
           {globalError && (
             <div className="global-banner global-banner--error" role="alert" data-testid="global-error">
               {globalError}
+              {importFailure?.message === globalError && isOwnedImport(ownershipRef.current, importFailure.importSeq) &&
+                importFailure.issues.length > 0 &&
+                <ImportDiagnostics key={importFailure.importSeq} issues={importFailure.issues} busy={isImporting} retry={(selected) => {
+                  const { file, openMode, initialBpm, choices } = importFailure;
+                  const seq = claimImportOwnership();
+                  setGlobalError(null);
+                  setPendingInitialBpmPrompt(null);
+                  void executeOwnedUpload(file, openMode, seq, initialBpm, [...choices, ...selected]);
+                }} />}
             </div>
           )}
 
@@ -5365,6 +5517,7 @@ export const App: React.FC = () => {
                     源谱音符: {sourceScore.event_count} · 总拍: {sourceScore.total_q}q · 小节:{" "}
                     {sourceScore.measure_count}
                   </div>
+                  <RepeatSourceMap mapping={sourceScore.metadata.playback_measure_map} />
                   <div className="tabular-num muted-copy">
                     速度:{" "}
                     {sourceScore.tempos.map((t) => `@${t.onset_q}q=${t.quarter_bpm}BPM`).join(" → ")}
@@ -5981,6 +6134,17 @@ export const App: React.FC = () => {
               <div className="stage-tools-bar">
                 {!isReadOnlyView ? (
                   <div className="editor-actions-bar">
+                    <button type="button" className="btn btn-small" data-testid="phrase-open"
+                      aria-expanded={phraseOpen && (!isNarrowDesktop || rightDrawerOpen)}
+                      onClick={() => {
+                        if (phraseOpen && (!isNarrowDesktop || rightDrawerOpen)) {
+                          setPhraseOpen(false);
+                          return;
+                        }
+                        setPhraseOpen(true);
+                        if (isNarrowDesktop) setRightDrawerOpen(true);
+                        requestAnimationFrame(() => phrasePanelRef.current?.scrollIntoView({ block: "nearest" }));
+                      }}>乐句编配</button>
                     <button
                       type="button"
                       className={`btn btn-small ${rollTool === "draw" ? "btn-primary" : ""}`}
@@ -6276,6 +6440,23 @@ export const App: React.FC = () => {
               )}
             </div>
 
+            {phraseOpen && displayedScore && targetRevision && !isReadOnlyView && (
+              <div ref={phrasePanelRef}>
+                <PhraseWorkspace key={projectId + formatCollabSlotKey(activeView, activeGroupId)}
+                  items={phraseComparisons.filter(item => item.slotKey === formatCollabSlotKey(activeView, activeGroupId))}
+                  score={displayedScore} revision={targetRevision.revisionId}
+                  selectedId={selectedPhraseId} selectedNotes={selectedIds} error={phraseError}
+                  lastUndoScore={editorSession.past.at(-1)?.score} onSelect={item => {
+                    setSelectedPhraseId(item.id);
+                    setPhraseError(null);
+                    focusPhrase(item);
+                  }}
+                  onGenerate={req => { try { focusPhrase(proposePhrase(req).entry); } catch (err) { setPhraseError(String(err instanceof Error ? err.message : err)); } }}
+                  onAudition={auditionPhrase} onAdopt={adoptPhrase} onDiscard={discardPhrase}
+                  onUndo={item => { playerRef.current?.pause(); handleUndo(); focusPhrase(item); }}
+                  onLocate={change => jumpToSourceLocationOnset(change.onsetQ, change.toMidi ?? change.fromMidi)} />
+              </div>
+            )}
             <NoteInspectorPanel
               selectedEvent={selectedEvent}
               selectedCount={selectedIds.length}
@@ -6296,10 +6477,12 @@ export const App: React.FC = () => {
             {activeGroup && (activeView === "sparse" || activeView === "flowing") && (
               <section className="panel-card">
                 <ArrangeSummaryCard
+                  key={activeGroup.groupId + activeView}
                   group={activeGroup}
                   activeVariant={activeView}
                   activeTargetScore={displayedScore}
                   onJumpToResolvedTarget={handleJumpToResolvedChangeTarget}
+                  onAuditionMeasure={(start, end) => displayedScore && auditionPhrase(displayedScore, start, end)}
                 />
               </section>
             )}

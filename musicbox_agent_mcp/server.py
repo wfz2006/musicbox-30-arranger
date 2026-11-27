@@ -20,6 +20,8 @@ _SERVER_INSTRUCTIONS = (
     "3. 使用 musicbox_inspect_score 分段检查需要的小节（单次最多 8 小节，必要时用 next_cursor 翻页），修改时引用准确 note_id；若遇到 REVISION_CONFLICT，先重新调用 musicbox_get_context 获取最新 revision。\n"
     "4. 提交编辑时使用 musicbox_apply_batch，必须携带最新 expected_revision、唯一 request_id、简短中文 reason 和不超过 32 条 operations。"
     "每批成功后，立即按回执返回的新 revision 检查其中的 live_hints 与 live_hint_count（若 live_hints_truncated 为 true，须用 musicbox_validate(expected_revision) 查看完整问题）。\n"
+    "用户要求乐句试改、对照试听或减少某段伴奏时，在 apply_batch 单独提交 propose_phrase，指定小节范围和 lock_melody。"
+    "回执 proposed 表示候选已送到工作台，由用户试听并采用。\n"
     "5. 修谱原则：结合问题码（如 repeat_gap / duplicate_strike / pitch_not_in_profile）、event_ids、midi、onset_q、previous_onset_q、gap_q 检查所涉小节与全轨同音间隔，"
     "分小批修正，优先保留主旋律线条与原始节奏；若某个问题无法安全消除，不要盲删主音，向用户明确报告所在小节与原因。\n"
     "6. 客户侧 live_hints 仅作即时反馈，权威校验绑定当时谱面版本。完成一轮编配或结束前，务必调用 musicbox_validate(expected_revision) 确认通过（MIDI/MusicXML 导出以全谱全轨合流后的同一后端校验为准），再向用户汇报修改前后对照。"
@@ -85,12 +87,28 @@ class AppendMeasuresOp(BaseModel):
     count: int = Field(ge=1, le=4, description="在谱尾追加空小节数量（单次 1..4）。")
 
 
+class ProposePhraseOp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["propose_phrase"]
+    from_measure: int = Field(ge=1)
+    to_measure: int = Field(ge=1)
+    mode: Literal["thin_accompaniment", "octave_up", "octave_down", "match_register"] = "thin_accompaniment"
+    lock_melody: bool = True
+    name: str | None = Field(default=None, max_length=80)
+    track_id: str | None = None
+    melody_track_id: str | None = None
+    selected_note_ids: list[str] | None = None
+    reference_from_measure: int | None = Field(default=None, ge=1)
+
+
 AgentOperation = Union[
     AddNoteOp,
     UpdateNoteOp,
     DeleteNoteOp,
     AssignTrackOp,
     AppendMeasuresOp,
+    ProposePhraseOp,
 ]
 
 
@@ -179,7 +197,8 @@ def build_mcp_server(client: LoopbackAgentClient) -> MCPServer:
         description=(
             "将一批针对真实音符事件与试听音轨的操作（最多 32 条）作为单次可撤销事务提交到工作台当前草稿。"
             "必须携带最新 expected_revision 与唯一 request_id（同 request_id 相同内容可幂等重放）。"
-            "仅支持 add_note / update_note / delete_note / assign_track / append_measures。"
+            "支持 add_note / update_note / delete_note / assign_track / append_measures。"
+            "也可单独提交 propose_phrase 生成待试听候选，默认保护主旋律，用户采用后才改变当前谱面。"
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,

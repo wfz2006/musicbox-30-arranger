@@ -60,10 +60,12 @@ export async function fetchProfile(): Promise<ProfileWire> {
 
 export async function importScoreFile(
   file: File,
-  initialBpm?: string
+  initialBpm?: string,
+  choices: readonly string[] = []
 ): Promise<{ score: ScoreWire }> {
   const form = new FormData();
   form.append("file", file);
+  for (const choice of choices) form.append("import_choice", choice);
   if (initialBpm !== undefined && initialBpm.trim() !== "") {
     form.append("initial_bpm", initialBpm.trim());
   }
@@ -186,7 +188,7 @@ declare global {
   }
 }
 
-async function blobToBase64(blob: Blob): Promise<string> {
+export async function blobToBase64(blob: Blob): Promise<string> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   const chunkSize = 0x8000;
   const parts: string[] = [];

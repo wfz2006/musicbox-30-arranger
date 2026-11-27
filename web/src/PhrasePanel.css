@@ -1,0 +1,52 @@
+.phrase-fields,
+.phrase-result {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.65rem;
+}
+
+.phrase-fields label {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  font-size: 0.78rem;
+}
+
+.phrase-fields input:not([type="checkbox"]),
+.phrase-fields select {
+  width: 100%;
+  min-width: 0;
+  padding: 0.28rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.32rem;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.phrase-fields .phrase-check,
+.phrase-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.phrase-range {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+.phrase-result {
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.phrase-result p,
+.phrase-error { margin: 0; }
+.phrase-error { color: var(--err-fg); }
+.phrase-diff summary { cursor: pointer; }
+.phrase-diff ul { max-height: 12rem; overflow-y: auto; padding-inline-start: 1rem; }

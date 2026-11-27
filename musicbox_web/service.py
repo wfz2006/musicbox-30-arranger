@@ -10,6 +10,7 @@ from musicbox_core.exporter import export_score_file
 from musicbox_core.importer import load_score
 from musicbox_core.midi_import import load_midi
 from musicbox_core.model import UnsupportedScoreError, serialize_rationals
+from musicbox_web.import_diagnostics import describe_import_issue
 from musicbox_core.voice_roles import suggest_source_roles
 from musicbox_core.validation import validate_arrangement_midi, validate_score_file
 from musicbox_web.contracts import (
@@ -72,6 +73,7 @@ def import_uploaded_score(
     filename: str,
     content: bytes,
     initial_bpm: str | None = None,
+    import_choices: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Parse an uploaded .mid/.midi/.musicxml/.xml/.mxl file into a sanitized ScoreWire dict."""
     if not content:
@@ -98,17 +100,17 @@ def import_uploaded_score(
             score = (
                 load_midi(tmp_path)
                 if ext in (".mid", ".midi")
-                else load_score(tmp_path, initial_bpm=initial_bpm)
+                else load_score(tmp_path, initial_bpm=initial_bpm, import_choices=import_choices)
             )
         except UnsupportedScoreError as exc:
             sanitized_issues = _strip_local_paths(
                 [
-                    {
+                    describe_import_issue({
                         "code": issue.get("code", "unsupported_input"),
                         "message": issue.get("detail") or issue.get("message") or exc.message,
                         "event_ids": issue.get("event_ids", []),
                         **{k: v for k, v in issue.items() if k not in ("path", "source_path", "code", "message", "event_ids")},
-                    }
+                    })
                     for issue in exc.issues
                 ]
             )

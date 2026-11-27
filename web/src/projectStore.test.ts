@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildProjectSnapshot,
+  decodeProjectFile,
+  encodeProjectFile,
   loadRecentProject,
   parseProjectFile,
   ProjectFormatError,
@@ -30,6 +32,46 @@ function createMemoryStorage(): {
 }
 
 describe("ProjectV1 serialization, validation, and IndexedDB adapter", () => {
+  it("opens legacy JSON and round-trips nine candidate groups and phrase comparisons through a compact file", async () => {
+    const original = newScore("稻香");
+    original.events.push({
+      id: "lead", midi: 72, onset_q: "0", duration_q: "1", velocity: 88,
+      part: "P1", role: "melody", voice: "1", staff: "1", source_refs: [],
+    });
+    const groups = Array.from({ length: 9 }, (_, i) => {
+      const edited = structuredClone(original);
+      edited.events[0].velocity = 70 + i;
+      return {
+        group_id: `g${i + 1}`, label: `方案 ${i + 1}`, created_at: "2026-11-27", options: {},
+        selected: null, analysis: {}, changes: { audit: "sample".repeat(160_000) },
+        snapshots: { sparse: original }, edited_variants: { sparse: edited }, active_variant: "sparse" as const,
+      };
+    });
+    const comparison = {
+      id: "cmp", name: "A/B 副歌", slotKey: "sparse:g5", fromMeasure: 1, toMeasure: 1,
+      before: original, after: groups[4].edited_variants.sparse, summary: "试奏降低力度",
+    };
+    const snapshot = buildProjectSnapshot({
+      projectId: "nine", title: "稻香", mode: "arranged", source: { filename: "稻香.mid", kind: "midi", score: original },
+      variants: {}, activeScore: groups[8].edited_variants.sparse, arrangementGroups: groups, activeGroupId: "g9",
+      activeVariantKey: "sparse", phraseComparisons: [comparison],
+      previewSettings: { timbre: "piano", volume: 0.6, loopEnabled: false, loopStartQ: 0, loopEndQ: 4 },
+    });
+    const legacy = await decodeProjectFile(new Blob([JSON.stringify(snapshot, null, 2)]));
+    const file = await encodeProjectFile(legacy);
+    const envelope = JSON.parse(await file.text());
+    expect(envelope.encoding).toBe("gzip+base64");
+    expect(file.size).toBeLessThan(envelope.byte_length);
+    const restored = await decodeProjectFile(file);
+    expect(restored).toEqual(legacy);
+    expect(restored.phrase_comparisons?.[0].name).toBe("A/B 副歌");
+    expect(restored.arrangement_groups?.map(g => g.edited_variants.sparse?.events[0].velocity))
+      .toEqual([70, 71, 72, 73, 74, 75, 76, 77, 78]);
+    for (const malformed of [{ ...envelope, byte_length: 100 }, { ...envelope, payload: envelope.payload.slice(0, -16) }]) {
+      await expect(decodeProjectFile(new Blob([JSON.stringify(malformed)]))).rejects.toThrow(ProjectFormatError);
+    }
+  });
+
   it("saves manual score with null source, empty variants, preview settings, and strips paths without trusted pass tickets", async () => {
     const score = newScore("Handmade Song");
     score.events.push({
