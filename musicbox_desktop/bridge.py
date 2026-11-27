@@ -18,11 +18,13 @@ from musicbox_desktop.runtime import is_desktop_origin, sanitize_save_filename
 logger = logging.getLogger("musicbox_desktop")
 
 MAX_DESKTOP_SAVE_BYTES = 50 * 1024 * 1024
+MAX_DESKTOP_WAV_BYTES = 180 * 1024 * 1024
 
 SAVE_DIALOG_SPECS = {
     "project": ("保存八音盒工程", "八音盒工程文件 (*.musicbox.json)|*.musicbox.json", "musicbox.json"),
     "midi": ("导出三十音八音盒 MIDI", "标准 MIDI (*.mid)|*.mid", "mid"),
     "musicxml": ("导出三十音八音盒 MusicXML", "MusicXML 乐谱 (*.musicxml)|*.musicxml", "musicxml"),
+    "wav": ("导出试听 WAV", "立体声音频 (*.wav)|*.wav", "wav"),
 }
 
 _MB_YESNO = 0x00000004
@@ -68,6 +70,8 @@ def _enforce_expected_suffix(chosen_path: Path, kind: str) -> Path:
         if name_lower.endswith(".musicxml"):
             return chosen_path
         return chosen_path.with_name(f"{chosen_path.name}.musicxml")
+    if kind == "wav":
+        return chosen_path if name_lower.endswith(".wav") else chosen_path.with_name(f"{chosen_path.name}.wav")
     raise ValueError(f"Unsupported save kind: {kind!r}")
 
 
@@ -318,7 +322,7 @@ class DesktopSaveBridge:
         return {"accepted": True}
 
     def save_workbench_file(self, kind: str, suggested_filename: str, content_b64: str) -> dict[str, str]:
-        """Save .musicbox.json, .mid, or .musicxml via a confirmed native SaveFileDialog path."""
+        """Save a workbench project, score or WAV via a confirmed native SaveFileDialog path."""
         if kind not in SAVE_DIALOG_SPECS:
             return {"status": "error", "error": f"不支持的桌面保存类型: {kind}"}
 
@@ -330,14 +334,18 @@ class DesktopSaveBridge:
 
         if not isinstance(content_b64, str) or not content_b64:
             return {"status": "error", "error": "待保存内容为空。"}
+        byte_limit = MAX_DESKTOP_WAV_BYTES if kind == "wav" else MAX_DESKTOP_SAVE_BYTES
+        limit_message = f"保存文件超过 {byte_limit // (1024 * 1024)} MiB 上限。"
+        if len(content_b64) > 4 * ((byte_limit + 2) // 3):
+            return {"status": "error", "error": limit_message}
 
         try:
             raw_bytes = base64.b64decode(content_b64.encode("ascii"), validate=True)
         except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
             return {"status": "error", "error": f"待保存数据编码无效: {exc}"}
 
-        if len(raw_bytes) > MAX_DESKTOP_SAVE_BYTES:
-            return {"status": "error", "error": "保存文件超过 50 MB 上限。"}
+        if len(raw_bytes) > byte_limit:
+            return {"status": "error", "error": limit_message}
 
         clean_default = sanitize_save_filename(suggested_filename, kind)
         title, file_filter, default_ext = SAVE_DIALOG_SPECS[kind]

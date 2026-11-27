@@ -281,6 +281,11 @@ def sanitize_save_filename(raw_name: str, kind: str) -> str:
         cleaned = (cleaned.strip(" .") or "musicbox_export")
         return f"{cleaned}.mid"
 
+    if kind == "wav":
+        if lower.endswith(".wav"):
+            cleaned = cleaned[:-4]
+        return f"{cleaned.strip(' .') or 'musicbox_audio'}.wav"
+
     if kind == "musicxml":
         for suffix in (".musicxml", ".xml", ".mxl"):
             if lower.endswith(suffix):

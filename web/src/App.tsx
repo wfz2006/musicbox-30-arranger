@@ -108,8 +108,12 @@ import {
   type HistoricalMarker,
 } from "./pianoRoll";
 import { NoteInspectorPanel } from "./NoteInspectorPanel";
+import { ArrangementTimeline } from "./ArrangementTimeline";
 import { RuleAndExportPanel } from "./RuleAndExportPanel";
 import { TrackMixerPanel } from "./TrackMixerPanel";
+import { MixConsole } from "./MixConsole";
+import { renderAuditionWav } from "./wavExport";
+import type { TrackSettingsPatch } from "./editorTracks";
 import {
   getFocusableElements,
   resolveModalCycleFocusTarget,
@@ -128,16 +132,18 @@ import {
 import {
   buildProjectSnapshot,
   cleanFilenameOnly,
-  loadRecentProject,
   decodeProjectFile,
-  saveProject,
   encodeProjectFile,
+  type ProjectContent,
+  type ProjectNamedVersion,
   type ProjectPhraseComparison,
   type PreviewSettingsV1,
   type ProjectQuantizedSourceV1,
   type ProjectSourceV1,
   type ProjectV1,
 } from "./projectStore";
+import { loadLastLibraryProject, noteLibraryOpened, saveLibraryProject } from "./projectLibraryStore";
+import { ProjectLibrary, ProjectVersions } from "./ProjectLibrary";
 import { countOffGridEvents, previewMidiQuantization, type QuantizationPreview } from "./quantize";
 import {
   applyExportCancelled,
@@ -279,6 +285,22 @@ export const App: React.FC = () => {
   });
 
   const [projectId, setProjectId] = useState<string>(() => makeProjectId());
+  const [namedVersions, setNamedVersions] = useState<ProjectNamedVersion[]>([]);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [positionWrite, setPositionWrite] = useState(0);
+  const positionSaveTimerRef = useRef<number | null>(null);
+  const seekingWithPointerRef = useRef(false);
+  const [autosavePending, setAutosavePending] = useState(false);
+  const libraryButtonRef = useRef<HTMLButtonElement>(null);
+  const versionsButtonRef = useRef<HTMLButtonElement>(null);
+  const versionsDialogRef = useRef<HTMLDialogElement>(null);
+  const versionAudioRef = useRef<HTMLAudioElement>(null);
+  const versionAudioUrlRef = useRef<string | null>(null);
+  const versionAuditionSeqRef = useRef(0);
+  const [versionAudioLabel, setVersionAudioLabel] = useState("");
+  const [versionWriting, setVersionWriting] = useState(false);
+  const versionWritingRef = useRef(false);
   const [phraseComparisons, setPhraseComparisons] = useState<ProjectPhraseComparison[]>([]);
   const [phraseError, setPhraseError] = useState<string | null>(null);
   const [selectedPhraseId, setSelectedPhraseId] = useState("");
@@ -377,6 +399,11 @@ export const App: React.FC = () => {
   const [zoomPxPerQ, setZoomPxPerQ] = useState<number>(36);
   const [snapDen, setSnapDen] = useState<number>(4);
   const [rollTool, setRollTool] = useState<"draw" | "select">("draw");
+  const [workspaceView, setWorkspaceView] = useState<"roll" | "mixer">("roll");
+  const [dismissedNoteId, setDismissedNoteId] = useState<string | null>(null);
+  const workspaceRulesRef = useRef<HTMLDetailsElement | null>(null);
+  const rollTabRef = useRef<HTMLButtonElement | null>(null);
+  const mixTabRef = useRef<HTMLButtonElement | null>(null);
   const [activePaletteMidi, setActivePaletteMidi] = useState<number>(72);
   const [scrollTrigger, setScrollTrigger] = useState<{
     q: number;
@@ -390,6 +417,8 @@ export const App: React.FC = () => {
 
   const [importMenuOpen, setImportMenuOpen] = useState<boolean>(false);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
+  const [renderingAudio, setRenderingAudio] = useState(false);
+  const renderingAudioRef = useRef(false);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
@@ -397,7 +426,7 @@ export const App: React.FC = () => {
     typeof window !== "undefined" ? window.innerWidth < 1220 : false
   );
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(false);
-  const anyModalOpen = Boolean(pendingAction || quantizePreview || draftConflictOpen);
+  const anyModalOpen = Boolean(pendingAction || quantizePreview || draftConflictOpen || libraryOpen || versionsOpen);
   const isDrawerModalOpen = isNarrowDesktop && rightDrawerOpen && !anyModalOpen;
 
   const importMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -511,6 +540,7 @@ export const App: React.FC = () => {
   const [agentFocusRequest, setAgentFocusRequest] = useState<AgentFollowFocusRequest | null>(null);
   const agentFocusSeqRef = useRef<number>(0);
   const lastDeletedMarkersRef = useRef<AgentDeletedMarker[]>([]);
+  const lastAgentRevisionRef = useRef<{ id: string; notes: string[] } | null>(null);
   const [collabPollEpoch, setCollabPollEpoch] = useState<number>(0);
   const [allowSourceReadDraft, setAllowSourceReadDraft] = useState<boolean>(false);
   const allowSourceReadRef = useRef<boolean>(false);
@@ -1215,6 +1245,26 @@ export const App: React.FC = () => {
   const autosaveSeqRef = useRef<number>(0);
   const pendingRestoreHydrationRef = useRef<boolean>(false);
 
+  const saveEditorPosition = useCallback((defer = false) => {
+    if (positionSaveTimerRef.current !== null) {
+      window.clearTimeout(positionSaveTimerRef.current);
+      positionSaveTimerRef.current = null;
+    }
+    if (!defer) {
+      setPositionWrite(value => value + 1);
+      return;
+    }
+    const id = projectIdRef.current;
+    positionSaveTimerRef.current = window.setTimeout(() => {
+      positionSaveTimerRef.current = null;
+      if (projectIdRef.current === id) setPositionWrite(value => value + 1);
+    }, 240);
+  }, []);
+
+  useEffect(() => () => {
+    if (positionSaveTimerRef.current !== null) window.clearTimeout(positionSaveTimerRef.current);
+  }, []);
+
   const isImporting = importingSeq !== null;
   const isCurrentArrangeBusy =
     arrangeBusy !== null &&
@@ -1366,6 +1416,12 @@ export const App: React.FC = () => {
       quantizedSource: quantizedSourceRef.current,
       sourceRoles: voiceDraftRef.current,
       phraseComparisons: phraseComparisonsRef.current,
+      namedVersions,
+      editorPosition: {
+        playheadQ: playheadSource.getSnapshot(),
+        trackId: activeTrackIdRef.current,
+        view: activeViewRef.current,
+      },
     });
   }, [
     projectId,
@@ -1383,14 +1439,17 @@ export const App: React.FC = () => {
     loopEnabled,
     loopStartQ,
     loopEndQ,
+    namedVersions,
+    playheadSource,
   ]);
 
   const persistSnapshotToIdb = useCallback(async (snapshot: ProjectV1) => {
     const seq = ++autosaveSeqRef.current;
     const expectedEpoch = ownershipRef.current.contextEpoch;
+    setAutosavePending(true);
     reportDesktopDraftState(true, false, "");
     try {
-      await saveProject(snapshot);
+      await saveLibraryProject(snapshot);
       if (seq === autosaveSeqRef.current && ownershipRef.current.contextEpoch === expectedEpoch) {
         setAutosaveError(null);
         reportDesktopDraftState(false, false, "");
@@ -1403,6 +1462,8 @@ export const App: React.FC = () => {
         );
         reportDesktopDraftState(false, true, msg);
       }
+    } finally {
+      if (seq === autosaveSeqRef.current) setAutosavePending(false);
     }
   }, []);
 
@@ -1411,7 +1472,7 @@ export const App: React.FC = () => {
       pendingRestoreHydrationRef.current = false;
       return;
     }
-    if (!userInteractedRef.current) return;
+    if (!userInteractedRef.current || versionWritingRef.current) return;
     const snap = buildCurrentProjectSnapshot();
     if (!snap) return;
     void persistSnapshotToIdb(snap);
@@ -1422,6 +1483,7 @@ export const App: React.FC = () => {
     currentPreviewSettings,
     phraseComparisons,
     projectTitle,
+    positionWrite,
     buildCurrentProjectSnapshot,
     persistSnapshotToIdb,
   ]);
@@ -1785,7 +1847,7 @@ export const App: React.FC = () => {
   );
 
   const activateProject = useCallback(
-    (project: ProjectV1, markClean = true) => {
+    (project: ProjectV1, markClean = true, trackOpening = true) => {
       closeCollabSession("已加载或切换工程，原 AI 协作会话已断开。", true, "PROJECT_SWITCHED");
       const newEpoch = ownershipRef.current.contextEpoch + 1;
       const nextImportSeq = ownershipRef.current.importSeq + 1;
@@ -1814,6 +1876,10 @@ export const App: React.FC = () => {
       setLatestSelectionSeq(nextSelectionSeq);
 
       setProjectId(project.project_id);
+      setNamedVersions(project.named_versions ?? []);
+      if (trackOpening) void noteLibraryOpened(project.project_id).catch(error => {
+        if (projectIdRef.current === project.project_id) setAutosaveError(String(error));
+      });
       loadPhrases(project.phrase_comparisons ?? []);
       projectIdRef.current = project.project_id;
       setProjectTitle(project.title);
@@ -1898,11 +1964,15 @@ export const App: React.FC = () => {
         boxSessionRef.current = null;
       }
 
+      if (project.editor_position?.view === "source" && project.source && project.mode === "arranged") {
+        initialSlot = "source";
+        initialSess = createEditorSession(null);
+      }
       activeGroupIdRef.current = chosenGroupId;
       setActiveGroupId(chosenGroupId);
       activeViewRef.current = initialSlot;
       setActiveView(initialSlot);
-      activeTrackIdRef.current = resolveValidActiveTrackId(initialSess.present?.score, MELODY_TRACK_ID);
+      activeTrackIdRef.current = resolveValidActiveTrackId(initialSess.present?.score, project.editor_position?.trackId ?? MELODY_TRACK_ID);
       setActiveTrackId(activeTrackIdRef.current);
       setImportTrackSelection(null);
 
@@ -1933,6 +2003,10 @@ export const App: React.FC = () => {
 
       const freshRev = initialSess.present;
       const shown = freshRev?.score ?? project.source?.score ?? project.active_revision.score;
+      const restoredQ = Math.max(0, Math.min(
+        project.editor_position?.playheadQ ?? 0, fractionToNumber(parseFraction(shown.total_q))
+      ));
+      sourceAnchorQRef.current = mapTargetToSourcePosition(formatFraction(numberToFraction(restoredQ, 480)), initialScale);
       ownershipRef.current = {
         contextEpoch: newEpoch,
         importSeq: nextImportSeq,
@@ -1945,9 +2019,10 @@ export const App: React.FC = () => {
       setEditorSession(initialSess);
       syncCollabBinding();
       setSelectedIds(shown.events[0] ? [shown.events[0].id] : []);
-      setPlayheadQ(0);
-      setPlayheadSec(0);
-      playheadSource.set(0);
+      setPlayheadQ(restoredQ);
+      setPlayheadSec(quarterToSeconds(restoredQ, shown.tempos));
+      playheadSource.set(restoredQ);
+      setScrollTrigger(prev => ({ q: restoredQ, seq: (prev?.seq ?? 0) + 1 }));
       updateHasUnsavedChanges(!markClean);
       setBpmDraft(shown.tempos[0]?.quarter_bpm ?? "120");
       playerRef.current?.updateScoreMetadata(shown);
@@ -2145,7 +2220,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const mountOwnership = { ...ownershipRef.current };
     let cancelled = false;
-    void loadRecentProject().then((recent) => {
+    void loadLastLibraryProject().then((recent) => {
       if (cancelled || !recent) return;
       if (
         userInteractedRef.current ||
@@ -2158,7 +2233,9 @@ export const App: React.FC = () => {
       pendingRestoreHydrationRef.current = true;
       userInteractedRef.current = true;
       activateProject(recent, true);
-      setEditorNotice(`已从浏览器缓存自动恢复最近工程「${recent.title}」`);
+      setEditorNotice(`已从项目库恢复最近工程「${recent.title}」`);
+    }).catch(error => {
+      if (!cancelled) setAutosaveError(`本地项目库读取失败：${String(error)}`);
     });
     return () => {
       cancelled = true;
@@ -2341,6 +2418,17 @@ export const App: React.FC = () => {
       );
       if (res.ok && res.status === "applied") {
         const deletedMarkers: AgentDeletedMarker[] = [];
+        const updated = res.stats.updatedNoteIds;
+        const afterEvents = new Map(res.nextSession.present?.score.events.map(ev => [ev.id, ev]));
+        for (const id of updated) {
+          const from = beforeEventsMap.get(id);
+          const to = afterEvents.get(id);
+          if (!from || !to || (from.onset_q === to.onset_q && from.midi === to.midi)) continue;
+          deletedMarkers.push({
+            id, q: fractionToNumber(parseFraction(from.onset_q)), durationQ: fractionToNumber(parseFraction(from.duration_q)),
+            midi: from.midi, label: `原落点 ${midiToName(from.midi)}`, kind: "previous",
+          });
+        }
         for (const delId of res.stats.deletedNoteIds) {
           const prevEv = beforeEventsMap.get(delId);
           if (!prevEv) continue;
@@ -2357,6 +2445,13 @@ export const App: React.FC = () => {
           }
         }
         lastDeletedMarkersRef.current = deletedMarkers;
+        const newRevision = res.nextSession.present?.revisionId;
+        if (newRevision) {
+          lastAgentRevisionRef.current = {
+            id: newRevision,
+            notes: [...new Set([...res.createdNoteIds, ...updated, ...res.stats.reassignedNoteIds, ...res.stats.deletedNoteIds])],
+          };
+        }
 
         const nextIdsSet = new Set(res.nextSession.present?.score.events.map((ev) => ev.id) ?? []);
         const filteredSelection = selectedIdsRef.current.filter((id) => nextIdsSet.has(id));
@@ -2436,6 +2531,8 @@ export const App: React.FC = () => {
     const blankProjId = makeProjectId();
     projectIdRef.current = blankProjId;
     setProjectId(blankProjId);
+    setNamedVersions([]);
+    void noteLibraryOpened(blankProjId).catch(error => setAutosaveError(String(error)));
     loadPhrases([]);
     setProjectTitle("未命名八音盒作品");
     setProjectMode("manual");
@@ -2525,6 +2622,8 @@ export const App: React.FC = () => {
       const nextImportedProjectId = makeProjectId();
       projectIdRef.current = nextImportedProjectId;
       setProjectId(nextImportedProjectId);
+      setNamedVersions([]);
+      void noteLibraryOpened(nextImportedProjectId).catch(error => setAutosaveError(String(error)));
       loadPhrases([]);
       setProjectTitle(cleanFilenameOnly(fileName, "未命名八音盒作品").replace(/\.[^.]+$/, "") || "未命名八音盒作品");
       setInitialVariants({});
@@ -2743,6 +2842,89 @@ export const App: React.FC = () => {
     }
     executeBlankNewScore();
   };
+
+  async function flushActiveToLibrary() {
+    const snapshot = buildCurrentProjectSnapshot();
+    if (snapshot) await saveLibraryProject(snapshot);
+  }
+
+  async function openLibraryProject(project: ProjectV1) {
+    if (project.project_id !== projectIdRef.current) {
+      await flushActiveToLibrary();
+      await noteLibraryOpened(project.project_id);
+      userInteractedRef.current = true;
+      activateProject(project, true, false);
+      setEditorNotice(`已打开「${project.title}」`);
+    }
+    setLibraryOpen(false);
+  }
+
+  async function newLibraryProject() {
+    await flushActiveToLibrary();
+    executeBlankNewScore();
+    setLibraryOpen(false);
+  }
+
+  function clearVersionAudio() {
+    versionAuditionSeqRef.current++;
+    versionAudioRef.current?.pause();
+    versionAudioRef.current?.removeAttribute("src");
+    if (versionAudioUrlRef.current) URL.revokeObjectURL(versionAudioUrlRef.current);
+    versionAudioUrlRef.current = null;
+    setVersionAudioLabel("");
+  }
+
+  function closeVersions() {
+    if (versionWritingRef.current) return;
+    clearVersionAudio();
+    versionsDialogRef.current?.close();
+    setVersionsOpen(false);
+    versionsButtonRef.current?.focus();
+  }
+
+  async function auditionVersion(snapshot: ProjectContent, from: number, to: number) {
+    clearVersionAudio();
+    playerRef.current?.pause();
+    const requestId = versionAuditionSeqRef.current;
+    const score = snapshot.active_revision.score;
+    const first = score.measures[from - 1];
+    const last = score.measures[to - 1];
+    if (!first || !last) throw new Error("请选择两份乐谱共有的小节。");
+    const blob = await renderAuditionWav(score, {
+      ...snapshot.preview_settings,
+      fromQ: fractionToNumber(parseFraction(first.start_q)),
+      toQ: fractionToNumber(parseFraction(last.end_q)),
+    });
+    const audio = versionAudioRef.current;
+    if (requestId !== versionAuditionSeqRef.current || !audio) return;
+    const url = URL.createObjectURL(blob);
+    versionAudioUrlRef.current = url;
+    audio.src = url;
+    setVersionAudioLabel(`第 ${from}–${to} 小节`);
+    try { await audio.play(); } catch { /* Manual playback stays available. */ }
+  }
+
+  async function commitProjectVersion(project: ProjectV1, restore: boolean) {
+    if (versionWritingRef.current) return;
+    versionWritingRef.current = true;
+    setVersionWriting(true);
+    const epoch = ownershipRef.current.contextEpoch;
+    try {
+      await saveLibraryProject(project);
+      if (ownershipRef.current.contextEpoch !== epoch || projectIdRef.current !== project.project_id) return;
+      if (restore) {
+        clearVersionAudio();
+        activateProject(project, false);
+        setEditorNotice("已恢复一个新版本。恢复前的工作稿仍可比较。");
+      } else {
+        setNamedVersions(project.named_versions ?? []);
+        updateHasUnsavedChanges(true);
+      }
+    } finally {
+      versionWritingRef.current = false;
+      setVersionWriting(false);
+    }
+  }
 
   const executeOwnedUpload = async (
     file: File,
@@ -3381,6 +3563,19 @@ export const App: React.FC = () => {
       selectedIds.filter((id) => remainingIds.has(id)),
       { skipCollabHeartbeat: Boolean(collabSessionRef.current) }
     );
+    const agentRevision = lastAgentRevisionRef.current;
+    if (agentRevision?.id === before.present.revisionId && agentRevision.notes.length > 0) {
+      const affected = new Set(agentRevision.notes);
+      const ghosts = before.present.score.events.filter(ev => affected.has(ev.id) && !remainingIds.has(ev.id));
+      setAgentFocusRequest({
+        q: 0, onlyIfOffscreen: true, scroll: false, kind: "undo", seq: ++agentFocusSeqRef.current,
+        noteIds: agentRevision.notes.filter(id => remainingIds.has(id)),
+        deletedMarkers: ghosts.map(ev => ({
+          id: ev.id, q: fractionToNumber(parseFraction(ev.onset_q)), durationQ: fractionToNumber(parseFraction(ev.duration_q)),
+          midi: ev.midi, label: `撤销新增 ${midiToName(ev.midi)}`, kind: "undo",
+        })),
+      });
+    }
     if (collabSessionRef.current) {
       pauseCollabSession("已因人工撤销自动暂停 AI 写入；如需继续请点击「恢复写入」。", {
         reasonCode: "UNDO_PAUSED",
@@ -3465,6 +3660,34 @@ export const App: React.FC = () => {
     if (!rev) return;
     setGlobalError(null);
     await validateRevisionOwned(rev, ownershipRef.current.contextEpoch);
+  };
+
+  const handleExportAudio = async () => {
+    const score = targetRevisionRef.current?.score;
+    if (!score?.events.length || renderingAudioRef.current) return;
+    const epoch = ownershipRef.current.contextEpoch;
+    const slot = activeViewRef.current;
+    const groupId = activeGroupIdRef.current;
+    const isCurrent = () => ownershipRef.current.contextEpoch === epoch &&
+      activeViewRef.current === slot && activeGroupIdRef.current === groupId;
+    renderingAudioRef.current = true;
+    setRenderingAudio(true);
+    setGlobalError(null);
+    try {
+      const blob = await renderAuditionWav(score, { timbre, volume });
+      if (!isCurrent()) return;
+      const name = cleanFilenameOnly(projectTitle, "八音盒");
+      const outcome = await saveClientFile(blob, `${name}-试听.wav`, "wav");
+      if (!isCurrent()) return;
+      if (outcome.status === "saved") setEditorNotice(`已导出 ${outcome.filename}`);
+      if (outcome.status === "cancelled") setEditorNotice("已取消导出试听 WAV。");
+      if (outcome.status === "error") setGlobalError(`WAV 保存失败：${outcome.error}`);
+    } catch (error) {
+      if (isCurrent()) setGlobalError(`WAV 渲染失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      renderingAudioRef.current = false;
+      setRenderingAudio(false);
+    }
   };
 
   const handleExportFormat = async (fmt: import("./score").ScoreExportFormat) => {
@@ -3577,6 +3800,7 @@ export const App: React.FC = () => {
     if (!displayedScore || !playerRef.current) return;
     if (playing) {
       playerRef.current.pause();
+      saveEditorPosition();
     } else {
       await applyAuditionFilterForSlot(activeViewRef.current);
       await playerRef.current.playScoreFrom(displayedScore, playheadQ);
@@ -3586,9 +3810,10 @@ export const App: React.FC = () => {
   const handleStop = () => {
     sourceAnchorQRef.current = "0";
     playerRef.current?.stop();
+    saveEditorPosition();
   };
 
-  const handleSeek = (q: number) => {
+  const handleSeek = (q: number, deferPositionSave = false) => {
     if (!displayedScore) return;
     const clamped = Math.max(0, Math.min(totalQNum, q));
     try {
@@ -3603,6 +3828,8 @@ export const App: React.FC = () => {
     setPlayheadQ(clamped);
     setPlayheadSec(quarterToSeconds(clamped, displayedScore.tempos));
     playerRef.current?.seekQuarter(displayedScore, clamped);
+    userInteractedRef.current = true;
+    saveEditorPosition(deferPositionSave);
   };
 
   const handleTimbreChange = async (nextTimbre: AuditionTimbre) => {
@@ -3686,7 +3913,9 @@ export const App: React.FC = () => {
     activeTrackIdRef.current = resolved;
     setActiveTrackId(resolved);
     playerRef.current?.setActiveTrackId(resolved);
-  }, []);
+    userInteractedRef.current = true;
+    saveEditorPosition();
+  }, [saveEditorPosition]);
 
   const handleAddTrack = useCallback(() => {
     const session = editorSessionRef.current;
@@ -3745,7 +3974,7 @@ export const App: React.FC = () => {
   const handleUpdateTrackSettings = useCallback(
     (
       trackId: string,
-      patch: Partial<Pick<EditorTrack, "timbre" | "volume" | "mute" | "solo">>
+      patch: TrackSettingsPatch
     ) => {
       const session = editorSessionRef.current;
       if (!session.present || isReadOnlyView) return;
@@ -3762,6 +3991,8 @@ export const App: React.FC = () => {
   const handlePreviewTrackVolume = useCallback((trackId: string, nextVolume: number) => {
     playerRef.current?.previewTrackVolume(trackId, nextVolume);
   }, []);
+
+  const handleMixGesture = useCallback((active: boolean) => setGestureBusyFlag("trackSlider", active), [setGestureBusyFlag]);
 
   const handleCancelTrackVolumePreview = useCallback((trackId: string) => {
     playerRef.current?.clearTrackVolumePreview(trackId);
@@ -3791,6 +4022,7 @@ export const App: React.FC = () => {
   };
 
   const jumpToIssue = (issue: IssueWire) => {
+    setWorkspaceView("roll");
     const firstId = issue.event_ids?.[0] ?? null;
     if (firstId) setSelectedIds([firstId]);
     const onset = issue.onset_q ? fractionToNumber(parseFraction(issue.onset_q)) : 0;
@@ -3804,6 +4036,7 @@ export const App: React.FC = () => {
   const jumpToEvent = (evId: string) => {
     const ev = displayedScore?.events.find((e) => e.id === evId);
     if (!ev) return;
+    setWorkspaceView("roll");
     const onset = fractionToNumber(parseFraction(ev.onset_q));
     setHistoricalMarker(null);
     setSelectedIds([ev.id]);
@@ -3862,6 +4095,27 @@ export const App: React.FC = () => {
     if (!targetRevision || activeView === "source") return [];
     return collectLiveMechanismHints(targetRevision.score, profile);
   }, [targetRevision, activeView, profile]);
+
+  const timelineIssues = useMemo(
+    () => [...(targetRevision?.validation.issues ?? []), ...liveHints],
+    [targetRevision?.validation.issues, liveHints],
+  );
+  useEffect(() => {
+    if (workspaceRulesRef.current && timelineIssues.length > 0) workspaceRulesRef.current.open = true;
+  }, [timelineIssues.length, rightDrawerOpen]);
+  useEffect(() => setDismissedNoteId(null), [selectedId]);
+  const noteInspectorVisible = selectedIds.length > 0 && (dismissedNoteId !== selectedId || Boolean(dragPreview));
+  const showMixer = workspaceView === "mixer" && !isReadOnlyView;
+
+  function openTimelineClip(trackId: string, q: number) {
+    handleSelectActiveTrack(trackId);
+    setWorkspaceView("roll");
+    setSelectedIds([]);
+    setHistoricalMarker(null);
+    handleSeek(q);
+    setScrollTrigger(previous => ({ q, seq: (previous?.seq ?? 0) + 1 }));
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-testid="piano-roll-stage"]')?.focus({ preventScroll: true }));
+  }
   liveHintsRef.current = liveHints;
 
   const authorizedSlotLabel = useMemo(
@@ -4482,14 +4736,7 @@ export const App: React.FC = () => {
           );
 
           // W9 §4: Auto-follow newly applied batch offscreen without altering playhead or selection.
-          if (
-            followAgentEditsRef.current &&
-            entry.focusOnsetQ !== null &&
-            !playingRef.current &&
-            !anyModalOpenRef.current &&
-            !controlsBusyRef.current &&
-            activeBusyGesturesRef.current.size === 0
-          ) {
+            if (entry.focusOnsetQ !== null) {
             try {
               const focusNum = fractionToNumber(parseFraction(entry.focusOnsetQ));
               const editedIds = [
@@ -4503,6 +4750,8 @@ export const App: React.FC = () => {
                 noteIds: editedIds,
                 deletedMarkers: [...lastDeletedMarkersRef.current],
                 onlyIfOffscreen: true,
+                  scroll: followAgentEditsRef.current && !playingRef.current && !anyModalOpenRef.current &&
+                    !controlsBusyRef.current && activeBusyGesturesRef.current.size === 0,
                 seq: ++agentFocusSeqRef.current,
               });
             } catch {
@@ -4936,6 +5185,26 @@ export const App: React.FC = () => {
 
   return (
     <div className="workbench-shell">
+      <ProjectLibrary open={libraryOpen} activeId={projectId} onClose={() => {
+        setLibraryOpen(false);
+        requestAnimationFrame(() => libraryButtonRef.current?.focus());
+      }} onOpen={openLibraryProject} onNew={newLibraryProject} beforeMutateActive={flushActiveToLibrary}
+        onRenameActive={title => { setProjectTitle(title); updateHasUnsavedChanges(true); }} />
+      <dialog ref={versionsDialogRef} className="project-library-dialog" aria-label="工程命名版本"
+        data-testid="project-versions-dialog" onCancel={event => { event.preventDefault(); closeVersions(); }}>
+        {versionsOpen && (() => {
+          const project = buildCurrentProjectSnapshot();
+          return project && <>
+            <header><h2>{project.title}</h2>
+              <button type="button" className="btn btn-small" onClick={closeVersions} disabled={versionWriting}
+                data-testid="project-versions-close">{versionWriting ? "正在保存…" : "关闭"}</button></header>
+            <ProjectVersions project={project} onChange={next => commitProjectVersion(next, false)}
+              onRestore={next => commitProjectVersion(next, true)} onAudition={auditionVersion} />
+            <p aria-live="polite">{versionAudioLabel}</p>
+            <audio ref={versionAudioRef} controls hidden={!versionAudioLabel} data-testid="project-version-audio" />
+          </>;
+        })()}
+      </dialog>
       <header className="topbar" data-testid="workbench-topbar" inert={isDrawerModalOpen}>
         <div className="topbar-row file-bar" data-testid="file-bar">
           <div className="file-bar-left">
@@ -4957,9 +5226,12 @@ export const App: React.FC = () => {
                   {projectTitle}
                   {hasUnsavedChanges ? " *" : ""}
                 </span>
+                <span className="file-pill" data-testid="library-save-state" title="本地项目库自动保存">
+                  {autosaveError ? "待重试" : autosavePending ? "保存中" : "本地已保存"}
+                </span>
                 {hasUnsavedChanges && (
-                  <span className="dirty-tag" aria-label="有未保存改动">
-                    未保存
+                  <span className="dirty-tag" aria-label="有改动尚未保存到工程文件">
+                    未备份
                   </span>
                 )}
               </div>
@@ -4998,6 +5270,14 @@ export const App: React.FC = () => {
             >
               新建
             </button>
+            <button type="button" className="btn btn-compact" ref={libraryButtonRef} data-testid="project-library-open"
+              aria-haspopup="dialog" onClick={() => { playerRef.current?.pause(); setLibraryOpen(true); }}>项目库</button>
+            <button type="button" className="btn btn-compact" ref={versionsButtonRef} data-testid="project-versions-open"
+              disabled={!displayedScore} aria-haspopup="dialog" onClick={() => {
+                playerRef.current?.pause();
+                setVersionsOpen(true);
+                versionsDialogRef.current?.showModal();
+              }}>版本</button>
 
             {/* Hidden native file inputs stay mounted for programmatic & E2E triggering */}
             <input
@@ -5113,10 +5393,16 @@ export const App: React.FC = () => {
                   setExportMenuOpen((v) => !v);
                 }}
               >
-                导出乐谱 ▾
+                导出 ▾
               </button>
               {exportMenuOpen && targetRevision && (
                 <div className="popover-menu popover-menu--right" role="menu" data-testid="export-menu-popover">
+                  <button type="button" role="menuitem" className="menu-item-btn" data-testid="export-wav-btn"
+                    disabled={renderingAudio || targetRevision.score.events.length === 0}
+                    onClick={() => { setExportMenuOpen(false); void handleExportAudio(); }}>
+                    <strong>试听 WAV</strong>
+                    <span className="menu-item-desc">整首立体声，使用当前音色、增益、声像和静音／独听</span>
+                  </button>
                   <button type="button" role="menuitem" className="menu-item-btn" data-testid="export-arrangement-midi-btn"
                     disabled={controlsBusy} onClick={() => { setExportMenuOpen(false); void handleExportFormat("arrangement_midi"); }}>
                     <strong>编曲 MIDI（保留分轨）</strong>
@@ -5151,7 +5437,7 @@ export const App: React.FC = () => {
                     <span className="menu-item-desc">导出压缩/记谱规范 MusicXML 并独立回读校验</span>
                   </button>
                   <div className="menu-popover-note">
-                    包含全部音轨（完整 30 音谱）；音轨音色/音量/静音/独听仅存工程用于试听
+                    乐谱格式包含全部音轨并校验机芯规则。试听 WAV 使用当前混音。
                   </div>
                 </div>
               )}
@@ -5206,7 +5492,14 @@ export const App: React.FC = () => {
                 data-testid="seek-slider"
                 className="seek-slider"
                 aria-label="播放位置"
-                onChange={(e) => handleSeek(Number(e.target.value))}
+                onPointerDown={() => { seekingWithPointerRef.current = true; }}
+                onPointerUp={() => { seekingWithPointerRef.current = false; saveEditorPosition(); }}
+                onPointerCancel={() => { seekingWithPointerRef.current = false; saveEditorPosition(); }}
+                onBlur={() => { if (seekingWithPointerRef.current) {
+                  seekingWithPointerRef.current = false;
+                  saveEditorPosition();
+                } }}
+                onChange={(e) => handleSeek(Number(e.target.value), seekingWithPointerRef.current)}
               />
               <span className="clock-readout" data-testid="playhead-readout">
                 {playheadQ.toFixed(2)}q · {formatTimeSec(playheadSec)}
@@ -5435,6 +5728,8 @@ export const App: React.FC = () => {
               data-testid="autosave-error-banner"
             >
               <span>{autosaveError}</span>
+              <button type="button" className="btn btn-small" data-testid="autosave-retry-btn"
+                onClick={() => { const snapshot = buildCurrentProjectSnapshot(); if (snapshot) void persistSnapshotToIdb(snapshot); }}>重试本地保存</button>
               <button
                 type="button"
                 className="btn btn-small btn-primary"
@@ -6112,6 +6407,23 @@ export const App: React.FC = () => {
                   </span>
                 )}
 
+                {!isReadOnlyView && displayedScore && (
+                  <div className="workspace-view-tabs" role="tablist" aria-label="编辑区" onKeyDown={event => {
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+                    event.preventDefault();
+                    const toRoll = event.key === "Home" || (event.key !== "End" && showMixer);
+                    setWorkspaceView(toRoll ? "roll" : "mixer");
+                    (toRoll ? rollTabRef : mixTabRef).current?.focus();
+                  }}>
+                    <button ref={rollTabRef} type="button" role="tab" id="workspace-roll-tab" data-testid="workspace-roll-tab"
+                      aria-selected={!showMixer} tabIndex={showMixer ? -1 : 0} aria-controls="workspace-roll"
+                      onClick={() => setWorkspaceView("roll")}>钢琴卷帘</button>
+                    <button ref={mixTabRef} type="button" role="tab" id="workspace-mixer-tab" data-testid="workspace-mixer-tab"
+                      aria-selected={showMixer} tabIndex={showMixer ? 0 : -1} aria-controls="workspace-mixer-host"
+                      onClick={() => setWorkspaceView("mixer")}>混音台</button>
+                  </div>
+                )}
+
                 {displayedScore && activeView === "source" && (
                   <label className="snap-label" title="只改变源谱预听范围，不改源谱内容">
                     <span>试听</span>
@@ -6131,7 +6443,7 @@ export const App: React.FC = () => {
             </div>
 
             {displayedScore && (
-              <div className="stage-tools-bar">
+              <div className="stage-tools-bar" hidden={showMixer}>
                 {!isReadOnlyView ? (
                   <div className="editor-actions-bar">
                     <button type="button" className="btn btn-small" data-testid="phrase-open"
@@ -6309,6 +6621,15 @@ export const App: React.FC = () => {
             )}
           </div>
 
+          {!isReadOnlyView && displayedScore && (
+            <ArrangementTimeline
+              score={displayedScore} tracks={activeTracks} selectedTrackId={activeTrackId}
+              playheadSource={playheadSource} playing={playing} followPlayhead={followPlayhead}
+              issues={timelineIssues} onSelectTrack={handleSelectActiveTrack}
+              onOpenClip={openTimelineClip} onLocateIssue={jumpToEvent} onSeek={handleSeek}
+            />
+          )}
+
           {!isReadOnlyView && outOfRangeEvents.length > 0 && (
             <div className="out-of-range-bar" data-testid="out-of-range-notes">
               <span>草稿含越界音 ({outOfRangeEvents.length}，保留可编辑但导出拦截):</span>
@@ -6326,6 +6647,8 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          <div id="workspace-roll" className="workspace-roll-view" hidden={showMixer}
+            role={isReadOnlyView ? undefined : "tabpanel"} aria-labelledby={isReadOnlyView ? undefined : "workspace-roll-tab"}>
           {!displayedScore ? (
             <div className="empty-stage">
               <p>请点击左上角「新建」或「导入 → 导入钢琴谱 / 打开盒谱 / 打开工程」开始。</p>
@@ -6348,6 +6671,7 @@ export const App: React.FC = () => {
               loopRange={{ enabled: loopEnabled, startQ: loopStartQ, endQ: loopEndQ }}
               scrollTrigger={scrollTrigger}
               autoCenterKey={`${activeContextEpoch}:${activeView}`}
+              visible={!showMixer}
               playing={playing}
               followPlayhead={followPlayhead}
               jumpToPlayheadSeq={jumpToPlayheadSeq}
@@ -6363,8 +6687,8 @@ export const App: React.FC = () => {
               onSelectNote={(id) => setSelectedIds(id ? [id] : [])}
               onSelectNotes={(ids) => setSelectedIds(ids)}
               onSeekQuarter={handleSeek}
-              onPreviewPitch={(midi) =>
-                void playerRef.current?.previewNote(midi, 0.85, activeTrackIdRef.current)
+              onPreviewPitch={(midi, trackId) =>
+                void playerRef.current?.previewNote(midi, 0.85, trackId ?? activeTrackIdRef.current)
               }
               onCommitRollNotes={handleCommitRollNotes}
               onCommitNoteVelocities={handleCommitNoteVelocities}
@@ -6383,6 +6707,15 @@ export const App: React.FC = () => {
               onZoomPxPerQChange={setZoomPxPerQ}
             />
           )}
+          </div>
+          {displayedScore && !isReadOnlyView && <div id="workspace-mixer-host" className="workspace-mixer-host" hidden={!showMixer}
+            role="tabpanel" aria-labelledby="workspace-mixer-tab">
+            {showMixer && <MixConsole tracks={activeTracks} activeId={activeTrackId} scope={editorScopeKey}
+              player={playerRef.current} exporting={renderingAudio} canExport={!!targetRevision?.score.events.length}
+              canUndo={editorSession.past.length > 0} onUndo={handleUndo}
+              onSelect={handleSelectActiveTrack} onUpdate={handleUpdateTrackSettings} onGesture={handleMixGesture}
+              onExport={() => void handleExportAudio()} />}
+          </div>}
         </main>
 
         {isNarrowDesktop && rightDrawerOpen && (
@@ -6410,9 +6743,15 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn btn-small"
                   data-testid="jump-to-note-panel-btn"
-                  onClick={() =>
-                    document.getElementById("inspector-note-section")?.scrollIntoView({ block: "nearest" })
-                  }
+                  disabled={selectedIds.length === 0}
+                  onClick={() => {
+                    setDismissedNoteId(null);
+                    requestAnimationFrame(() => {
+                      const inspector = document.getElementById("inspector-note-section");
+                      inspector?.scrollIntoView({ block: "nearest" });
+                      inspector?.focus({ preventScroll: true });
+                    });
+                  }}
                 >
                   音符属性
                 </button>
@@ -6420,9 +6759,10 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn btn-small"
                   data-testid="jump-to-rules-panel-btn"
-                  onClick={() =>
-                    document.getElementById("inspector-rules-section")?.scrollIntoView({ block: "nearest" })
-                  }
+                  onClick={() => {
+                    if (workspaceRulesRef.current) workspaceRulesRef.current.open = true;
+                    workspaceRulesRef.current?.scrollIntoView({ block: "nearest" });
+                  }}
                 >
                   校验与改编
                 </button>
@@ -6457,7 +6797,7 @@ export const App: React.FC = () => {
                   onLocate={change => jumpToSourceLocationOnset(change.onsetQ, change.toMidi ?? change.fromMidi)} />
               </div>
             )}
-            <NoteInspectorPanel
+            {noteInspectorVisible && <NoteInspectorPanel
               selectedEvent={selectedEvent}
               selectedCount={selectedIds.length}
               isReadOnlyView={isReadOnlyView}
@@ -6472,7 +6812,12 @@ export const App: React.FC = () => {
               onEditNote={handleEditNote}
               onInvalidOnsetExpr={(raw) => setGlobalError(`无效分数拍位: '${raw}'`)}
               onVelocityDragActiveChange={(busy) => setGestureBusyFlag("inspectorSlider", busy)}
-            />
+              onClose={() => {
+                setDismissedNoteId(selectedId);
+                if (isNarrowDesktop) closeRightDrawer();
+                else requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-testid="jump-to-note-panel-btn"]')?.focus());
+              }}
+            />}
 
             {activeGroup && (activeView === "sparse" || activeView === "flowing") && (
               <section className="panel-card">
@@ -6487,12 +6832,15 @@ export const App: React.FC = () => {
               </section>
             )}
 
+            <details ref={workspaceRulesRef} className="workspace-rules-details">
+            <summary>规则检查详情</summary>
             <RuleAndExportPanel
               targetRevision={targetRevision}
               liveHints={liveHints}
               arrangeSelection={arrangeSelection}
               onJumpToIssue={jumpToIssue}
             />
+            </details>
           </aside>
         )}
       </div>

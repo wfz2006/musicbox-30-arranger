@@ -18,6 +18,7 @@ import {
   type ScoreWire,
 } from "./score";
 import type { NoteHitEvent } from "./playback";
+import { trackColor } from "./trackPalette";
 import {
   computeAnchoredZoomScroll,
   computeDragPreviewInfo,
@@ -47,6 +48,7 @@ export interface AgentDeletedMarker {
   durationQ: number;
   midi: number;
   label: string;
+  kind?: "previous" | "undo";
 }
 
 export interface AgentFollowFocusRequest {
@@ -56,6 +58,8 @@ export interface AgentFollowFocusRequest {
   deletedMarkers: readonly AgentDeletedMarker[];
   onlyIfOffscreen: boolean;
   seq: number;
+  scroll?: boolean;
+  kind?: "undo";
 }
 
 export interface WorkbenchPianoRollProps {
@@ -75,6 +79,7 @@ export interface WorkbenchPianoRollProps {
   loopRange?: { enabled: boolean; startQ: number; endQ: number } | null;
   scrollTrigger: { q: number; midi?: number | null; seq: number } | null;
   autoCenterKey?: string;
+  visible?: boolean;
   playing?: boolean;
   followPlayhead?: boolean;
   jumpToPlayheadSeq?: number;
@@ -90,7 +95,7 @@ export interface WorkbenchPianoRollProps {
   onSelectNote: (eventId: string | null) => void;
   onSelectNotes?: (ids: string[]) => void;
   onSeekQuarter: (q: number) => void;
-  onPreviewPitch: (midi: number) => void;
+  onPreviewPitch: (midi: number, trackId?: string) => void;
   onCommitRollNotes: (nextNotes: RollNote[], meta?: CommitRollMeta) => void;
   onCommitNoteVelocities?: (patches: ReadonlyArray<{ id: string; velocity: number }>) => void;
   onInsertNoteAtCell?: (midi: number, onsetQ: string) => void;
@@ -143,6 +148,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   loopRange = null,
   scrollTrigger,
   autoCenterKey,
+  visible = true,
   playing = false,
   followPlayhead = true,
   jumpToPlayheadSeq = 0,
@@ -200,6 +206,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   const lastAutoCenteredKeyRef = useRef<string | null>(null);
 
   const [draftNotes, setDraftNotes] = useState<RollNote[] | null>(null);
+  const dragAuditionRef = useRef<{ pitch: number; at: number } | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreviewSummary | null>(null);
   const [velPreview, setVelPreview] = useState<{ id: string; midi: number; velocity: number } | null>(null);
   const [velocityCollapsed, setVelocityCollapsed] = useState<boolean>(false);
@@ -290,6 +297,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     (notifyParent = true) => {
       setDraftNotes(null);
       setDragPreview(null);
+      dragAuditionRef.current = null;
       dragPreviewRef.current = null;
       gestureRef.current = null;
       isPointerGestureActiveRef.current = false;
@@ -495,7 +503,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
 
   // Scroll horizontal & optional vertical pitch row when jumping to an issue or pitch strip
   useEffect(() => {
-    if (!scrollTrigger || !viewportRef.current) return;
+    if (!visible || !scrollTrigger || !viewportRef.current) return;
     const container = viewportRef.current;
     const visibleGridWidth = Math.max(120, container.clientWidth - KEYS_COL_WIDTH_PX);
     const maxLeft = Math.max(0, container.scrollWidth - container.clientWidth);
@@ -519,7 +527,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
       top: targetTop,
       behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
-  }, [scrollTrigger, zoomPxPerQ, maxPitch]);
+  }, [scrollTrigger, zoomPxPerQ, maxPitch, visible]);
 
   // Auto-follow & transient marker for newly committed AI batches without changing playhead or selection
   useEffect(() => {
@@ -542,7 +550,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     }, 2200);
 
     const container = viewportRef.current;
-    if (!container) return;
+    if (!container || !visible || agentFocusRequest.scroll === false) return;
     if (playingRef.current || isPointerGestureActiveRef.current || dragPreviewRef.current) {
       return;
     }
@@ -583,7 +591,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
       top: nextTop,
       behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
-  }, [agentFocusRequest, maxPitch]);
+  }, [agentFocusRequest, maxPitch, visible]);
 
   useEffect(() => {
     return () => {
@@ -640,7 +648,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   // First-open vertical centering near first note pitch without moving viewport on routine edits
   useEffect(() => {
     const vp = viewportRef.current;
-    if (!autoCenterKey || !vp) return;
+    if (!visible || !autoCenterKey || !vp) return;
     if (lastAutoCenteredKeyRef.current === autoCenterKey) return;
     lastAutoCenteredKeyRef.current = autoCenterKey;
     if (score.events.length === 0) return;
@@ -649,7 +657,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
     const desiredTop = Math.max(0, Math.min(maxTop, rowIdx * ROW_HEIGHT_PX - vp.clientHeight * 0.4));
     vp.scrollTo({ top: desiredTop, behavior: "auto" });
-  }, [autoCenterKey, score.events, maxPitch]);
+  }, [autoCenterKey, score.events, maxPitch, visible]);
 
   // Cursor-anchored Ctrl+wheel zoom on the roll viewport (non-passive so browser page zoom is prevented)
   useEffect(() => {
@@ -1033,6 +1041,17 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                   setDragPreview(summary);
                   dragPreviewRef.current = summary;
                   onDragPreviewChange?.(summary);
+                  if (summary?.allAllowed && editKind === "move") {
+                    const pitch = summary.anchorNext.pitch;
+                    const previous = dragAuditionRef.current;
+                    const now = performance.now();
+                    if (!previous || (previous.pitch !== pitch && now - previous.at >= 75)) {
+                      const anchor = eventMap.get(summary.anchorId ?? "");
+                      const trackId = anchor ? resolveNoteTrackIdFromNormalized(normalizedTracks, anchor) : undefined;
+                      dragAuditionRef.current = { pitch, at: now };
+                      onPreviewPitch(pitch, trackId);
+                    }
+                  }
                 }
               }}
               onValueCommitted={(nextNotes, details) => {
@@ -1323,9 +1342,9 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                 {agentDeletedMarkers.map((dm) => (
                   <div
                     key={`del-${dm.id}`}
-                    data-testid="roll-agent-delete-marker"
+                    data-testid={dm.kind === "undo" ? "roll-agent-undo-ghost" : dm.kind === "previous" ? "roll-agent-previous-marker" : "roll-agent-delete-marker"}
                     title={dm.label}
-                    className="roll-agent-delete-marker"
+                    className={`roll-agent-delete-marker ${dm.kind ? `roll-agent-marker--${dm.kind}` : ""}`}
                     style={{
                       left: `calc(var(--timeline-unit) * ${dm.q})`,
                       width: `max(18px, calc(var(--timeline-unit) * ${dm.durationQ}))`,
@@ -1404,6 +1423,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         title={fullTitle}
                         style={{
                           ["--note-vel-opacity" as string]: (0.62 + 0.38 * (effVelocity / 127)).toFixed(3),
+                          ["--workspace-track-color" as string]: noteTrackId ? trackColor(noteTrackId) : undefined,
                         }}
                         data-note-id={idStr}
                         data-testid={`roll-note-${idStr}`}
@@ -1415,6 +1435,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         data-selected={isSelected ? "true" : "false"}
                         data-playing={isPlayingHit ? "true" : "false"}
                         data-agent-edited={isAgentEdited ? "true" : "false"}
+                        data-agent-undo={isAgentEdited && agentFocusRequest?.kind === "undo" ? "true" : undefined}
                         data-has-issue={hasAnyIssue ? "true" : "false"}
                         data-hint-codes={liveCodes ? Array.from(liveCodes).join(",") : ""}
                         data-role={wire?.role ?? "source"}
@@ -1542,6 +1563,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                     style={{
                       left: `${rn.start * zoomPxPerQ}px`,
                       height: `${Math.round(8 + (effVel / 127) * 44)}px`,
+                      ["--workspace-track-color" as string]: noteTrackId ? trackColor(noteTrackId) : undefined,
                     }}
                     onPointerDown={(e) => {
                       if (readOnly || e.button !== 0 || !velTrackRef.current) return;

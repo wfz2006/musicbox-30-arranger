@@ -320,9 +320,8 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
 
         {activityFeed.length > 0 && (
           <div className="agent-activity-block" data-testid="agent-activity-feed">
-            <div className="agent-activity-head">最近 AI 改谱动态</div>
             <div className="agent-activity-list">
-              {activityFeed.map((item) => (
+              {activityFeed.slice(0, 1).map((item) => (
                 <div
                   key={item.id}
                   data-testid="agent-activity-item"
@@ -346,6 +345,20 @@ export const AgentCollaborationPanel: React.FC<AgentCollaborationPanelProps> = (
                 </div>
               ))}
             </div>
+            {activityFeed.length > 1 && (
+              <details>
+                <summary className="agent-activity-summary-toggle">更早的 AI 改谱记录（{activityFeed.length - 1}）</summary>
+                <ol className="agent-activity-history">
+                  {activityFeed.slice(1).map(item => (
+                    <li data-testid="agent-activity-item" key={item.id}>
+                      <span>{item.summaryText}</span> <small>{item.timestamp}</small>
+                      {item.focusOnsetQ !== null && <button type="button" className="btn btn-small agent-locate-btn"
+                        onClick={() => onLocateActivity(item)}>定位</button>}
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            )}
           </div>
         )}
       </div>

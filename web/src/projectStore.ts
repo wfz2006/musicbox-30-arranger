@@ -56,7 +56,13 @@ export interface ProjectPhraseComparison {
   summary?: string;
 }
 
-export interface ProjectV1 {
+export interface ProjectEditorPosition {
+  playheadQ: number;
+  trackId: string;
+  view?: "source" | "target" | "sparse" | "flowing" | "custom_draft";
+}
+
+export interface ProjectContent {
   schema_version: 1;
   project_id: string;
   title: string;
@@ -85,6 +91,19 @@ export interface ProjectV1 {
   quantized_source?: ProjectQuantizedSourceV1 | null;
   source_roles_v1?: VoiceDraft;
   phrase_comparisons?: ProjectPhraseComparison[];
+  editor_position?: ProjectEditorPosition;
+}
+
+export interface ProjectNamedVersion {
+  id: string;
+  name: string;
+  created_at: string;
+  restored_from?: string;
+  snapshot: ProjectContent;
+}
+
+export interface ProjectV1 extends ProjectContent {
+  named_versions?: ProjectNamedVersion[];
 }
 
 export interface ProjectStorageAdapter {
@@ -100,7 +119,7 @@ export class ProjectFormatError extends Error {
 }
 
 const DB_NAME = "musicbox_workbench_v1";
-const STORE_NAME = "projects";
+export const PROJECT_STORE_NAME = "projects";
 const RECENT_KEY = "recent_project";
 const COMPRESSION_THRESHOLD = 8 * 1024 * 1024;
 
@@ -276,7 +295,42 @@ function readPhraseComparisons(raw: unknown): ProjectPhraseComparison[] | undefi
   });
 }
 
-export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
+function normalizeEditorPosition(raw: unknown): ProjectEditorPosition | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const { playheadQ, trackId, view } = raw as Record<string, unknown>;
+  if (typeof playheadQ !== "number" || !Number.isFinite(playheadQ) ||
+    playheadQ < 0 || typeof trackId !== "string") return undefined;
+  const position: ProjectEditorPosition = { playheadQ, trackId };
+  if (view === "source" || view === "target" || view === "sparse" ||
+    view === "flowing" || view === "custom_draft") position.view = view;
+  return position;
+}
+
+function readNamedVersions(raw: unknown, projectId: string): ProjectNamedVersion[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) throw new ProjectFormatError("工程的命名版本列表格式无效。");
+  const ids = new Set<string>();
+  return raw.map((item: unknown, index) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new ProjectFormatError(`命名版本 ${index + 1} 格式无效。`);
+    }
+    const { id, name, created_at, restored_from, snapshot } = item as Record<string, unknown>;
+    if (typeof id !== "string" || !id.trim() || ids.has(id) || typeof name !== "string" || !name.trim()
+      || typeof created_at !== "string" || !Number.isFinite(Date.parse(created_at))) {
+      throw new ProjectFormatError(`命名版本 ${index + 1} 的名称、日期或标识无效。`);
+    }
+    ids.add(id);
+    return {
+      id,
+      name: cleanFilenameOnly(name, "命名版本"),
+      created_at,
+      ...(typeof restored_from === "string" ? { restored_from } : {}),
+      snapshot: { ...readProject(snapshot, false), project_id: projectId },
+    };
+  });
+}
+
+function readProject(raw: unknown, includeVersions: boolean): ProjectV1 {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ProjectFormatError("工程文件根节点必须是 JSON 对象。");
   }
@@ -435,12 +489,14 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
 
   const sourceRoles = sanitizeVoiceDraft(obj.source_roles_v1, source?.score ?? null);
   const comparisons = readPhraseComparisons(obj.phrase_comparisons);
+  const editorPosition = normalizeEditorPosition(obj.editor_position);
+  const projectId = typeof obj.project_id === "string" && obj.project_id.trim()
+    ? obj.project_id.trim()
+    : `proj_${Date.now()}`;
+  const namedVersions = includeVersions ? readNamedVersions(obj.named_versions, projectId) : undefined;
   return {
     schema_version: 1,
-    project_id:
-      typeof obj.project_id === "string" && obj.project_id.trim()
-        ? obj.project_id.trim()
-        : `proj_${Date.now()}`,
+    project_id: projectId,
     title: cleanFilenameOnly(
       typeof obj.title === "string" ? obj.title : source?.filename ?? "未命名八音盒作品",
       "未命名八音盒作品"
@@ -470,7 +526,13 @@ export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
     ...(quantizedSource !== undefined ? { quantized_source: quantizedSource } : {}),
     ...(sourceRoles ? { source_roles_v1: sourceRoles } : {}),
     ...(comparisons ? { phrase_comparisons: comparisons } : {}),
+    ...(editorPosition ? { editor_position: editorPosition } : {}),
+    ...(namedVersions ? { named_versions: namedVersions } : {}),
   };
+}
+
+export function validateAndSanitizeProject(raw: unknown): ProjectV1 {
+  return readProject(raw, true);
 }
 
 export function buildProjectSnapshot(params: {
@@ -492,6 +554,8 @@ export function buildProjectSnapshot(params: {
   quantizedSource?: ProjectQuantizedSourceV1 | null;
   sourceRoles?: VoiceDraft | null;
   phraseComparisons?: ProjectPhraseComparison[];
+  editorPosition?: ProjectEditorPosition;
+  namedVersions?: ProjectNamedVersion[];
 }): ProjectV1 {
   const isManual = params.mode === "manual";
   return validateAndSanitizeProject({
@@ -521,6 +585,8 @@ export function buildProjectSnapshot(params: {
     ...(params.quantizedSource && !isManual ? { quantized_source: params.quantizedSource } : {}),
     ...(params.sourceRoles && !isManual ? { source_roles_v1: params.sourceRoles } : {}),
     ...(params.phraseComparisons?.length ? { phrase_comparisons: params.phraseComparisons } : {}),
+    ...(params.editorPosition ? { editor_position: params.editorPosition } : {}),
+    ...(params.namedVersions?.length ? { named_versions: params.namedVersions } : {}),
   });
 }
 
@@ -593,39 +659,39 @@ export async function decodeProjectFile(file: Blob): Promise<ProjectV1> {
   return parseProjectFile(json);
 }
 
-function createIndexedDbStorageAdapter(): ProjectStorageAdapter {
-  const openDatabase = (): Promise<IDBDatabase> => {
-    return new Promise((resolve, reject) => {
-      if (typeof indexedDB === "undefined") {
-        reject(new Error("当前环境不支持 IndexedDB 本地存储。"));
-        return;
+export function openProjectDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("当前环境不支持 IndexedDB 本地存储。"));
+      return;
+    }
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(DB_NAME, 1);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PROJECT_STORE_NAME)) {
+        db.createObjectStore(PROJECT_STORE_NAME);
       }
-      let req: IDBOpenDBRequest;
-      try {
-        req = indexedDB.open(DB_NAME, 1);
-      } catch (err) {
-        reject(err);
-        return;
-      }
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error("打开 IndexedDB 失败。"));
-      req.onblocked = () => reject(new Error("IndexedDB 打开被阻塞。"));
-    });
-  };
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("打开 IndexedDB 失败。"));
+    req.onblocked = () => reject(new Error("IndexedDB 打开被阻塞。"));
+  });
+}
 
+function createIndexedDbStorageAdapter(): ProjectStorageAdapter {
   async function write(key: string, project: ProjectV1): Promise<void> {
     const packed = await compressLargeProject(new Blob([JSON.stringify(project)]));
-    const db = await openDatabase();
+    const db = await openProjectDatabase();
     try {
       await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        const putReq = tx.objectStore(STORE_NAME).put(packed ?? project, key);
+        const tx = db.transaction(PROJECT_STORE_NAME, "readwrite");
+        const putReq = tx.objectStore(PROJECT_STORE_NAME).put(packed ?? project, key);
         putReq.onerror = () => reject(putReq.error ?? new Error("写入 IndexedDB 失败。"));
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 事务失败。"));
@@ -645,11 +711,11 @@ function createIndexedDbStorageAdapter(): ProjectStorageAdapter {
       return next;
     },
     async get(key: string): Promise<ProjectV1 | null> {
-      const db = await openDatabase();
+      const db = await openProjectDatabase();
       try {
         const stored = await new Promise<ProjectV1 | Blob | null>((resolve, reject) => {
-          const tx = db.transaction(STORE_NAME, "readonly");
-          const store = tx.objectStore(STORE_NAME);
+          const tx = db.transaction(PROJECT_STORE_NAME, "readonly");
+          const store = tx.objectStore(PROJECT_STORE_NAME);
           const getReq = store.get(key);
           getReq.onsuccess = () => resolve(getReq.result ?? null);
           getReq.onerror = () => reject(getReq.error ?? new Error("读取 IndexedDB 失败。"));

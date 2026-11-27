@@ -32,7 +32,8 @@ vi.mock("tone", () => {
 
   class MockGain {
     gain: { setValueAtTime: ReturnType<typeof vi.fn>; rampTo: ReturnType<typeof vi.fn> };
-    constructor(init = 1) {
+    constructor(options: { gain?: number } = {}) {
+      const init = options.gain ?? 1;
       const rec = { initial: init, ramps: [init] };
       mockState.gainsCreated.push(rec);
       this.gain = {
@@ -50,8 +51,14 @@ vi.mock("tone", () => {
     connect() {
       return this;
     }
+    toDestination() {
+      return this;
+    }
     disconnect() {}
     dispose() {}
+  }
+  class MockPanner extends MockLimiter {
+    pan = { rampTo: vi.fn() };
   }
   class MockAnalyser {
     connect() {
@@ -115,6 +122,7 @@ vi.mock("tone", () => {
     })),
     Gain: MockGain,
     Limiter: MockLimiter,
+    Panner: MockPanner,
     Analyser: MockAnalyser,
     Filter: MockFilter,
     PolySynth: MockPolySynth,
@@ -279,7 +287,7 @@ describe("WorkbenchPlayer multi-track live mix without transport restart", () =>
     expect(mockState.partStarts).toBe(prevPartStarts + 1);
 
     const p2Gains = mockState.gainsCreated.slice(gainsOffset);
-    const melodyGainRec = p2Gains.find((g) => g.initial === 1)!;
+    const melodyGainRec = p2Gains.find((g) => g.initial === 1 && g.ramps.length > 1)!;
     const accompGainRec = p2Gains.find((g) => g.initial === 0.7)!;
     const accRampsBefore = accompGainRec.ramps.length;
 
@@ -294,6 +302,12 @@ describe("WorkbenchPlayer multi-track live mix without transport restart", () =>
     expect(melodyGainRec.ramps[melodyGainRec.ramps.length - 1]).toBe(1);
     expect(accompGainRec.ramps.length).toBe(accRampsBefore);
     expect((latestStats?.trackGains as Record<string, number>)?.melody).toBe(1);
+    player2.previewTrackMix("melody", { gainDb: -6, pan: -1 });
+    expect(melodyGainRec.ramps.at(-1)).toBeCloseTo(0.501187, 6);
+    player2.clearTrackMixPreview("melody");
+    expect(melodyGainRec.ramps.at(-1)).toBe(1);
+    expect(mockState.transportStarts).toBe(prevTransportStarts + 1);
+    expect(mockState.partStarts).toBe(prevPartStarts + 1);
     player2.dispose();
 
     // Fallback to null frees track channels cleanly

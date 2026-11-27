@@ -32,10 +32,10 @@ vi.mock("tone", () => {
     calls: Array<{ freq: number; dur: number; time: number; vel: number }> = [];
     released = 0;
     rec: (typeof mockToneCalls.polyConfigs)[number];
-    constructor(Ctor?: { name?: string }, options?: Record<string, unknown>) {
+    constructor(config?: { voice?: { name?: string }; options?: Record<string, unknown> }) {
       this.rec = {
-        ctorName: Ctor?.name ?? "Unknown",
-        options: options ?? {},
+        ctorName: config?.voice?.name ?? "Unknown",
+        options: config?.options ?? {},
         triggers: [],
         released: 0,
         disposed: 0,

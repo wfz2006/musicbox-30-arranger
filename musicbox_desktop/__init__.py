@@ -3,7 +3,7 @@ from __future__ import annotations
 
 APP_NAME = "MusicBoxWorkbench"
 DISPLAY_TITLE = "三十音八音盒工作台"
-APP_VERSION = "0.1.0-w11-rc.1"
+APP_VERSION = "0.1.0-w14-rc.1"
 DESKTOP_HOST = "127.0.0.1"
 DESKTOP_PORT = 41745
 WEBVIEW2_MIN_VERSION = "86.0.622.0"

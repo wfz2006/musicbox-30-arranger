@@ -3,6 +3,8 @@ import { normalizeAuditionTimbre, type AuditionTimbre } from "./timbres";
 export const MELODY_TRACK_ID = "melody";
 export const ACCOMP_TRACK_ID = "accompaniment";
 export const MAX_EDITOR_TRACKS = 8;
+export const MIN_TRACK_GAIN_DB = -60;
+export const MAX_TRACK_GAIN_DB = 12;
 
 export type TrackTimbreSetting = AuditionTimbre | "inherit";
 
@@ -13,7 +15,12 @@ export interface EditorTrack {
   volume: number;
   mute: boolean;
   solo: boolean;
+  gainDb?: number;
+  pan?: number;
 }
+
+export type MixerChannelSettings = Partial<Pick<EditorTrack, "gainDb" | "pan">>;
+export type TrackSettingsPatch = Partial<Pick<EditorTrack, "timbre" | "volume" | "mute" | "solo" | "gainDb" | "pan">>;
 
 export interface EditorTracksV1 {
   tracks: EditorTrack[];
@@ -55,6 +62,29 @@ function isSafeKey(raw: unknown): raw is string {
 function clampTrackVolume(raw: unknown, fallback = 1): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
   return Math.max(0, Math.min(1, Math.round(raw * 1000) / 1000));
+}
+
+export function normalizeTrackGainDb(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw)
+    ? Math.max(MIN_TRACK_GAIN_DB, Math.min(MAX_TRACK_GAIN_DB, Math.round(raw * 10) / 10))
+    : 0;
+}
+
+export function normalizeTrackPan(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw)
+    ? Math.max(-1, Math.min(1, Math.round(raw * 100) / 100))
+    : 0;
+}
+
+export function dbToGain(db: number): number {
+  return 10 ** (db / 20);
+}
+
+function normalizedMixerSettings(raw: { gainDb?: unknown; pan?: unknown }): MixerChannelSettings {
+  const gainDb = normalizeTrackGainDb(raw.gainDb);
+  const pan = normalizeTrackPan(raw.pan);
+  // Keep legacy records canonical when both settings are at their defaults.
+  return { ...(gainDb ? { gainDb } : {}), ...(pan ? { pan } : {}) };
 }
 
 function normalizeTrackTimbre(raw: unknown): TrackTimbreSetting {
@@ -138,6 +168,7 @@ export function normalizeEditorTracks(
           volume: clampTrackVolume(tObj.volume, 1),
           mute: Boolean(tObj.mute),
           solo: Boolean(tObj.solo),
+          ...normalizedMixerSettings(tObj),
         });
         continue;
       }
@@ -151,6 +182,7 @@ export function normalizeEditorTracks(
         volume: clampTrackVolume(tObj.volume, 1),
         mute: Boolean(tObj.mute),
         solo: Boolean(tObj.solo),
+        ...normalizedMixerSettings(tObj),
       };
       tracksById.set(id, normalizedCustom);
       customTracks.push(normalizedCustom);
@@ -378,7 +410,7 @@ export function deleteTrackOnScore<T extends TrackHostScore>(score: T, trackId: 
 export function updateTrackSettingsOnScore<T extends TrackHostScore>(
   score: T,
   trackId: string,
-  patch: Partial<Pick<EditorTrack, "timbre" | "volume" | "mute" | "solo">>
+  patch: TrackSettingsPatch
 ): T | null {
   const meta = getNormalizedTracksForScore(score);
   const target = meta.tracks.find((t) => t.id === trackId);
@@ -390,25 +422,30 @@ export function updateTrackSettingsOnScore<T extends TrackHostScore>(
     patch.volume !== undefined ? clampTrackVolume(patch.volume, target.volume) : target.volume;
   const nextMute = patch.mute !== undefined ? Boolean(patch.mute) : target.mute;
   const nextSolo = patch.solo !== undefined ? Boolean(patch.solo) : target.solo;
+  const nextGainDb = normalizeTrackGainDb(patch.gainDb ?? target.gainDb);
+  const nextPan = normalizeTrackPan(patch.pan ?? target.pan);
 
   if (
     nextTimbre === target.timbre &&
     nextVol === target.volume &&
     nextMute === target.mute &&
-    nextSolo === target.solo
+    nextSolo === target.solo &&
+    nextGainDb === (target.gainDb ?? 0) &&
+    nextPan === (target.pan ?? 0)
   ) {
     return null;
   }
 
+  const updated: EditorTrack = {
+    id: target.id, name: target.name,
+    timbre: nextTimbre, volume: nextVol, mute: nextMute, solo: nextSolo,
+    ...normalizedMixerSettings({ gainDb: nextGainDb, pan: nextPan }),
+  };
   return {
     ...score,
     editor_tracks_v1: {
       ...meta,
-      tracks: meta.tracks.map((t) =>
-        t.id === trackId
-          ? { ...t, timbre: nextTimbre, volume: nextVol, mute: nextMute, solo: nextSolo }
-          : t
-      ),
+      tracks: meta.tracks.map((t) => t.id === trackId ? updated : t),
       note_tracks: { ...meta.note_tracks },
     },
   };

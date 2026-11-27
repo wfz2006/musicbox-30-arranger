@@ -159,7 +159,7 @@ export async function exportRevision(
   };
 }
 
-export type SaveFileKind = "project" | "midi" | "musicxml";
+export type SaveFileKind = "project" | "midi" | "musicxml" | "wav";
 
 export type SaveFileOutcome =
   | { status: "saved"; filename: string }

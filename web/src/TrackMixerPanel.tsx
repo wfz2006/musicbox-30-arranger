@@ -8,6 +8,7 @@ import {
   type TrackTimbreSetting,
 } from "./editorTracks";
 import { AUDITION_TIMBRES } from "./timbres";
+import { trackColor } from "./trackPalette";
 
 interface TrackMixerPanelProps {
   tracks: readonly EditorTrack[];
@@ -87,12 +88,6 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
           const isFixed = track.id === MELODY_TRACK_ID || track.id === ACCOMP_TRACK_ID;
           const count = trackCounts[track.id] ?? 0;
           const isEditing = editingTrackId === track.id;
-          const badgeClass =
-            track.id === MELODY_TRACK_ID
-              ? "track-dot--melody"
-              : track.id === ACCOMP_TRACK_ID
-                ? "track-dot--accomp"
-                : "track-dot--custom";
 
           return (
             <div
@@ -143,7 +138,7 @@ export const TrackMixerPanel: React.FC<TrackMixerPanelProps> = ({
                     title={`点击切换写音与粘贴目标轨为「${track.name}」（不改谱）`}
                     onClick={() => onSelectActiveTrack(track.id)}
                   >
-                    <span className={`track-dot ${badgeClass}`} aria-hidden="true" />
+                    <span className="track-dot" style={{ background: trackColor(track.id) }} aria-hidden="true" />
                     <span className="track-name" data-testid={`track-name-${track.id}`}>
                       {track.name}
                     </span>

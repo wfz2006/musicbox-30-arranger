@@ -138,6 +138,22 @@ function clampDurationForTimbre(timbre: AuditionTimbre, rawSec: number): number 
   return Math.max(safeSec, 0.08);
 }
 
+export function auditionVoiceEndSec(timbre: AuditionTimbre, midi: number, durationSec: number): number {
+  const gate = clampDurationForTimbre(timbre, durationSec);
+  switch (timbre) {
+    case "soft_music_box": {
+      const low = midi <= SOFT_MUSIC_BOX_ENVELOPE.lowRegisterCutoffMidi;
+      const hold = low ? SOFT_MUSIC_BOX_ENVELOPE.afterResonanceHoldLowSec : SOFT_MUSIC_BOX_ENVELOPE.afterResonanceHoldHighSec;
+      const release = low ? SOFT_MUSIC_BOX_ENVELOPE.afterResonanceReleaseLowSec : SOFT_MUSIC_BOX_ENVELOPE.afterResonanceReleaseHighSec;
+      return Math.max(gate, hold) + release;
+    }
+    case "music_box": return gate + 0.30;
+    case "music_box_warm": return gate + 0.44;
+    case "glockenspiel": return gate + 0.54;
+    case "piano": return gate + 0.68;
+  }
+}
+
 function safeDisconnectDispose(node: { disconnect?: () => void; dispose?: () => void } | null | undefined): void {
   if (!node) return;
   try {
@@ -154,6 +170,11 @@ function safeDisconnectDispose(node: { disconnect?: () => void; dispose?: () => 
  */
 export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode): AuditionVoice {
   const normalized = normalizeAuditionTimbre(timbre);
+  const context = output.context;
+  const gain = (value: number) => new Tone.Gain({ gain: value, context });
+  const filter = (frequency: number, type: BiquadFilterType) => new Tone.Filter({ frequency, type, context });
+  const fm = (options: ConstructorParameters<typeof Tone.FMSynth>[0]) =>
+    new Tone.PolySynth({ voice: Tone.FMSynth, options, context, maxPolyphony: 24 });
   const ownedNodes: Array<{ disconnect?: () => void; dispose?: () => void }> = [];
 
   let synth: Tone.PolySynth;
@@ -163,17 +184,18 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
   let resHighSynth: Tone.PolySynth | null = null;
 
   if (normalized === "soft_music_box") {
-    const voiceGain = new Tone.Gain(0.62).connect(output);
+    const voiceGain = gain(0.62).connect(output);
     const bodyPeak = new Tone.Filter({
+      context,
       type: "peaking",
       frequency: 260,
       Q: 0.65,
       gain: 1.8,
     }).connect(voiceGain);
-    const softLp = new Tone.Filter(4200, "lowpass").connect(bodyPeak);
-    const thumpHp = new Tone.Filter(85, "highpass").connect(softLp);
-    const mainGain = new Tone.Gain(0.74).connect(thumpHp);
-    synth = new Tone.PolySynth(Tone.FMSynth, {
+    const softLp = filter(4200, "lowpass").connect(bodyPeak);
+    const thumpHp = filter(85, "highpass").connect(softLp);
+    const mainGain = gain(0.74).connect(thumpHp);
+    synth = fm({
       harmonicity: 3.5,
       modulationIndex: SOFT_MUSIC_BOX_ENVELOPE.modulationIndex,
       oscillator: { type: "sine" },
@@ -191,12 +213,9 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
         release: 0.03,
       },
     }).connect(mainGain);
-    synth.maxPolyphony = 24;
-
-    const resLp = new Tone.Filter(1850, "lowpass").connect(thumpHp);
-    const resGain = new Tone.Gain(0.44).connect(resLp);
-    const SynthCtor = Tone.Synth ?? Tone.FMSynth;
-    resLowSynth = new Tone.PolySynth(SynthCtor, {
+    const resLp = filter(1850, "lowpass").connect(thumpHp);
+    const resGain = gain(0.44).connect(resLp);
+    resLowSynth = new Tone.PolySynth({ voice: Tone.Synth, context, options: {
       oscillator: { type: "sine" },
       envelope: {
         attack: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceAttackLowSec,
@@ -204,10 +223,9 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
         sustain: 0.0,
         release: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceReleaseLowSec,
       },
-    }).connect(resGain);
-    resLowSynth.maxPolyphony = 32;
+    } }).connect(resGain);
 
-    resHighSynth = new Tone.PolySynth(SynthCtor, {
+    resHighSynth = new Tone.PolySynth({ voice: Tone.Synth, context, options: {
       oscillator: { type: "sine" },
       envelope: {
         attack: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceAttackHighSec,
@@ -215,8 +233,7 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
         sustain: 0.0,
         release: SOFT_MUSIC_BOX_ENVELOPE.afterResonanceReleaseHighSec,
       },
-    }).connect(resGain);
-    resHighSynth.maxPolyphony = 32;
+    } }).connect(resGain);
 
     extraSynths.push(resLowSynth, resHighSynth);
     ownedNodes.push(
@@ -232,16 +249,17 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       voiceGain
     );
   } else if (normalized === "music_box_warm") {
-    const voiceGain = new Tone.Gain(0.78).connect(output);
+    const voiceGain = gain(0.78).connect(output);
     const bodyPeak = new Tone.Filter({
+      context,
       type: "peaking",
       frequency: 520,
       Q: 0.85,
       gain: 2.8,
     }).connect(voiceGain);
-    const warmLp = new Tone.Filter(1650, "lowpass").connect(bodyPeak);
-    const subHp = new Tone.Filter(90, "highpass").connect(warmLp);
-    synth = new Tone.PolySynth(Tone.FMSynth, {
+    const warmLp = filter(1650, "lowpass").connect(bodyPeak);
+    const subHp = filter(90, "highpass").connect(warmLp);
+    synth = fm({
       harmonicity: 2.0,
       modulationIndex: 1.5,
       oscillator: { type: "sine" },
@@ -249,19 +267,19 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       envelope: { attack: 0.009, decay: 0.90, sustain: 0.0, release: 0.44 },
       modulationEnvelope: { attack: 0.004, decay: 0.045, sustain: 0.0, release: 0.03 },
     }).connect(subHp);
-    synth.maxPolyphony = 24;
     ownedNodes.push(synth, subHp, warmLp, bodyPeak, voiceGain);
   } else if (normalized === "piano") {
-    const voiceGain = new Tone.Gain(0.92).connect(output);
+    const voiceGain = gain(0.92).connect(output);
     const warmBody = new Tone.Filter({
+      context,
       type: "peaking",
       frequency: 440,
       Q: 0.8,
       gain: 1.8,
     }).connect(voiceGain);
-    const damperLp = new Tone.Filter(2600, "lowpass").connect(warmBody);
-    const rumbleHp = new Tone.Filter(75, "highpass").connect(damperLp);
-    synth = new Tone.PolySynth(Tone.FMSynth, {
+    const damperLp = filter(2600, "lowpass").connect(warmBody);
+    const rumbleHp = filter(75, "highpass").connect(damperLp);
+    synth = fm({
       harmonicity: 1.0,
       modulationIndex: 1.5,
       oscillator: { type: "triangle" },
@@ -269,13 +287,12 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       envelope: { attack: 0.005, decay: 0.65, sustain: 0.24, release: 0.68 },
       modulationEnvelope: { attack: 0.002, decay: 0.14, sustain: 0.04, release: 0.2 },
     }).connect(rumbleHp);
-    synth.maxPolyphony = 24;
     ownedNodes.push(synth, rumbleHp, damperLp, warmBody, voiceGain);
   } else if (normalized === "glockenspiel") {
-    const voiceGain = new Tone.Gain(1.12).connect(output);
-    const trebleLp = new Tone.Filter(6200, "lowpass").connect(voiceGain);
-    const bodyHp = new Tone.Filter(260, "highpass").connect(trebleLp);
-    synth = new Tone.PolySynth(Tone.FMSynth, {
+    const voiceGain = gain(1.12).connect(output);
+    const trebleLp = filter(6200, "lowpass").connect(voiceGain);
+    const bodyHp = filter(260, "highpass").connect(trebleLp);
+    synth = fm({
       harmonicity: 5.2,
       modulationIndex: 7.2,
       oscillator: { type: "sine" },
@@ -283,20 +300,20 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       envelope: { attack: 0.001, decay: 0.56, sustain: 0.03, release: 0.54 },
       modulationEnvelope: { attack: 0.001, decay: 0.055, sustain: 0.0, release: 0.04 },
     }).connect(bodyHp);
-    synth.maxPolyphony = 24;
     ownedNodes.push(synth, bodyHp, trebleLp, voiceGain);
   } else {
     // music_box (bright default): sharp short comb pluck + decaying metallic bite + air cap
-    const voiceGain = new Tone.Gain(1.06).connect(output);
+    const voiceGain = gain(1.06).connect(output);
     const tinePeak = new Tone.Filter({
+      context,
       type: "peaking",
       frequency: 2800,
       Q: 1.0,
       gain: 3.8,
     }).connect(voiceGain);
-    const airLp = new Tone.Filter(7200, "lowpass").connect(tinePeak);
-    const subHp = new Tone.Filter(120, "highpass").connect(airLp);
-    synth = new Tone.PolySynth(Tone.FMSynth, {
+    const airLp = filter(7200, "lowpass").connect(tinePeak);
+    const subHp = filter(120, "highpass").connect(airLp);
+    synth = fm({
       harmonicity: 3.5,
       modulationIndex: 7.5,
       oscillator: { type: "sine" },
@@ -304,7 +321,6 @@ export function createVoice(timbre: AuditionTimbre, output: Tone.ToneAudioNode):
       envelope: { attack: 0.0012, decay: 0.80, sustain: 0.0, release: 0.30 },
       modulationEnvelope: { attack: 0.001, decay: 0.055, sustain: 0.015, release: 0.03 },
     }).connect(subHp);
-    synth.maxPolyphony = 24;
     ownedNodes.push(synth, subHp, airLp, tinePeak, voiceGain);
   }
 

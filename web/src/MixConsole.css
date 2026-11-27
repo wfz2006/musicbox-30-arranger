@@ -1,0 +1,56 @@
+.mix-console {
+  min-width: 0;
+  padding: 12px;
+  color: var(--text);
+  background: var(--surface);
+}
+.mix-head, .mix-mute-solo, .mix-track, .mix-meter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mix-head {
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.mix-head h2, .mix-head p { margin: 0; }
+.mix-head h2 { font-size: 1rem; }
+.mix-head p { font-size: 0.75rem; margin-top: 3px; }
+.mix-strips {
+  display: grid;
+  grid-auto-columns: minmax(158px, 1fr);
+  grid-auto-flow: column;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 1px 1px 10px;
+}
+.mix-strip {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.mix-strip[data-selected="true"] { background: var(--surface-muted, var(--surface)); box-shadow: 0 0 0 1px var(--accent); }
+.mix-strip[data-audible="false"] .mix-track { opacity: 0.68; }
+.mix-track {
+  padding: 0;
+  border: none;
+  color: inherit;
+  background: transparent;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+.mix-track-dot { width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%; }
+.mix-strip label { font-size: 0.78rem; }
+.mix-strip select { display: block; width: 100%; color: var(--text); background: var(--surface); }
+.mix-parameter { display: grid; grid-template-columns: 1fr auto; gap: 3px; }
+.mix-parameter input { grid-column: span 2; width: 100%; min-height: 24px; margin: 0; }
+.mix-meter { font-size: 0.67rem; }
+.mix-meter meter { min-width: 24px; flex: 1; }
+.mix-meter output { min-width: 58px; font-variant-numeric: tabular-nums; text-align: right; }
+.mix-mute-solo .btn[aria-pressed="true"] { color: var(--surface); background: var(--text); }
+.mix-clip { font-size: 0.75rem; }
+.mix-clip[data-clipped="true"] { color: var(--err-fg); font-weight: 700; }

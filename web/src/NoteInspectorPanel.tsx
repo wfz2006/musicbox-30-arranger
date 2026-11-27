@@ -30,6 +30,7 @@ interface NoteInspectorPanelProps {
   ) => void;
   onInvalidOnsetExpr: (raw: string) => void;
   onVelocityDragActiveChange?: (active: boolean) => void;
+  onClose?: () => void;
 }
 
 export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
@@ -47,6 +48,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
   onEditNote,
   onInvalidOnsetExpr,
   onVelocityDragActiveChange,
+  onClose,
 }) => {
   const [velPreview, setVelPreview] = useState<{ scopeKey: string; value: number } | null>(null);
   const velScopeKey = `${scoreScopeKey}:${selectedEvent?.id ?? "none"}`;
@@ -65,6 +67,7 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
       id="inspector-note-section"
       className="panel-card inspector-card"
       data-testid="selected-note-panel"
+      tabIndex={-1}
     >
       <div className="panel-card-head">
         <h2>音符属性</h2>
@@ -72,6 +75,10 @@ export const NoteInspectorPanel: React.FC<NoteInspectorPanelProps> = ({
           <span className="count-pill">
             {selectedCount > 1 ? `已选 ${selectedCount} 音` : trackLabel}
           </span>
+        )}
+        {onClose && (
+          <button type="button" className="btn btn-small workspace-inspector-close" data-testid="close-note-inspector-btn"
+            aria-label="收起音符属性" onClick={onClose}>收起</button>
         )}
       </div>
 

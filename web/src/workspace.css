@@ -1,0 +1,176 @@
+.arrangement-timeline {
+  flex: 0 0 auto;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.arrangement-timeline-viewport {
+  --track-head-width: 104px;
+  overflow: auto;
+  max-height: 112px;
+}
+
+.arrangement-timeline-row { display: flex; min-width: max-content; }
+.arrangement-timeline-ruler { position: sticky; z-index: 4; top: 0; height: 22px; color: var(--muted); font-size: 10px; }
+.arrangement-timeline-corner,
+.arrangement-timeline-track {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  flex: 0 0 var(--track-head-width);
+  width: var(--track-head-width);
+  padding-inline: 8px;
+  gap: 7px;
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+  color: inherit;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.arrangement-timeline-corner { border-bottom: 1px solid var(--border); font-weight: 650; }
+.arrangement-timeline-track {
+  min-width: 0;
+  text-align: left;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  color: var(--muted);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.arrangement-timeline-row[data-active="true"] .arrangement-timeline-track {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 700;
+}
+
+.arrangement-timeline-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--lane-color); }
+.arrangement-timeline-rail, .arrangement-timeline-content { position: relative; flex: none; overflow: clip; }
+.arrangement-timeline-rail {
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+  cursor: crosshair;
+}
+
+.arrangement-timeline-rail span { position: absolute; padding: 3px 4px 0; height: 100%; border-left: 1px solid var(--border); }
+.arrangement-timeline-lanes { position: relative; isolation: isolate; }
+.arrangement-timeline-content { height: 27px; background: var(--bg); border-bottom: 1px solid var(--hairline); }
+.arrangement-timeline-row[data-active="true"] .arrangement-timeline-content { background: var(--surface-elevated); }
+.arrangement-timeline-beat { pointer-events: none; position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--hairline); }
+.arrangement-timeline-cursor {
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  position: absolute;
+  left: var(--track-head-width);
+  width: 1px;
+  background: var(--accent-strong);
+  pointer-events: none;
+}
+
+.arrangement-timeline-clip { display: flex; align-items: center; position: absolute; top: 3px; height: 20px; border-radius: 4px; }
+.arrangement-timeline-clip button:first-child {
+  background: color-mix(in srgb, var(--lane-color) 20%, var(--surface));
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--lane-color) 52%, var(--border));
+  width: 100%;
+  height: 100%;
+  padding: 1px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: inherit;
+  text-align: left;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.arrangement-timeline-row[data-active="true"] .arrangement-timeline-clip button:first-child {
+  background: color-mix(in srgb, var(--lane-color) 32%, var(--surface));
+}
+
+.arrangement-timeline-clip:has(.arrangement-timeline-conflict) button:first-child { padding-right: 19px; }
+.arrangement-timeline-conflict {
+  position: absolute;
+  right: 2px;
+  height: 15px;
+  width: 15px;
+  line-height: 1;
+  padding: 0;
+  border: 1px solid var(--err-border);
+  border-radius: 50%;
+  background: var(--err-bg);
+  color: var(--err-fg);
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.arrangement-timeline button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: -2px; z-index: 2; }
+
+.workspace-view-tabs {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--surface-subtle);
+  border-radius: 6px;
+}
+
+.stage-tools-bar[hidden], .workspace-mixer-host[hidden] { display: none; }
+
+.workspace-view-tabs button {
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.workspace-view-tabs [aria-selected="true"] { background: var(--surface); color: var(--text); font-weight: 650; }
+.workspace-view-tabs :focus-visible { outline: 2px solid var(--accent-strong); outline-offset: -1px; }
+.workspace-roll-view { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
+.workspace-roll-view[hidden] { display: none; }
+.workspace-mixer-host { overflow: auto; min-height: 0; flex: 1; background: var(--surface); }
+.workspace-rules-details { border-top: 1px solid var(--hairline); }
+.workspace-rules-details > summary, .agent-activity-summary-toggle { padding: 7px 2px; color: var(--muted); cursor: pointer; font-size: 12px; }
+.agent-activity-history { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 11px; }
+.workspace-rules-details .panel-card { border: 0; padding-inline: 2px; }
+.workspace-rules-details .panel-card:first-of-type { padding-top: 3px; }
+.workspace-inspector-close { margin-left: auto; }
+.roll-agent-marker--previous, .roll-agent-marker--undo { border-color: var(--accent-strong); background: var(--accent-soft); }
+.roll-agent-marker--previous .roll-agent-delete-badge, .roll-agent-marker--undo .roll-agent-delete-badge {
+  color: var(--on-accent); border-color: var(--accent-strong); background: var(--accent-strong);
+}
+.roll-note[data-agent-undo="true"] { box-shadow: 0 0 0 2px var(--accent-strong); }
+.roll-note[data-agent-undo="true"]::after {
+  content: "已还原";
+  position: absolute;
+  top: -16px;
+  left: 0;
+  font-size: 10px;
+  min-width: max-content;
+  color: var(--accent-strong);
+  background: var(--surface);
+}
+.roll-note.roll-note--custom {
+  background: var(--workspace-track-color, var(--custom-track));
+  border-color: color-mix(in srgb, var(--workspace-track-color, var(--custom-track)) 76%, var(--text));
+}
+.roll-vel-bar.roll-vel-bar--custom { background: var(--workspace-track-color, var(--custom-track)); }
+
+@media (max-width: 1120px) {
+  .arrangement-timeline-viewport { --track-head-width: 88px; max-height: 103px; }
+}

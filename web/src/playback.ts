@@ -1,5 +1,9 @@
 import * as Tone from "tone";
-import { resolveFallbackTrackIdForRole, type AuditionMix } from "./editorTracks";
+import { normalizeTrackGainDb, normalizeTrackPan, type AuditionMix, type MixerChannelSettings } from "./editorTracks";
+import {
+  clampVolume, createAuditionBus, createAuditionChannel, effectiveTrackGain,
+  resolveAuditionTrackId, volumeToLinearGain, type MixerMeterSnapshot, type TrackMeter,
+} from "./audioMixer";
 import {
   fractionToNumber,
   parseFraction,
@@ -11,6 +15,7 @@ import {
 } from "./score";
 import {
   AUDITION_TIMBRES,
+  auditionVoiceEndSec,
   createVoice,
   normalizeAuditionTimbre,
   type AuditionTimbre,
@@ -18,6 +23,7 @@ import {
 } from "./timbres";
 
 export { AUDITION_TIMBRES, createVoice, normalizeAuditionTimbre, type AuditionTimbre, type AuditionVoice };
+export { clampVolume, volumeToLinearGain, type MixerMeterSnapshot };
 export type AuditionRoleFilter = "all" | "melody" | "accompaniment";
 
 export function filterScoreEventsForAudition(
@@ -59,6 +65,9 @@ export interface AudioSignalStats {
   activeTrackId?: string;
   audibleTracks?: string[];
   trackGains?: Record<string, number>;
+  trackMeters?: Record<string, TrackMeter>;
+  masterPeak?: number;
+  masterClipped?: boolean;
 }
 
 export interface LoopWindowSec {
@@ -91,15 +100,6 @@ export interface WorkbenchPlayerCallbacks {
   onPlayingChange: (playing: boolean) => void;
   onSignalStats: (stats: AudioSignalStats) => void;
   onNoteHit?: (hit: NoteHitEvent) => void;
-}
-
-export function clampVolume(vol: number): number {
-  if (!Number.isFinite(vol)) return 0.75;
-  return Math.max(0, Math.min(1, vol));
-}
-
-export function volumeToLinearGain(vol: number): number {
-  return clampVolume(vol) * 0.7;
 }
 
 export function computeLoopWindowSec(
@@ -160,6 +160,19 @@ export function collectLoopScheduledEvents(
   return out;
 }
 
+export function getAuditionTailEnd(
+  items: readonly ScheduledNoteItem[], mix: AuditionMix | null, timbre: AuditionTimbre,
+): number {
+  const tracks = new Map(mix?.tracks.map(track => [track.id, track]));
+  let end = 0;
+  for (const item of items) {
+    const track = tracks.get(resolveAuditionTrackId(mix, item));
+    if (track && !effectiveTrackGain(track)) continue;
+    end = Math.max(end, item.offsetSec + auditionVoiceEndSec(track?.resolvedTimbre ?? timbre, item.midi, item.durationSec));
+  }
+  return end;
+}
+
 export class WorkbenchPlayer {
   private callbacks: WorkbenchPlayerCallbacks;
   private timbre: AuditionTimbre = "music_box";
@@ -168,9 +181,9 @@ export class WorkbenchPlayer {
   private loopStartQ = 0;
   private loopEndQ = 4;
 
-  private masterGain: Tone.Gain | null = null;
-  private limiter: Tone.Limiter | null = null;
-  private analyser: Tone.Analyser | null = null;
+  private bus: ReturnType<typeof createAuditionBus> | null = null;
+  private get masterGain() { return this.bus?.gain ?? null; }
+  private get analyser() { return this.bus?.outputMeter ?? null; }
   private voice: AuditionVoice | null = null;
   private part: Tone.Part | null = null;
   private stopEventId: number | null = null;
@@ -198,10 +211,12 @@ export class WorkbenchPlayer {
   private trackMix: AuditionMix | null = null;
   private activeTrackId = "melody";
   private previewTrackVolumes = new Map<string, number>();
-  private trackChannels = new Map<
-    string,
-    { trackGain: Tone.Gain; voice: AuditionVoice; timbre: AuditionTimbre }
-  >();
+  private mixerPreviews = new Map<string, MixerChannelSettings>();
+  private trackChannels = new Map<string, ReturnType<typeof createAuditionChannel>>();
+  private meterSnapshot: MixerMeterSnapshot = { trackMeters: {}, masterPeak: 0, masterClipped: false };
+  private meterListeners = new Set<(snapshot: MixerMeterSnapshot) => void>();
+  private lastMeterSampleAt = -Infinity;
+  private clipUntil = 0;
 
   constructor(callbacks: WorkbenchPlayerCallbacks) {
     this.callbacks = callbacks;
@@ -214,7 +229,7 @@ export class WorkbenchPlayer {
       ? Object.fromEntries(
           this.trackMix.tracks.map((t) => [
             t.id,
-            t.audible ? (this.previewTrackVolumes.get(t.id) ?? clampVolume(t.volume)) : 0,
+            effectiveTrackGain(t, this.previewTrackVolumes.get(t.id), this.mixerPreviews.get(t.id)?.gainDb),
           ])
         )
       : undefined;
@@ -239,6 +254,7 @@ export class WorkbenchPlayer {
         ? this.trackMix.tracks.filter((t) => t.audible).map((t) => t.id)
         : undefined,
       trackGains,
+      ...this.meterSnapshot,
     };
     if (typeof window !== "undefined") {
       const win = window as unknown as {
@@ -257,20 +273,13 @@ export class WorkbenchPlayer {
     if (ctx.state !== "running") {
       await ctx.resume();
     }
-    if (!this.masterGain || !this.limiter || !this.analyser) {
-      this.masterGain = new Tone.Gain(volumeToLinearGain(this.volume));
-      this.limiter = new Tone.Limiter(-1.5);
-      this.analyser = new Tone.Analyser("waveform", 256);
-      this.masterGain.connect(this.limiter);
-      this.limiter.connect(this.analyser);
-      this.analyser.toDestination();
-    }
+    if (!this.bus) this.bus = createAuditionBus(ctx, this.volume, true);
     if (this.trackMix) {
       this.disposeVoice();
       this.syncTrackChannels(this.trackMix);
     } else if (!this.voice || this.voice.timbre !== this.timbre) {
       this.disposeVoice();
-      this.voice = createVoice(this.timbre, this.masterGain);
+      this.voice = createVoice(this.timbre, this.bus.gain);
     }
   }
 
@@ -289,17 +298,7 @@ export class WorkbenchPlayer {
 
   private disposeAllTrackChannels(): void {
     for (const ch of this.trackChannels.values()) {
-      try {
-        ch.voice.dispose();
-      } catch {
-        // Ignore voice disposal error
-      }
-      try {
-        ch.trackGain.disconnect();
-        ch.trackGain.dispose();
-      } catch {
-        // Ignore gain disposal error
-      }
+      ch.dispose();
     }
     this.trackChannels.clear();
   }
@@ -309,45 +308,16 @@ export class WorkbenchPlayer {
     const activeIds = new Set(mix.tracks.map((t) => t.id));
     for (const [id, ch] of this.trackChannels.entries()) {
       if (!activeIds.has(id)) {
-        try {
-          ch.voice.dispose();
-        } catch {
-          // Ignore teardown error
-        }
-        try {
-          ch.trackGain.disconnect();
-          ch.trackGain.dispose();
-        } catch {
-          // Ignore teardown error
-        }
+        ch.dispose();
         this.trackChannels.delete(id);
       }
     }
 
     for (const track of mix.tracks) {
-      const baseVol = this.previewTrackVolumes.get(track.id) ?? clampVolume(track.volume);
-      const targetGain = track.audible ? baseVol : 0;
-      const existing = this.trackChannels.get(track.id);
-      if (!existing) {
-        const trackGain = new Tone.Gain(targetGain).connect(this.masterGain);
-        const voice = createVoice(track.resolvedTimbre, trackGain);
-        this.trackChannels.set(track.id, {
-          trackGain,
-          voice,
-          timbre: track.resolvedTimbre,
-        });
-      } else {
-        this.rampAudioParam(existing.trackGain.gain, targetGain);
-        if (existing.timbre !== track.resolvedTimbre) {
-          try {
-            existing.voice.dispose();
-          } catch {
-            // Ignore disposal error
-          }
-          existing.voice = createVoice(track.resolvedTimbre, existing.trackGain);
-          existing.timbre = track.resolvedTimbre;
-        }
-      }
+      const channel = this.trackChannels.get(track.id) ?? createAuditionChannel(track, this.masterGain, true);
+      channel.changeVoice(track.resolvedTimbre);
+      channel.setMix(track, this.previewTrackVolumes.get(track.id), this.mixerPreviews.get(track.id));
+      this.trackChannels.set(track.id, channel);
     }
   }
 
@@ -379,23 +349,46 @@ export class WorkbenchPlayer {
   private sampleLiveAnalyserRms(): number {
     if (!this.analyser) return 0;
     const raw = this.analyser.getValue();
-    const samples = Array.isArray(raw) ? raw[0] : raw;
-    if (!(samples instanceof Float32Array) || samples.length === 0) return 0;
-
     let sumSq = 0;
-    for (let i = 0; i < samples.length; i += 1) {
-      const v = samples[i];
-      sumSq += v * v;
+    let count = 0;
+    for (const channel of Array.isArray(raw) ? raw : [raw]) {
+      for (const value of channel) sumSq += value * value;
+      count += channel.length;
     }
-    return Math.sqrt(sumSq / samples.length);
+    return count ? Math.sqrt(sumSq / count) : 0;
   }
 
   private sampleAnalyserRms(): void {
+    const now = performance.now();
+    if (now - this.lastMeterSampleAt >= 33) {
+      this.lastMeterSampleAt = now;
+      const masterPeak = this.bus?.readPeak() ?? 0;
+      if (masterPeak >= 1) this.clipUntil = now + 1200;
+      this.updateMeters({
+        masterPeak, masterClipped: now < this.clipUntil,
+        trackMeters: Object.fromEntries([...this.trackChannels].map(([id, channel]) => [id, channel.readMeters()])),
+      });
+    }
     const rms = this.sampleLiveAnalyserRms();
     if (!this.analyser) return;
     this.lastRms = rms;
     if (rms > this.peakRms) this.peakRms = rms;
     if (rms > 1e-4) this.nonZeroFrames += 1;
+  }
+
+  getMeters(): MixerMeterSnapshot {
+    return this.meterSnapshot;
+  }
+
+  subscribeMeters(listener: (snapshot: MixerMeterSnapshot) => void): () => void {
+    this.meterListeners.add(listener);
+    listener(this.meterSnapshot);
+    return () => this.meterListeners.delete(listener);
+  }
+
+  private updateMeters(snapshot: MixerMeterSnapshot): void {
+    this.meterSnapshot = snapshot;
+    for (const listener of this.meterListeners) listener(snapshot);
   }
 
   private startRafLoop(): void {
@@ -438,6 +431,9 @@ export class WorkbenchPlayer {
     }
     this.stopRafLoop();
     this.clearPreviewProbe();
+    this.clipUntil = 0;
+    this.lastMeterSampleAt = -Infinity;
+    this.updateMeters({ trackMeters: {}, masterPeak: 0, masterClipped: false });
 
     const transport = Tone.getTransport();
     if (this.stopEventId !== null) {
@@ -480,8 +476,7 @@ export class WorkbenchPlayer {
     if (!mix) return true;
     const cfg = mix.tracks.find((t) => t.id === trackId);
     if (!cfg) return true;
-    const effVol = this.previewTrackVolumes.get(cfg.id) ?? clampVolume(cfg.volume);
-    return cfg.audible && effVol > 1e-4;
+    return effectiveTrackGain(cfg, this.previewTrackVolumes.get(cfg.id), this.mixerPreviews.get(cfg.id)?.gainDb) > 1e-4;
   }
 
   private scheduleNoteHitDraw(
@@ -529,11 +524,8 @@ export class WorkbenchPlayer {
     }>((time, value) => {
       if (token !== this.playToken || sessionHandle.cancelled) return;
       const mix = this.trackMix;
-      let resolvedTrackId = resolveFallbackTrackIdForRole(value.role);
+      const resolvedTrackId = resolveAuditionTrackId(mix, value);
       if (mix) {
-        resolvedTrackId = Object.prototype.hasOwnProperty.call(mix.eventToTrack, value.id)
-          ? mix.eventToTrack[value.id]
-          : resolvedTrackId;
         const ch = this.trackChannels.get(resolvedTrackId);
         if (ch) {
           ch.voice.trigger(value.midi, value.dur, time, value.vel);
@@ -641,9 +633,11 @@ export class WorkbenchPlayer {
     this.playStartQ = clampedFromQ;
     this.playOriginSec = quarterToSeconds(clampedFromQ, score.tempos);
     const totalEndSec = quarterToSeconds(totalQNum, score.tempos);
-    const remainingSec = Math.max(0.25, totalEndSec - this.playOriginSec + 0.15);
-
     const items = collectLoopScheduledEvents(audibleEvents, score.tempos, clampedFromQ);
+    // Keep natural envelope releases audible after the last written note.
+    const remainingSec = Math.max(
+      0.25, totalEndSec - this.playOriginSec + 0.15, getAuditionTailEnd(items, this.trackMix, this.timbre) + 0.04,
+    );
     this.recordScheduledItems(items);
 
     const part = this.buildTonePart(items, token, sessionHandle);
@@ -757,6 +751,7 @@ export class WorkbenchPlayer {
       this.activeTrackId = activeTrackId;
     }
     this.previewTrackVolumes.clear();
+    this.mixerPreviews.clear();
     this.trackMix = mix;
     if (!mix) {
       this.disposeAllTrackChannels();
@@ -780,16 +775,7 @@ export class WorkbenchPlayer {
   previewTrackVolume(trackId: string, volume: number): void {
     const clamped = clampVolume(volume);
     this.previewTrackVolumes.set(trackId, clamped);
-    if (!this.trackMix) {
-      this.emitStats();
-      return;
-    }
-    const track = this.trackMix.tracks.find((t) => t.id === trackId);
-    const ch = this.trackChannels.get(trackId);
-    if (track && ch) {
-      const targetGain = track.audible ? clamped : 0;
-      this.rampAudioParam(ch.trackGain.gain, targetGain);
-    }
+    this.applyTrackPreview(trackId);
     this.emitStats();
   }
 
@@ -800,20 +786,34 @@ export class WorkbenchPlayer {
     } else {
       this.previewTrackVolumes.clear();
     }
-    if (!this.trackMix) {
-      this.emitStats();
-      return;
-    }
-    for (const track of this.trackMix.tracks) {
-      if (trackId !== undefined && track.id !== trackId) continue;
-      if (this.previewTrackVolumes.has(track.id)) continue;
-      const ch = this.trackChannels.get(track.id);
-      if (ch) {
-        const targetGain = track.audible ? clampVolume(track.volume) : 0;
-        this.rampAudioParam(ch.trackGain.gain, targetGain);
+    this.applyTrackPreview(trackId);
+    this.emitStats();
+  }
+
+  previewTrackMix(trackId: string, settings: MixerChannelSettings): void {
+    const previous = this.mixerPreviews.get(trackId);
+    this.mixerPreviews.set(trackId, {
+      ...previous,
+      ...(settings.gainDb !== undefined ? { gainDb: normalizeTrackGainDb(settings.gainDb) } : {}),
+      ...(settings.pan !== undefined ? { pan: normalizeTrackPan(settings.pan) } : {}),
+    });
+    this.applyTrackPreview(trackId);
+    this.emitStats();
+  }
+
+  clearTrackMixPreview(trackId?: string): void {
+    if (trackId === undefined) this.mixerPreviews.clear();
+    else this.mixerPreviews.delete(trackId);
+    this.applyTrackPreview(trackId);
+    this.emitStats();
+  }
+
+  private applyTrackPreview(trackId?: string): void {
+    for (const track of this.trackMix?.tracks ?? []) {
+      if (trackId === undefined || track.id === trackId) {
+        this.trackChannels.get(track.id)?.setMix(track, this.previewTrackVolumes.get(track.id), this.mixerPreviews.get(track.id));
       }
     }
-    this.emitStats();
   }
 
   setActiveTrackId(trackId: string): void {
@@ -952,6 +952,7 @@ export class WorkbenchPlayer {
       audibleTracks: this.trackMix
         ? this.trackMix.tracks.filter((t) => t.audible).map((t) => t.id)
         : undefined,
+      ...this.meterSnapshot,
     };
   }
 
@@ -962,26 +963,8 @@ export class WorkbenchPlayer {
     this.isPlaying = false;
     this.disposeAllTrackChannels();
     this.disposeVoice();
-    try {
-      this.analyser?.disconnect();
-      this.analyser?.dispose();
-    } catch {
-      // Ignore cleanup errors
-    }
-    try {
-      this.limiter?.disconnect();
-      this.limiter?.dispose();
-    } catch {
-      // Ignore cleanup errors
-    }
-    try {
-      this.masterGain?.disconnect();
-      this.masterGain?.dispose();
-    } catch {
-      // Ignore cleanup errors
-    }
-    this.analyser = null;
-    this.limiter = null;
-    this.masterGain = null;
+    this.bus?.dispose();
+    this.bus = null;
+    this.meterListeners.clear();
   }
 }
