@@ -326,4 +326,17 @@ describe("manual score helpers: newScore, addMeasure, ensureScoreCoversEnd, setS
     const unchanged = setSingleTempoBpm(multi, "140");
     expect(unchanged.tempos).toEqual(multi.tempos);
   });
+
+  it("guards ensureScoreCoversEnd against extreme measure expansion and zero nominal_q", () => {
+    const blank = newScore();
+    expect(() => ensureScoreCoversEnd(blank, parseFraction("100000"))).toThrow();
+
+    const zeroNom = {
+      ...blank,
+      measures: [{ ...blank.measures[0], nominal_q: "0" }],
+    };
+    const expanded = ensureScoreCoversEnd(zeroNom, parseFraction("10"));
+    expect(expanded.measure_count).toBe(3);
+    expect(expanded.total_q).toBe("12");
+  });
 });

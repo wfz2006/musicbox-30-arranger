@@ -111,17 +111,59 @@ export async function arrangeScoreRequest(
 
 export const arrangeSparse = arrangeScoreRequest;
 
+export async function analyzeScore(
+  score: ScoreWire,
+  options?: {
+    include_overview?: boolean;
+    include_musicality?: boolean;
+    from_measure?: number;
+    to_measure?: number;
+    include_harmony?: boolean;
+  }
+): Promise<{
+  overview?: Record<string, unknown>;
+  musicality?: Record<string, unknown>;
+}> {
+  const res = await fetch("/api/v1/analyze-score", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      score,
+      include_overview: options?.include_overview ?? true,
+      include_musicality: options?.include_musicality ?? true,
+      ...(options?.from_measure !== undefined ? { from_measure: options.from_measure } : {}),
+      ...(options?.to_measure !== undefined ? { to_measure: options.to_measure } : {}),
+      include_harmony: options?.include_harmony ?? true,
+    }),
+  });
+  if (!res.ok) throw await parseErrorResponse(res);
+  return (await res.json()) as {
+    overview?: Record<string, unknown>;
+    musicality?: Record<string, unknown>;
+  };
+}
+
 export async function validateRevision(
   revisionId: string,
-  score: ScoreWire
-): Promise<{ revision_id: string; passed: boolean; issues: IssueWire[] }> {
+  score: ScoreWire,
+  includeMusicality = false
+): Promise<{ revision_id: string; passed: boolean; issues: IssueWire[]; musicality?: Record<string, unknown> }> {
   const res = await fetch("/api/v1/validate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ revision_id: revisionId, score: stripEditorTracks(score) }),
+    body: JSON.stringify(
+      includeMusicality
+        ? { revision_id: revisionId, score, include_musicality: true }
+        : { revision_id: revisionId, score: stripEditorTracks(score) }
+    ),
   });
   if (!res.ok) throw await parseErrorResponse(res);
-  return (await res.json()) as { revision_id: string; passed: boolean; issues: IssueWire[] };
+  return (await res.json()) as {
+    revision_id: string;
+    passed: boolean;
+    issues: IssueWire[];
+    musicality?: Record<string, unknown>;
+  };
 }
 
 function filenameFromDisposition(header: string | null, fallback: string): string {
@@ -133,7 +175,8 @@ function filenameFromDisposition(header: string | null, fallback: string): strin
 export async function exportRevision(
   revisionId: string,
   score: ScoreWire,
-  fileFormat: "midi" | "musicxml" | "arrangement_midi"
+  fileFormat: "midi" | "musicxml" | "arrangement_midi",
+  filenameHint?: string
 ): Promise<{ blob: Blob; filename: string; revisionId: string; readbackStatus: string }> {
   const wireFormat = fileFormat === "arrangement_midi" ? "midi" : fileFormat;
   const layout = fileFormat === "arrangement_midi" ? buildTrackExportLayout(score) : null;
@@ -142,7 +185,7 @@ export async function exportRevision(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ revision_id: revisionId, score: stripEditorTracks(score), ...(layout ? {
       layout: "arrangement", track_layout: layout,
-    } : {}) }),
+    } : {}), ...(filenameHint ? { filename: filenameHint } : {}) }),
   });
   if (!res.ok) throw await parseErrorResponse(res);
   const blob = await res.blob();
@@ -159,7 +202,7 @@ export async function exportRevision(
   };
 }
 
-export type SaveFileKind = "project" | "midi" | "musicxml" | "wav";
+export type SaveFileKind = "project" | "midi" | "arrangement_midi" | "musicxml" | "wav";
 
 export type SaveFileOutcome =
   | { status: "saved"; filename: string }

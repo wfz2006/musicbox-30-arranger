@@ -47,22 +47,33 @@ def _midi_part_id(track_index: int, channel: int) -> str:
     return f"T{track_index}_C{channel}"
 
 
+MAX_MIDI_TIME_SIG_DENOMINATOR = 64
+MAX_MIDI_MEASURES = 50_000
+
+
 def _build_measures(total_q: F, time_sigs: dict[F, tuple[int, int]]) -> list[MeasureSpan]:
     """Segment [0, total_q] along time signature changes without fabricating extra tail bars."""
     if total_q <= 0:
         return []
     change_points = sorted(q for q in time_sigs if 0 <= q < total_q)
+    change_idx = 0
     cur_beats, cur_beat_type = time_sigs.get(F(0), DEFAULT_METER)
     measures: list[MeasureSpan] = []
     cursor_q = F(0)
     mi = 0
 
     while cursor_q < total_q:
+        if mi >= MAX_MIDI_MEASURES:
+            raise UnsupportedScoreError(
+                f"MIDI measure count exceeds safety limit ({MAX_MIDI_MEASURES}).",
+                issues=[{"code": "excessive_measure_count", "max_measures": MAX_MIDI_MEASURES}],
+            )
         if cursor_q in time_sigs:
             cur_beats, cur_beat_type = time_sigs[cursor_q]
         nominal_q = F(cur_beats * 4, cur_beat_type)
-        next_changes = [q for q in change_points if q > cursor_q]
-        next_sig_q = next_changes[0] if next_changes else total_q
+        while change_idx < len(change_points) and change_points[change_idx] <= cursor_q:
+            change_idx += 1
+        next_sig_q = change_points[change_idx] if change_idx < len(change_points) else total_q
         end_q = min(total_q, cursor_q + nominal_q, next_sig_q)
         length_q = end_q - cursor_q
         if length_q <= 0:
@@ -164,6 +175,9 @@ def load_midi(path: Path | str) -> ScoreIR:
     timesig_locations: dict[F, list[dict[str, Any]]] = defaultdict(list)
 
     orphan_note_offs: list[dict[str, Any]] = []
+    overlap_resolutions: list[dict[str, Any]] = []
+    tempo_resolutions: list[dict[str, Any]] = []
+    unclosed_resolutions: list[dict[str, Any]] = []
     sustain_pedal_tracks: set[int] = set()
     sustain_pedal_count = 0
     pitch_bend_tracks: set[int] = set()
@@ -208,7 +222,7 @@ def load_midi(path: Path | str) -> ScoreIR:
                     onset_q = F(tick, ppq)
                     num = int(msg.numerator)
                     den = int(msg.denominator)
-                    if num <= 0 or den <= 0 or (den & (den - 1)) != 0:
+                    if num <= 0 or den <= 0 or den > MAX_MIDI_TIME_SIG_DENOMINATOR or (den & (den - 1)) != 0:
                         blockers.append(
                             {
                                 "code": "unsupported_meter",
@@ -245,24 +259,37 @@ def load_midi(path: Path | str) -> ScoreIR:
                 vel = int(msg.velocity)
                 key = (ch, pitch)
                 if key in active:
-                    prev_tick, _prev_vel = active[key]
+                    prev_tick, prev_vel = active[key]
                     overlapped_keys.add(key)
-                    blockers.append(
+                    # Real-world performances / exports often retrigger a pitch without a
+                    # matching note-off. Truncate the previous note at the retrigger point
+                    # instead of rejecting the whole file.
+                    if tick > prev_tick:
+                        pitched_counts[(track_idx, ch)] += 1
+                        pitched_notes.append(
+                            {
+                                "track_index": track_idx,
+                                "channel": ch,
+                                "midi": pitch,
+                                "on_tick": prev_tick,
+                                "off_tick": tick,
+                                "onset_q": F(prev_tick, ppq),
+                                "duration_q": F(tick - prev_tick, ppq),
+                                "velocity": prev_vel,
+                            }
+                        )
+                    overlap_resolutions.append(
                         {
-                            "code": "overlapping_midi_note",
                             "track_index": track_idx,
                             "channel": ch,
                             "midi": pitch,
                             "pitch": pitch_name(pitch),
-                            "tick": tick,
-                            "onset_q": F(tick, ppq),
                             "previous_tick": prev_tick,
-                            "previous_onset_q": F(prev_tick, ppq),
-                            "detail": "Overlapping note_on on same track/channel/pitch without prior note_off.",
+                            "retrigger_tick": tick,
+                            "onset_q": F(tick, ppq),
                         }
                     )
-                else:
-                    active[key] = (tick, vel)
+                active[key] = (tick, vel)
             elif msg.type == "note_off" or (msg.type == "note_on" and int(msg.velocity) == 0):
                 pitch = int(msg.note)
                 key = (ch, pitch)
@@ -319,31 +346,52 @@ def load_midi(path: Path | str) -> ScoreIR:
             elif msg.type in ("aftertouch", "polytouch"):
                 other_controls[msg.type] += 1
 
-        for (ch, pitch), (on_tick, _vel) in sorted(active.items()):
-            blockers.append(
+        track_end_tick = tick
+        for (ch, pitch), (on_tick, vel) in sorted(active.items()):
+            # A missing final note-off is common in live/exported MIDI; close the note
+            # at end-of-track instead of rejecting the entire file.
+            if track_end_tick > on_tick:
+                pitched_counts[(track_idx, ch)] += 1
+                pitched_notes.append(
+                    {
+                        "track_index": track_idx,
+                        "channel": ch,
+                        "midi": pitch,
+                        "on_tick": on_tick,
+                        "off_tick": track_end_tick,
+                        "onset_q": F(on_tick, ppq),
+                        "duration_q": F(track_end_tick - on_tick, ppq),
+                        "velocity": vel,
+                    }
+                )
+            unclosed_resolutions.append(
                 {
-                    "code": "unclosed_midi_note",
                     "track_index": track_idx,
                     "channel": ch,
                     "midi": pitch,
                     "pitch": pitch_name(pitch),
                     "tick": on_tick,
                     "onset_q": F(on_tick, ppq),
-                    "detail": "Note_on has no matching note_off or zero-velocity note_on before end_of_track.",
+                    "closed_at_tick": track_end_tick,
                 }
             )
         max_tick = max(max_tick, tick)
 
+    resolved_tempo_values: dict[F, F] = {}
     for onset_q, values in sorted(tempo_candidates.items()):
         if len(values) > 1:
-            blockers.append(
+            chosen = tempo_locations[onset_q][0]["quarter_bpm"]
+            resolved_tempo_values[onset_q] = chosen
+            tempo_resolutions.append(
                 {
-                    "code": "tempo_conflict",
                     "onset_q": onset_q,
                     "values": [str(v) for v in sorted(values)],
+                    "chosen": str(chosen),
                     "locations": tempo_locations[onset_q],
                 }
             )
+        else:
+            resolved_tempo_values[onset_q] = next(iter(values))
 
     for onset_q, sigs in sorted(timesig_candidates.items()):
         if len(sigs) > 1:
@@ -381,6 +429,33 @@ def load_midi(path: Path | str) -> ScoreIR:
 
     warnings: list[dict[str, Any]] = []
     defaults_applied: list[str] = []
+    if tempo_resolutions:
+        warnings.append(
+            {
+                "code": "tempo_conflict_resolved",
+                "count": len(tempo_resolutions),
+                "resolutions": tempo_resolutions[:8],
+                "message": "Multiple tempo values at the same tick; kept the first meta event instead of rejecting the file.",
+            }
+        )
+    if unclosed_resolutions:
+        warnings.append(
+            {
+                "code": "unclosed_notes_closed_at_end",
+                "count": len(unclosed_resolutions),
+                "samples": unclosed_resolutions[:8],
+                "message": "Note_on without note_off at end of track; note closed at end-of-track.",
+            }
+        )
+    if overlap_resolutions:
+        warnings.append(
+            {
+                "code": "overlapping_notes_truncated",
+                "count": len(overlap_resolutions),
+                "samples": overlap_resolutions[:8],
+                "message": "Repeated note_on without note_off; previous note was truncated at the retrigger tick.",
+            }
+        )
 
     tempo_events: list[TempoEvent] = []
     if not any(q <= 0 for q in tempo_candidates):
@@ -394,9 +469,10 @@ def load_midi(path: Path | str) -> ScoreIR:
                 "message": "No initial Set Tempo meta event; defaulted to 120 BPM at q=0.",
             }
         )
-    for onset_q, values in sorted(tempo_candidates.items()):
-        qpm = next(iter(values))
-        tempo_events.append(TempoEvent(onset_q=onset_q, quarter_bpm=qpm, source="midi"))
+    for onset_q in sorted(resolved_tempo_values):
+        tempo_events.append(
+            TempoEvent(onset_q=onset_q, quarter_bpm=resolved_tempo_values[onset_q], source="midi")
+        )
 
     resolved_timesigs: dict[F, tuple[int, int]] = {
         onset_q: next(iter(sigs)) for onset_q, sigs in sorted(timesig_candidates.items())

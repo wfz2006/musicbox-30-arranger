@@ -293,8 +293,28 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
   const baseRollNotesRef = useRef<RollNote[]>(baseRollNotes);
   baseRollNotesRef.current = baseRollNotes;
 
+  const velCleanupRef = useRef<(() => void) | null>(null);
+
+  const cancelVelocityGesture = useCallback(() => {
+    const cleanup = velCleanupRef.current;
+    velCleanupRef.current = null;
+    if (cleanup) cleanup();
+    if (!velGestureRef.current) return false;
+    velGestureRef.current.cancelled = true;
+    velGestureRef.current = null;
+    setVelPreview(null);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelVelocityGesture();
+    };
+  }, [cancelVelocityGesture]);
+
   const clearTransientDrag = useCallback(
     (notifyParent = true) => {
+      cancelVelocityGesture();
       setDraftNotes(null);
       setDragPreview(null);
       dragAuditionRef.current = null;
@@ -308,23 +328,18 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
         onDragPreviewChange?.(null);
       }
     },
-    [onDragPreviewChange, setGestureBusy]
+    [cancelVelocityGesture, onDragPreviewChange, setGestureBusy]
   );
 
-  // Clear local drag preview whenever committed score events change
+  // Clear local drag preview whenever committed score events or readOnly state change
   useEffect(() => {
     clearTransientDrag(true);
-  }, [score.events, clearTransientDrag]);
+  }, [score.events, readOnly, clearTransientDrag]);
 
   // Global pointercancel / pointerup safety guard so cancelled gestures never leave orphan HUDs
   useEffect(() => {
     const handleWindowPointerCancel = () => {
-      const hasVel = Boolean(velGestureRef.current);
-      if (hasVel && velGestureRef.current) {
-        velGestureRef.current.cancelled = true;
-        velGestureRef.current = null;
-        setVelPreview(null);
-      }
+      cancelVelocityGesture();
       setGestureBusy(false);
       if (!gestureRef.current && !dragPreviewRef.current && !isPointerGestureActiveRef.current && !rulerSelectionActiveRef.current) {
         return;
@@ -706,15 +721,15 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
     if (velScrollRef.current) {
       velScrollRef.current.scrollLeft = vp.scrollLeft;
     }
-  }, [zoomPxPerQ, durationQ]);
+  }, [zoomPxPerQ, durationQ, velocityCollapsed]);
 
   const cancelActiveVelocityDrag = useCallback(() => {
-    if (!velGestureRef.current) return false;
-    velGestureRef.current.cancelled = true;
-    velGestureRef.current = null;
-    setVelPreview(null);
-    return true;
-  }, []);
+    const cancelled = cancelVelocityGesture();
+    if (cancelled) {
+      setGestureBusy(false);
+    }
+    return cancelled;
+  }, [cancelVelocityGesture, setGestureBusy]);
 
   const clientPointToCell = (clientX: number, clientY: number): { midi: number; onsetQ: string; allowed: boolean } | null => {
     const gridEl = gridRef.current;
@@ -1582,6 +1597,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         return Math.max(1, Math.min(127, Math.round(1 + ratio * 126)));
                       };
                       const initVel = calcVel(e.clientY);
+                      cancelVelocityGesture();
                       velGestureRef.current = {
                         id: idStr,
                         midi: rn.pitch,
@@ -1602,6 +1618,9 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         window.removeEventListener("pointermove", onWinMove);
                         window.removeEventListener("pointerup", onWinUp);
                         window.removeEventListener("pointercancel", onWinCancel);
+                        if (velCleanupRef.current === cleanup) {
+                          velCleanupRef.current = null;
+                        }
                       };
                       const onWinUp = () => {
                         cleanup();
@@ -1623,6 +1642,7 @@ export const WorkbenchPianoRoll: React.FC<WorkbenchPianoRollProps> = ({
                         setVelPreview(null);
                         setGestureBusy(false);
                       };
+                      velCleanupRef.current = cleanup;
                       window.addEventListener("pointermove", onWinMove);
                       window.addEventListener("pointerup", onWinUp, { once: true });
                       window.addEventListener("pointercancel", onWinCancel, { once: true });

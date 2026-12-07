@@ -98,4 +98,40 @@ describe("乐句候选", () => {
     }
     expect(() => buildPhraseCandidate(before, profile, "r", req)).toThrow("当前写法已保留");
   });
+
+  it("mode='custom' 支持 AI 自由编排伴奏候选、保护主旋律并拦截机芯冲突", () => {
+    const before = scoreWith([
+      note("m1", "4", 72, "melody"),
+      note("a1", "4", 60, "accompaniment"),
+      note("a2", "6", 67, "accompaniment"),
+    ]);
+    const custom = buildPhraseCandidate(before, profile, "r", {
+      from_measure: 2,
+      to_measure: 2,
+      mode: "custom",
+      lock_melody: true,
+      track_id: "accompaniment",
+      name: "流动分解和弦",
+      notes: [
+        { midi: 60, measure: 2, measure_offset_q: "0", duration_q: "1", velocity: 64 },
+        { midi: 64, measure: 2, measure_offset_q: "1", duration_q: "1", velocity: 60 },
+        { midi: 67, measure: 2, measure_offset_q: "2", duration_q: "2", velocity: 62 },
+      ],
+    });
+    expect(custom.name).toBe("流动分解和弦");
+    // Melody note preserved intact; accompaniment replaced with 3 custom notes
+    expect(custom.after.events.some(e => e.id === "m1" && e.midi === 72)).toBe(true);
+    expect(custom.after.events.filter(e => e.role === "accompaniment")).toHaveLength(3);
+    expect(before.events).toHaveLength(3);
+
+    // require_clean=true rejects repeat_gap against locked melody (C5 at 4q vs C5 at 9/2q)
+    expect(() => buildPhraseCandidate(before, profile, "r", {
+      from_measure: 2,
+      to_measure: 2,
+      mode: "custom",
+      lock_melody: true,
+      track_id: "accompaniment",
+      notes: [{ midi: 72, measure: 2, measure_offset_q: "1/2", duration_q: "1/2" }],
+    })).toThrow("机芯规则冲突");
+  });
 });

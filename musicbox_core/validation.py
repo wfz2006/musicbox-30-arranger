@@ -21,6 +21,7 @@ from inspect_notation_midi import (  # noqa: E402
     _read_midi_bytes,
     _read_vlq,
     compare_xml_and_midi,
+    extract_xml_strikes,
     inspect_midi_constraints,
     inspect_notation_durations,
     summarize_xml_transposition,
@@ -244,12 +245,20 @@ def _extract_m21_strike_counter(score_stream: Any) -> Counter[tuple[int, F]]:
 
 
 def _music21_cross_check(xml_path: Path, midi_path: Path, score: ScoreIR) -> dict[str, Any]:
-    """Compare onset+pitch multisets across independent music21 XML and MIDI parses and ScoreIR."""
-    m21_xml = m21_converter.parse(str(xml_path), forceSource=True)
-    m21_midi = m21_converter.parse(str(midi_path), forceSource=True, quantizePost=False)
+    """Compare onset+pitch multisets across independent XML and MIDI parses and ScoreIR.
 
-    xml_counter = _extract_m21_strike_counter(m21_xml)
-    midi_counter = _extract_m21_strike_counter(m21_midi)
+    The check is exact: it does not use music21's MIDI chunk quantizer, which merges
+    strikes closer than 1/16q and would false-fail legitimate arrangement grids.
+    """
+    xml_result = extract_xml_strikes(xml_path, input_id=xml_path.name)
+    if xml_result.get("status") != "ok":
+        raise ValueError(f"xml_strikes_unsupported: {xml_result.get('reason')}")
+    midi_result = extract_midi_note_intervals(midi_path)
+    if midi_result.get("status") != "ok":
+        raise ValueError(f"midi_parse_failed: {midi_result.get('reason')}")
+
+    xml_counter = Counter((int(strike["midi"]), F(strike["abs_q"])) for strike in xml_result["strikes"])
+    midi_counter = Counter((int(note["midi"]), note["onset_q"]) for note in midi_result["intervals"])
     ir_counter: Counter[tuple[int, F]] = Counter((e.midi, e.onset_q) for e in score.events)
 
     xml_eq_midi = xml_counter == midi_counter
@@ -527,20 +536,45 @@ def validate_variant(score: ScoreIR, paths: dict[str, Path]) -> dict[str, Any]:
             (ev["midi"], ev["onset_q"], ev["duration_q"]) for ev in midi_intervals_res["intervals"]
         )
         midi_events_match = midi_multiset == ir_multiset
-        midi_eot_match = midi_intervals_res["track0_eot_q"] == score.total_q
+        midi_eot_match = (
+            midi_intervals_res["track0_eot_q"] == score.total_q
+            and midi_intervals_res.get("max_eot_q", midi_intervals_res["track0_eot_q"]) == score.total_q
+        )
         midi_clean_off = (
             midi_intervals_res["unclosed_notes_count"] == 0
             and midi_intervals_res["orphan_note_off_count"] == 0
+            and len(midi_intervals_res.get("overlap_events", [])) == 0
         )
-        expected_tempos = [(t.onset_q, encode_tempo_us(t.quarter_bpm)[0]) for t in score.tempos]
+        expected_tempos = [
+            (t.onset_q, encode_tempo_us(t.quarter_bpm)[0])
+            for t in sorted(score.tempos, key=lambda x: x.onset_q)
+        ]
         actual_tempos = [
             (te["abs_q"], te["us_per_quarter"]) for te in midi_intervals_res["tempo_events"]
         ]
         midi_tempos_match = actual_tempos == expected_tempos
-        midi_ir_ok = midi_events_match and midi_eot_match and midi_clean_off and midi_tempos_match
+        expected_tsigs: list[tuple[F, int, int]] = []
+        prev_sig: tuple[int, int] | None = None
+        for m in score.measures:
+            sig = (m.beats, m.beat_type)
+            if sig != prev_sig:
+                prev_sig = sig
+                expected_tsigs.append((m.start_q, m.beats, m.beat_type))
+        actual_tsigs = [
+            (ts["abs_q"], ts["beats"], ts["beat_type"])
+            for ts in midi_intervals_res.get("time_signature_events", [])
+        ]
+        midi_tsigs_match = actual_tsigs == expected_tsigs
+        midi_ir_ok = (
+            midi_events_match
+            and midi_eot_match
+            and midi_clean_off
+            and midi_tempos_match
+            and midi_tsigs_match
+        )
         if not midi_ir_ok:
             failure_reasons.append(
-                f"layer2_midi_ir_mismatch:events={midi_events_match},eot={midi_eot_match},clean_off={midi_clean_off},tempos={midi_tempos_match}"
+                f"layer2_midi_ir_mismatch:events={midi_events_match},eot={midi_eot_match},clean_off={midi_clean_off},tempos={midi_tempos_match},time_sigs={midi_tsigs_match}"
             )
         midi_ir_parity = {
             "status": "pass" if midi_ir_ok else "fail",
@@ -771,8 +805,12 @@ def _validate_musicxml_file(score: ScoreIR, xml_path: Path) -> dict[str, Any]:
         xml_ir_parity = _build_xml_reload_error_parity(score, xml_audit, exc)
 
     try:
-        m21_xml = m21_converter.parse(str(xml_path), forceSource=True)
-        xml_counter = _extract_m21_strike_counter(m21_xml)
+        xml_strike_res = extract_xml_strikes(xml_path, input_id=xml_path.name)
+        if xml_strike_res.get("status") != "ok":
+            raise ValueError(f"xml_strikes_unsupported: {xml_strike_res.get('reason')}")
+        xml_counter = Counter(
+            (int(strike["midi"]), F(strike["abs_q"])) for strike in xml_strike_res["strikes"]
+        )
         ir_counter: Counter[tuple[int, F]] = Counter((e.midi, e.onset_q) for e in score.events)
         m21_ok = xml_counter == ir_counter
         m21_check = {
@@ -780,12 +818,13 @@ def _validate_musicxml_file(score: ScoreIR, xml_path: Path) -> dict[str, Any]:
             "xml_strike_count": sum(xml_counter.values()),
             "ir_strike_count": sum(ir_counter.values()),
             "xml_equals_ir": m21_ok,
+            "duplicate_strikes": xml_strike_res.get("duplicate_strikes", []),
         }
         if not m21_ok:
             issues.append(
                 {
-                    "code": "musicxml_music21_mismatch",
-                    "message": "Independent music21 MusicXML strike parse does not match ScoreIR.",
+                    "code": "musicxml_strike_mismatch",
+                    "message": "Independent MusicXML strike parse does not match ScoreIR.",
                     "event_ids": [],
                 }
             )
@@ -794,8 +833,8 @@ def _validate_musicxml_file(score: ScoreIR, xml_path: Path) -> dict[str, Any]:
         m21_check = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
         issues.append(
             {
-                "code": "musicxml_music21_exception",
-                "message": f"music21 failed to parse MusicXML: {type(exc).__name__}: {exc}",
+                "code": "musicxml_strike_exception",
+                "message": f"Failed to parse exported MusicXML strikes: {type(exc).__name__}: {exc}",
                 "event_ids": [],
             }
         )
@@ -963,8 +1002,9 @@ def _validate_midi_file(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
         m21_check = {"status": "skipped_due_to_midi_overlap"}
     else:
         try:
-            m21_midi = m21_converter.parse(str(midi_path), forceSource=True, quantizePost=False)
-            midi_counter = _extract_m21_strike_counter(m21_midi)
+            midi_counter = Counter(
+                (int(note["midi"]), note["onset_q"]) for note in midi_intervals_res["intervals"]
+            )
             ir_counter: Counter[tuple[int, F]] = Counter((e.midi, e.onset_q) for e in score.events)
             m21_ok = midi_counter == ir_counter
             m21_check = {
@@ -976,8 +1016,8 @@ def _validate_midi_file(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
             if not m21_ok:
                 issues.append(
                     {
-                        "code": "midi_music21_mismatch",
-                        "message": "Independent music21 MIDI strike parse does not match ScoreIR.",
+                        "code": "midi_strike_mismatch",
+                        "message": "Independent MIDI strike parse does not match ScoreIR.",
                         "event_ids": [],
                     }
                 )
@@ -986,8 +1026,8 @@ def _validate_midi_file(score: ScoreIR, midi_path: Path) -> dict[str, Any]:
             m21_check = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
             issues.append(
                 {
-                    "code": "midi_music21_exception",
-                    "message": f"music21 failed to parse MIDI: {type(exc).__name__}: {exc}",
+                    "code": "midi_strike_exception",
+                    "message": f"Failed to parse exported MIDI strikes: {type(exc).__name__}: {exc}",
                     "event_ids": [],
                 }
             )

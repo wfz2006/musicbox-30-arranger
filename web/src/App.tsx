@@ -4,6 +4,7 @@ import {
   commitAgentOperationsOnSession,
   formatCollabSlotKey,
   mintCollabRevisionBinding,
+  previewAgentOperationsDryRun,
   type AgentEditOp,
   type CollabRevisionBinding,
   type SessionAgentCommitResult,
@@ -36,6 +37,7 @@ import { AgentCollaborationPanel } from "./AgentCollaborationPanel";
 import { ImportDiagnostics, RepeatSourceMap } from "./ImportDiagnostics";
 import {
   ApiError,
+  analyzeScore,
   analyzeVoiceRoles,
   arrangeScoreRequest,
   exportRevision,
@@ -418,6 +420,7 @@ export const App: React.FC = () => {
   const [importMenuOpen, setImportMenuOpen] = useState<boolean>(false);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [renderingAudio, setRenderingAudio] = useState(false);
+  const [audioExportProgress, setAudioExportProgress] = useState(0);
   const renderingAudioRef = useRef(false);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
@@ -477,6 +480,8 @@ export const App: React.FC = () => {
 
   const playheadSource = useMemo(() => createPlayheadSource(), []);
   const playerRef = useRef<WorkbenchPlayer | null>(null);
+  const viewSwitchSeqRef = useRef<number>(0);
+  const collabOpeningRef = useRef<boolean>(false);
   const editorSessionRef = useRef<EditorSession>(editorSession);
   editorSessionRef.current = editorSession;
   const targetRevisionRef = useRef<WorkbenchRevisionState | null>(targetRevision);
@@ -1610,6 +1615,8 @@ export const App: React.FC = () => {
         resetAnchorToZero?: boolean;
       }
     ) => {
+      const mySwitchSeq = ++viewSwitchSeqRef.current;
+      const switchStartEpoch = ownershipRef.current.contextEpoch;
       const wasPlaying = playerRef.current?.isPlayingOrPending() ?? false;
       if (wasPlaying) {
         playerRef.current?.pause();
@@ -1824,6 +1831,12 @@ export const App: React.FC = () => {
         sourceScoreRef.current,
         nextRev?.score
       );
+      if (
+        mySwitchSeq !== viewSwitchSeqRef.current ||
+        switchStartEpoch !== ownershipRef.current.contextEpoch
+      ) {
+        return;
+      }
 
       playheadSource.set(mappedQNum);
       setPlayheadQ(mappedQNum);
@@ -1840,7 +1853,7 @@ export const App: React.FC = () => {
       }
 
       if (nextRev && (nextRev.validation.status === "idle" || nextRev.validation.status === "stale")) {
-        void validateRevisionOwned(nextRev, ownershipRef.current.contextEpoch);
+        void validateRevisionOwned(nextRev, switchStartEpoch);
       }
     },
     [appendCollabDiag, applyAuditionFilterForSlot, closeCollabSession, flushActiveSlotToRefs, loopEnabled, playheadSource, syncCollabBinding, validateRevisionOwned]
@@ -1848,6 +1861,7 @@ export const App: React.FC = () => {
 
   const activateProject = useCallback(
     (project: ProjectV1, markClean = true, trackOpening = true) => {
+      viewSwitchSeqRef.current += 1;
       closeCollabSession("已加载或切换工程，原 AI 协作会话已断开。", true, "PROJECT_SWITCHED");
       const newEpoch = ownershipRef.current.contextEpoch + 1;
       const nextImportSeq = ownershipRef.current.importSeq + 1;
@@ -1947,6 +1961,7 @@ export const App: React.FC = () => {
         initialSess = customSess;
         chosenGroupId = project.active_group_id ?? groups[groups.length - 1]?.groupId ?? null;
         initialSlot = "custom_draft";
+        boxSessionRef.current = null;
       } else if (groups.length === 0 && customSess) {
         initialSess = customSess;
         chosenGroupId = null;
@@ -1990,6 +2005,7 @@ export const App: React.FC = () => {
         formatFraction(numberToFraction(ps.loopEndQ, 480)),
         initialScale
       );
+      timbreRef.current = ps.timbre;
       setTimbre(ps.timbre);
       setVolume(ps.volume);
       setLoopEnabled(ps.loopEnabled);
@@ -2499,6 +2515,7 @@ export const App: React.FC = () => {
     closeCollabSession("已新建工程，原 AI 协作会话已断开。", true, "PROJECT_SWITCHED");
     const blank = createInitialBlankScore();
     const newEpoch = ownershipRef.current.contextEpoch + 1;
+    viewSwitchSeqRef.current += 1;
     const nextImportSeq = ownershipRef.current.importSeq + 1;
     const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
     const nextSelectionSeq = ownershipRef.current.selectionSeq + 1;
@@ -2595,6 +2612,7 @@ export const App: React.FC = () => {
       openMode: "auto_piano" | "box_draft";
     }) => {
       closeCollabSession("已导入新曲谱，原 AI 协作会话已断开。", true, "PROJECT_SWITCHED");
+      viewSwitchSeqRef.current += 1;
       const { fileName, kind, imported, openMode } = params;
       const newEpoch = ownershipRef.current.contextEpoch + 1;
       const nextArrangeSeq = ownershipRef.current.arrangeSeq + 1;
@@ -3312,8 +3330,6 @@ export const App: React.FC = () => {
       const nextGroups = [...flushedGroups, newGroup];
       arrangementGroupsRef.current = nextGroups;
       setArrangementGroups(nextGroups);
-      activeGroupIdRef.current = newGroup.groupId;
-      setActiveGroupId(newGroup.groupId);
 
       const primarySlot: ActiveViewSlot = newGroup.sessions.sparse ? "sparse" : "flowing";
       const primaryScore = newGroup.snapshots.sparse ?? newGroup.snapshots.flowing!;
@@ -3445,13 +3461,13 @@ export const App: React.FC = () => {
   const handleCommitNoteVelocities = useCallback(
     (patches: ReadonlyArray<{ id: string; velocity: number }>) => {
       const session = editorSessionRef.current;
-      if (!session.present || isReadOnlyView || patches.length === 0) return;
+      if (!session.present || activeViewRef.current === "source" || patches.length === 0) return;
       const res = applyScoreMutationCommand(session, (sc) => setNotesVelocityOnScore(sc, patches));
       if (res.changed) {
         syncSessionCommit(res.session);
       }
     },
-    [isReadOnlyView, syncSessionCommit]
+    [syncSessionCommit]
   );
 
   const handleCommitRollNotes = useCallback(
@@ -3672,9 +3688,15 @@ export const App: React.FC = () => {
       activeViewRef.current === slot && activeGroupIdRef.current === groupId;
     renderingAudioRef.current = true;
     setRenderingAudio(true);
+    setAudioExportProgress(0);
+    setEditorNotice("正在渲染试听 WAV… 0%（长曲需数分钟）");
     setGlobalError(null);
     try {
-      const blob = await renderAuditionWav(score, { timbre, volume });
+      const blob = await renderAuditionWav(score, { timbre, volume }, (ratio) => {
+        if (!isCurrent()) return;
+        setAudioExportProgress(ratio);
+        setEditorNotice(`正在渲染试听 WAV… ${Math.round(ratio * 100)}%（长曲需数分钟）`);
+      });
       if (!isCurrent()) return;
       const name = cleanFilenameOnly(projectTitle, "八音盒");
       const outcome = await saveClientFile(blob, `${name}-试听.wav`, "wav");
@@ -3683,10 +3705,14 @@ export const App: React.FC = () => {
       if (outcome.status === "cancelled") setEditorNotice("已取消导出试听 WAV。");
       if (outcome.status === "error") setGlobalError(`WAV 保存失败：${outcome.error}`);
     } catch (error) {
-      if (isCurrent()) setGlobalError(`WAV 渲染失败：${error instanceof Error ? error.message : String(error)}`);
+      if (isCurrent()) {
+        setEditorNotice(null);
+        setGlobalError(`WAV 渲染失败：${error instanceof Error ? error.message : String(error)}`);
+      }
     } finally {
       renderingAudioRef.current = false;
       setRenderingAudio(false);
+      setAudioExportProgress(0);
     }
   };
 
@@ -3707,7 +3733,7 @@ export const App: React.FC = () => {
       curr.present ? { ...curr, present: applyExportPending(curr.present, fmt, token.revisionId) } : curr
     );
     try {
-      const result = await exportRevision(token.revisionId, rev.score, fmt);
+      const result = await exportRevision(token.revisionId, rev.score, fmt, projectTitleRef.current);
       if (!isOwnedRevisionAction(ownershipRef.current, token)) {
         return;
       }
@@ -3719,7 +3745,7 @@ export const App: React.FC = () => {
       if (!isCurrentRevision(latest, token.revisionId) || !isCurrentRevision(latest, result.revisionId)) {
         return;
       }
-      const saveOutcome = await saveClientFile(result.blob, result.filename, fmt === "arrangement_midi" ? "midi" : fmt);
+      const saveOutcome = await saveClientFile(result.blob, result.filename, fmt);
       if (!isOwnedRevisionAction(ownershipRef.current, token)) {
         return;
       }
@@ -3765,6 +3791,7 @@ export const App: React.FC = () => {
       if (!isCurrentRevision(latest, token.revisionId) || !stillSameLayout(latest)) return;
       if (err instanceof ApiError) {
         if (err.revisionId && !isCurrentRevision(latest, err.revisionId)) return;
+        setGlobalError(`导出${fmt === "musicxml" ? " MusicXML" : fmt === "midi" ? " MIDI" : "编曲 MIDI"}失败：${err.message}`);
         setEditorSession((curr) => {
           if (!curr.present) return curr;
           const next = applyExportFailure(curr.present, fmt, token.revisionId, {
@@ -3776,6 +3803,7 @@ export const App: React.FC = () => {
           return { ...curr, present: next };
         });
       } else {
+        setGlobalError(`导出失败：${err instanceof Error ? err.message : String(err)}`);
         setEditorSession((curr) => {
           if (!curr.present) return curr;
           const next = applyExportFailure(curr.present, fmt, token.revisionId, {
@@ -3802,8 +3830,16 @@ export const App: React.FC = () => {
       playerRef.current.pause();
       saveEditorPosition();
     } else {
+      let startQ = playheadQ;
+      if (!loopEnabled && totalQNum > 0 && startQ >= totalQNum - 1e-4) {
+        startQ = 0;
+        sourceAnchorQRef.current = "0";
+        playheadSource.set(0);
+        setPlayheadQ(0);
+        setPlayheadSec(quarterToSeconds(0, displayedScore.tempos));
+      }
       await applyAuditionFilterForSlot(activeViewRef.current);
-      await playerRef.current.playScoreFrom(displayedScore, playheadQ);
+      await playerRef.current.playScoreFrom(displayedScore, startQ);
     }
   };
 
@@ -3834,6 +3870,7 @@ export const App: React.FC = () => {
 
   const handleTimbreChange = async (nextTimbre: AuditionTimbre) => {
     userInteractedRef.current = true;
+    timbreRef.current = nextTimbre;
     setTimbre(nextTimbre);
     await playerRef.current?.setTimbre(nextTimbre);
   };
@@ -4126,12 +4163,15 @@ export const App: React.FC = () => {
   const canEnableAgentPairing = activeView !== "source" && Boolean(targetRevision);
 
   const handleEnableAgentCollab = useCallback(async () => {
+    if (collabOpeningRef.current) return;
     const slot = activeViewRef.current;
     const rev = targetRevisionRef.current;
     if (slot === "source" || !rev) {
       setGlobalError("请先切换到可编辑版本（简洁版、流动版、盒谱编辑或自定义草稿）后再开启 AI 协作。");
       return;
     }
+    const startEpoch = ownershipRef.current.contextEpoch;
+    const startProjectId = projectIdRef.current;
     const activeGrp =
       arrangementGroupsRef.current.find((g) => g.groupId === activeGroupIdRef.current) ?? null;
     const slotLabel = formatSlotDisplayLabel(slot, activeGrp);
@@ -4142,17 +4182,30 @@ export const App: React.FC = () => {
     collabUserPausedRef.current = false;
     const binding = syncCollabBinding({ authEpoch: nextAuthEpoch });
 
-    const res = await openAgentWindowSession({
-      windowId: collabWindowIdRef.current,
-      slotLabel,
-      editable: binding.editable,
-      allowSourceRead: allowSourceReadRef.current,
-      collabRevision: binding.token,
-      authEpoch: nextAuthEpoch,
-      projectId: projectIdRef.current,
-      slotKey,
-    });
+    collabOpeningRef.current = true;
+    let res: Awaited<ReturnType<typeof openAgentWindowSession>>;
+    try {
+      res = await openAgentWindowSession({
+        windowId: collabWindowIdRef.current,
+        slotLabel,
+        editable: binding.editable,
+        allowSourceRead: allowSourceReadRef.current,
+        collabRevision: binding.token,
+        authEpoch: nextAuthEpoch,
+        projectId: startProjectId,
+        slotKey,
+      });
+    } finally {
+      collabOpeningRef.current = false;
+    }
     if (!res.ok || typeof res.data !== "object" || !res.data) {
+      if (
+        ownershipRef.current.contextEpoch !== startEpoch ||
+        projectIdRef.current !== startProjectId ||
+        collabAuthEpochRef.current !== nextAuthEpoch
+      ) {
+        return;
+      }
       const errObj = (res.error ?? {}) as Record<string, unknown>;
       setGlobalError(
         `开启 AI 配对失败 [${String(errObj.code ?? "OPEN_FAILED")}]: ${String(errObj.message ?? "请确认未有其他活动协作窗口。")}`
@@ -4160,6 +4213,20 @@ export const App: React.FC = () => {
       return;
     }
     const data = res.data as Record<string, unknown>;
+    const currentSlotKey = formatCollabSlotKey(activeViewRef.current, activeGroupIdRef.current);
+    if (
+      ownershipRef.current.contextEpoch !== startEpoch ||
+      projectIdRef.current !== startProjectId ||
+      collabAuthEpochRef.current !== nextAuthEpoch ||
+      currentSlotKey !== slotKey ||
+      activeViewRef.current === "source"
+    ) {
+      const staleToken = String(data.window_token ?? "");
+      if (staleToken) {
+        void closeAgentWindowSession(staleToken, "上下文在开启 AI 配对期间已切换，自动回收未启用会话。", "VIEW_SWITCHED");
+      }
+      return;
+    }
     const expiresIn = Number(data.pair_expires_in_s ?? 180);
     lastBridgeContactWallMsRef.current = Date.now();
     const nextInfo: AgentWindowSessionInfo = {
@@ -4171,7 +4238,7 @@ export const App: React.FC = () => {
       allowSourceRead: Boolean(data.allow_source_read ?? allowSourceReadRef.current),
       authEpoch: nextAuthEpoch,
       slotLabel,
-      authorizedProjectId: projectIdRef.current,
+      authorizedProjectId: startProjectId,
       authorizedSlotKey: slotKey,
       authorizedSlotLabel: slotLabel,
       serverBootId: typeof data.server_boot_id === "string" ? data.server_boot_id : null,
@@ -4192,7 +4259,12 @@ export const App: React.FC = () => {
   const handleRegeneratePairCode = useCallback(async () => {
     const curr = collabSessionRef.current;
     if (!curr || curr.status !== "pairing") return;
-    const res = await regenerateAgentPairCode(curr.windowToken);
+    const expectedToken = curr.windowToken;
+    const res = await regenerateAgentPairCode(expectedToken);
+    const latest = collabSessionRef.current;
+    if (!latest || latest.windowToken !== expectedToken || latest.status !== "pairing") {
+      return;
+    }
     if (!res.ok || typeof res.data !== "object" || !res.data) {
       const errObj = (res.error ?? {}) as Record<string, unknown>;
       setGlobalError(`刷新配对码失败: ${String(errObj.message ?? "请重新开启协作。")}`);
@@ -4201,7 +4273,7 @@ export const App: React.FC = () => {
     const data = res.data as Record<string, unknown>;
     const expiresIn = Number(data.pair_expires_in_s ?? 180);
     const updated: AgentWindowSessionInfo = {
-      ...curr,
+      ...latest,
       pairCode: String(data.pair_code ?? ""),
       pairExpiresAtMs: Date.now() + Math.max(10, expiresIn) * 1000,
       statusNote: "已生成新的单次配对码（原配对码已失效）。",
@@ -4391,6 +4463,13 @@ export const App: React.FC = () => {
       if (cmd.kind === "get_context") {
         const grp =
           arrangementGroupsRef.current.find((g) => g.groupId === activeGroupIdRef.current) ?? null;
+        const arrangementSummary = grp
+          ? {
+              group_id: grp.groupId,
+              label: grp.label,
+              selected: grp.selected,
+            }
+          : null;
         return okResult(
           buildAgentContextData({
             collabBinding: collabBindingRef.current,
@@ -4407,8 +4486,177 @@ export const App: React.FC = () => {
             activeTrackId: activeTrackIdRef.current,
             profile: profileRef.current,
             liveHints: liveHintsRef.current,
+            arrangementSummary,
           })
         );
+      }
+
+      if (cmd.kind === "get_overview") {
+        const target = cmd.payload.target === "source" ? "source" : "working";
+        const allowSrc =
+          Boolean(cmd.allow_source_read) &&
+          activeSess.allowSourceRead &&
+          allowSourceReadRef.current &&
+          cmd.auth_epoch === collabAuthEpochRef.current;
+        if (target === "source" && !allowSrc) {
+          return failResult("SOURCE_READ_NOT_ALLOWED", "当前连接未授权查看关联原谱。");
+        }
+        const scoreObj =
+          target === "source"
+            ? sourceScoreRef.current
+            : activeViewRef.current === "source"
+              ? null
+              : targetRevisionRef.current?.score ?? null;
+        if (!scoreObj) {
+          return failResult(
+            target === "source" ? "NO_SOURCE_SCORE" : "NO_EDITABLE_SCORE",
+            target === "source" ? "当前工程没有关联的原谱。" : "当前没有可读取的可编辑目标谱。"
+          );
+        }
+        const boundRev =
+          target === "source"
+            ? `src_${ownershipRef.current.contextEpoch}_${ownershipRef.current.importSeq}`
+            : collabBindingRef.current.token;
+        try {
+          const analysisRes = await analyzeScore(scoreObj, {
+            include_overview: true,
+            include_musicality: false,
+            ...(typeof cmd.payload.from_measure === "number" ? { from_measure: cmd.payload.from_measure } : {}),
+            ...(typeof cmd.payload.to_measure === "number" ? { to_measure: cmd.payload.to_measure } : {}),
+            include_harmony: cmd.payload.include_harmony !== false,
+          });
+          const grp =
+            arrangementGroupsRef.current.find((g) => g.groupId === activeGroupIdRef.current) ?? null;
+          return okResult({
+            target,
+            revision: boundRev,
+            ...(grp && target === "working"
+              ? {
+                  arrangement_meta: {
+                    group_id: grp.groupId,
+                    label: grp.label,
+                    selected: grp.selected,
+                  },
+                }
+              : {}),
+            ...(analysisRes.overview ?? {}),
+          });
+        } catch (err) {
+          const msg = err instanceof ApiError ? err.message : String(err);
+          const code = err instanceof ApiError ? err.code : "OVERVIEW_FAILED";
+          return failResult(code, msg, { revision: collabBindingRef.current.token });
+        }
+      }
+
+      if (cmd.kind === "arrange_preview") {
+        const mode = String(cmd.payload.mode ?? "status");
+        const commitAsGroup = Boolean(cmd.payload.commit_as_group);
+        const allowSrc =
+          Boolean(cmd.allow_source_read) &&
+          activeSess.allowSourceRead &&
+          allowSourceReadRef.current &&
+          cmd.auth_epoch === collabAuthEpochRef.current;
+        const grp =
+          arrangementGroupsRef.current.find((g) => g.groupId === activeGroupIdRef.current) ?? null;
+
+        if (mode === "status") {
+          return okResult({
+            mode: "status",
+            has_source_score: Boolean(sourceScoreRef.current),
+            active_group: grp
+              ? {
+                  group_id: grp.groupId,
+                  label: grp.label,
+                  selected: grp.selected,
+                  options: grp.options,
+                  analysis: grp.analysis,
+                  changes: grp.changes,
+                }
+              : null,
+            group_count: arrangementGroupsRef.current.length,
+          });
+        }
+
+        if (!allowSrc) {
+          return failResult("SOURCE_READ_NOT_ALLOWED", "读取原谱声部角色或预览自动编曲需要先勾选「允许读取关联原谱」。");
+        }
+        const srcScore = sourceScoreRef.current;
+        if (!srcScore) {
+          return failResult("NO_SOURCE_SCORE", "当前工程没有关联的原谱，无法运行自动编曲分析。");
+        }
+        const rawOpts = (cmd.payload.options && typeof cmd.payload.options === "object"
+          ? cmd.payload.options
+          : {}) as ArrangeRequestOptions;
+
+        if (mode === "suggest_roles") {
+          try {
+            const rolesRes = await analyzeVoiceRoles(srcScore, {
+              ...(rawOpts.melody_part ? { melody_part: rawOpts.melody_part } : {}),
+              ...(rawOpts.melody_staff ? { melody_staff: rawOpts.melody_staff } : {}),
+              ...(rawOpts.melody_voice ? { melody_voice: rawOpts.melody_voice } : {}),
+            });
+            return okResult({
+              mode: "suggest_roles",
+              voice_analysis: rolesRes,
+            });
+          } catch (err) {
+            const msg = err instanceof ApiError ? err.message : String(err);
+            return failResult(err instanceof ApiError ? err.code : "ANALYZE_FAILED", msg);
+          }
+        }
+
+        try {
+          const arrangeRes = await arrangeScoreRequest(srcScore, {
+            texture: rawOpts.texture ?? "both",
+            ...rawOpts,
+          });
+          const summaryVariants: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(arrangeRes.variants ?? {})) {
+            summaryVariants[k] = {
+              measure_count: v.measure_count,
+              event_count: v.event_count,
+              total_q: v.total_q,
+              tempos: v.tempos,
+            };
+          }
+          let committedGroupId: string | null = null;
+          if (commitAsGroup && arrangeRes.status === "ok" && Object.keys(arrangeRes.variants ?? {}).length > 0) {
+            if (collabPausedRef.current || collabSessionRef.current?.status === "paused") {
+              return failResult("COLLAB_PAUSED", "AI 协作已暂停，拒绝新增方案组。", {
+                revision: collabBindingRef.current.token,
+              });
+            }
+            const nextIndex = arrangementGroupsRef.current.length + 1;
+            const newGroup = createRuntimeGroupFromArrangeResponse({
+              index: nextIndex,
+              res: arrangeRes,
+              requestOptions: {
+                melody_part: String(arrangeRes.candidates?.melody_part ?? rawOpts.melody_part ?? ""),
+                melody_staff: String(arrangeRes.candidates?.melody_staff ?? rawOpts.melody_staff ?? ""),
+                melody_voice: String(arrangeRes.candidates?.melody_voice ?? rawOpts.melody_voice ?? ""),
+                ...(rawOpts.transpose !== undefined ? { transpose: rawOpts.transpose } : {}),
+                ...(rawOpts.time_scale !== undefined ? { time_scale: rawOpts.time_scale } : {}),
+              },
+            });
+            const nextGroups = [...arrangementGroupsRef.current, newGroup];
+            arrangementGroupsRef.current = nextGroups;
+            setArrangementGroups(nextGroups);
+            committedGroupId = newGroup.groupId;
+            setEditorNotice(`AI 已在后台新增候选方案组「${newGroup.label}」（当前协作槽位未切换）。`);
+          }
+          return okResult({
+            mode: "preview",
+            status: arrangeRes.status,
+            selected: arrangeRes.candidates?.selected ?? null,
+            feasible_count: arrangeRes.candidates?.feasible_count ?? 0,
+            variants_summary: summaryVariants,
+            changes: arrangeRes.changes,
+            committed_group_id: committedGroupId,
+          });
+        } catch (err) {
+          const msg = err instanceof ApiError ? err.message : String(err);
+          return failResult(err instanceof ApiError ? err.code : "ARRANGE_FAILED", msg);
+        }
       }
 
       if (cmd.kind === "inspect_score") {
@@ -4417,7 +4665,9 @@ export const App: React.FC = () => {
         const toMeasure = Number(cmd.payload.to_measure ?? 1);
         const trackId = typeof cmd.payload.track_id === "string" ? cmd.payload.track_id : undefined;
         const cursor = typeof cmd.payload.cursor === "string" ? cmd.payload.cursor : undefined;
-        const pageLimit = Number(cmd.payload.page_limit ?? 128);
+        const pageLimit = Number(cmd.payload.page_limit ?? 256);
+        const includeSourceRefs = Boolean(cmd.payload.include_source_refs);
+        const includeOccupancy = Boolean(cmd.payload.include_occupancy);
         const slicePayload = inspectScoreSlice({
           target,
           fromMeasure,
@@ -4425,6 +4675,8 @@ export const App: React.FC = () => {
           trackId,
           cursor,
           pageLimit,
+          includeSourceRefs,
+          includeOccupancy,
           allowSourceRead:
             Boolean(cmd.allow_source_read) &&
             activeSess.allowSourceRead &&
@@ -4449,6 +4701,7 @@ export const App: React.FC = () => {
           return failResult("NO_EDITABLE_SCORE", "当前视图不可编辑，无目标谱可校验。");
         }
         const expectedRevision = String(cmd.payload.expected_revision ?? "");
+        const includeMusicality = cmd.payload.include_musicality !== false;
         const capturedToken = collabBindingRef.current.token;
         if (expectedRevision !== capturedToken) {
           return failResult("REVISION_CONFLICT", "协作版本已过期，请重新读取后再校验。", {
@@ -4459,7 +4712,7 @@ export const App: React.FC = () => {
         const capturedEpoch = ownershipRef.current.contextEpoch;
         const capturedAuthEpoch = collabAuthEpochRef.current;
         try {
-          const val = await validateRevision(rev.revisionId, rev.score);
+          const val = await validateRevision(rev.revisionId, rev.score, includeMusicality);
           if (
             collabSessionRef.current?.windowToken !== sessionToken ||
             collabAuthEpochRef.current !== capturedAuthEpoch ||
@@ -4506,6 +4759,7 @@ export const App: React.FC = () => {
             passed: val.passed,
             issue_count: val.issues.length,
             issues: val.issues,
+            ...(val.musicality ? { musicality: val.musicality } : {}),
           });
         } catch (err) {
           const msg = err instanceof ApiError ? err.message : String(err);
@@ -4515,17 +4769,23 @@ export const App: React.FC = () => {
       }
 
       if (cmd.kind === "apply_batch") {
+        const isDryRun = Boolean(cmd.payload.dry_run);
+        const operations = (Array.isArray(cmd.payload.operations) ? cmd.payload.operations : []) as
+          Array<AgentEditOp | (PhraseRequest & {op: "propose_phrase"})>;
+        const isPhraseProposalOnly =
+          operations.length === 1 && operations[0]?.op === "propose_phrase";
+
         const isEditorBusyNow = () => {
           const isAuditionActive = playingRef.current || (playerRef.current?.isPlayingOrPending() ?? false);
           return (
-            isAuditionActive ||
+            (!isDryRun && !isPhraseProposalOnly && isAuditionActive) ||
             anyModalOpenRef.current ||
             controlsBusyRef.current ||
             activeBusyGesturesRef.current.size > 0
           );
         };
 
-        if (collabPausedRef.current || collabSessionRef.current?.status === "paused") {
+        if (!isDryRun && (collabPausedRef.current || collabSessionRef.current?.status === "paused")) {
           return failResult("COLLAB_PAUSED", "用户已暂停 AI 协作，需点击「恢复写入」后再读取新版本。", {
             revision: collabBindingRef.current.token,
           });
@@ -4549,8 +4809,6 @@ export const App: React.FC = () => {
         const expectedRevision = String(cmd.payload.expected_revision ?? "");
         const reason = String(cmd.payload.reason ?? "").trim();
         const requestId = String(cmd.payload.request_id ?? "");
-        const operations = (Array.isArray(cmd.payload.operations) ? cmd.payload.operations : []) as
-          Array<AgentEditOp | (PhraseRequest & {op: "propose_phrase"})>;
 
         if (collabBindingRef.current.token !== expectedRevision) {
           return failResult(
@@ -4558,6 +4816,41 @@ export const App: React.FC = () => {
             "协作版本已变化，请先重新读取上下文后再提交。",
             { revision: collabBindingRef.current.token }
           );
+        }
+
+        if (isDryRun) {
+          if (operations.some((op) => op?.op === "propose_phrase")) {
+            return failResult("INVALID_OPERATION", "propose_phrase 本身即为无副作用候选提案，无需使用 dry_run。");
+          }
+          const preview = previewAgentOperationsDryRun(
+            targetRevisionRef.current.score,
+            operations as AgentEditOp[],
+            profileRef.current,
+            activeTrackIdRef.current
+          );
+          if (!preview.ok) {
+            return failResult(preview.code, preview.message, {
+              op_index: preview.op_index,
+              revision: collabBindingRef.current.token,
+            });
+          }
+          return okResult({
+            dry_run: true,
+            status: preview.status,
+            revision: expectedRevision,
+            added_count: preview.stats.addedCount,
+            updated_count: preview.stats.updatedCount,
+            deleted_count: preview.stats.deletedCount,
+            assigned_track_count: preview.stats.assignedTrackCount,
+            appended_measures_count: preview.stats.appendedMeasuresCount,
+            affected_measures: preview.stats.affectedMeasures,
+            before_hint_count: preview.before_hint_count,
+            after_hint_count: preview.after_hint_count,
+            added_hints: preview.added_hints,
+            resolved_hints: preview.resolved_hints,
+            remaining_hints: preview.remaining_hints,
+            remaining_hints_truncated: preview.remaining_hints_truncated,
+          });
         }
 
         // Belt-and-suspenders idempotency check: never re-execute an already committed requestId in this session.
@@ -4672,18 +4965,19 @@ export const App: React.FC = () => {
           try {
             const { entry, candidate } = proposePhraseRef.current(proposal);
             const first = candidate.changes[0];
+            const firstMidi = first ? (first.toMidi ?? first.fromMidi) : null;
             const activity: AgentActivityEntry = {
               id: cmd.command_id, requestId, reason, status: "proposed",
               timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
               summaryText: `待试听「${entry.name}」：${entry.summary}`,
               affectedMeasures: [...new Set(candidate.changes.map(change => change.measure))],
-              focusOnsetQ: first?.onsetQ ?? null, focusMidi: first?.fromMidi ?? null, focusNoteId: first?.noteId ?? null,
+              focusOnsetQ: first?.onsetQ ?? null, focusMidi: firstMidi, focusNoteId: first?.noteId ?? null,
             };
             setAgentActivityFeed(prev => [activity, ...prev].slice(0, 20));
             if (first && followAgentEditsRef.current && !playingRef.current && !controlsBusyRef.current &&
                 !anyModalOpenRef.current && activeBusyGesturesRef.current.size === 0) {
               setAgentFocusRequest({
-                q: fractionToNumber(parseFraction(first.onsetQ)), midi: first.fromMidi,
+                q: fractionToNumber(parseFraction(first.onsetQ)), midi: firstMidi,
                 noteIds: candidate.changedIds, deletedMarkers: [], onlyIfOffscreen: true, seq: ++agentFocusSeqRef.current,
               });
             }
@@ -5226,12 +5520,12 @@ export const App: React.FC = () => {
                   {projectTitle}
                   {hasUnsavedChanges ? " *" : ""}
                 </span>
-                <span className="file-pill" data-testid="library-save-state" title="本地项目库自动保存">
-                  {autosaveError ? "待重试" : autosavePending ? "保存中" : "本地已保存"}
+                <span className="file-pill" data-testid="library-save-state" title="本地项目库（浏览器/桌面内置存储）自动保存，与导出工程文件是两件事">
+                  {autosaveError ? "自动保存待重试" : autosavePending ? "自动保存中…" : "已自动保存"}
                 </span>
                 {hasUnsavedChanges && (
-                  <span className="dirty-tag" aria-label="有改动尚未保存到工程文件">
-                    未备份
+                  <span className="dirty-tag" aria-label="有改动尚未导出为工程文件">
+                    未导出文件
                   </span>
                 )}
               </div>
@@ -5400,8 +5694,8 @@ export const App: React.FC = () => {
                   <button type="button" role="menuitem" className="menu-item-btn" data-testid="export-wav-btn"
                     disabled={renderingAudio || targetRevision.score.events.length === 0}
                     onClick={() => { setExportMenuOpen(false); void handleExportAudio(); }}>
-                    <strong>试听 WAV</strong>
-                    <span className="menu-item-desc">整首立体声，使用当前音色、增益、声像和静音／独听</span>
+                    <strong>{renderingAudio ? `正在渲染 WAV… ${Math.round(audioExportProgress * 100)}%` : "试听 WAV"}</strong>
+                    <span className="menu-item-desc">整首立体声，使用当前音色、增益、声像和静音／独听；长曲渲染需数分钟</span>
                   </button>
                   <button type="button" role="menuitem" className="menu-item-btn" data-testid="export-arrangement-midi-btn"
                     disabled={controlsBusy} onClick={() => { setExportMenuOpen(false); void handleExportFormat("arrangement_midi"); }}>
@@ -6711,7 +7005,7 @@ export const App: React.FC = () => {
           {displayedScore && !isReadOnlyView && <div id="workspace-mixer-host" className="workspace-mixer-host" hidden={!showMixer}
             role="tabpanel" aria-labelledby="workspace-mixer-tab">
             {showMixer && <MixConsole tracks={activeTracks} activeId={activeTrackId} scope={editorScopeKey}
-              player={playerRef.current} exporting={renderingAudio} canExport={!!targetRevision?.score.events.length}
+              player={playerRef.current} exporting={renderingAudio} exportProgress={audioExportProgress} canExport={!!targetRevision?.score.events.length}
               canUndo={editorSession.past.length > 0} onUndo={handleUndo}
               onSelect={handleSelectActiveTrack} onUpdate={handleUpdateTrackSettings} onGesture={handleMixGesture}
               onExport={() => void handleExportAudio()} />}
@@ -6794,7 +7088,7 @@ export const App: React.FC = () => {
                   onGenerate={req => { try { focusPhrase(proposePhrase(req).entry); } catch (err) { setPhraseError(String(err instanceof Error ? err.message : err)); } }}
                   onAudition={auditionPhrase} onAdopt={adoptPhrase} onDiscard={discardPhrase}
                   onUndo={item => { playerRef.current?.pause(); handleUndo(); focusPhrase(item); }}
-                  onLocate={change => jumpToSourceLocationOnset(change.onsetQ, change.toMidi ?? change.fromMidi)} />
+                  onLocate={change => jumpToSourceLocationOnset(change.onsetQ, change.toMidi ?? change.fromMidi ?? undefined)} />
               </div>
             )}
             {noteInspectorVisible && <NoteInspectorPanel

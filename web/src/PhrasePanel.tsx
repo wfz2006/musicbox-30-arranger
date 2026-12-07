@@ -65,7 +65,7 @@ export function PhrasePanel(props: PhrasePanelProps) {
       <label>调整方式<select data-testid="phrase-mode" value={mode} onChange={e => {
         setMode(e.target.value as PhraseMode);
         setTrack("");
-      }}>{Object.entries(PHRASE_MODE_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
+      }}>{Object.entries(PHRASE_MODE_LABELS).filter(([key]) => key !== "custom").map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
       <label>目标轨<select data-testid="phrase-track" value={trackId} onChange={e => setTrack(e.target.value)}>
         <option disabled value="">选择音轨</option>{trackOptions}
       </select></label>
@@ -95,7 +95,11 @@ export function PhrasePanel(props: PhrasePanelProps) {
       {!!candidate.changes?.length && <details className="phrase-diff">
         <summary>逐音改动（{candidate.changes.length}）</summary>
         <ul>{candidate.changes.map(change => {
-          const label = `第 ${change.measure} 小节 · ${change.onsetQ}q · ${midiToName(change.fromMidi)}${change.toMidi === null ? " 减去" : " → " + midiToName(change.toMidi)}`;
+          const pitchText =
+            change.fromMidi === null
+              ? `+ ${change.toMidi !== null ? midiToName(change.toMidi) : ""}`
+              : `${midiToName(change.fromMidi)}${change.toMidi === null ? " 减去" : " → " + midiToName(change.toMidi)}`;
+          const label = `第 ${change.measure} 小节 · ${change.onsetQ}q · ${pitchText}`;
           return <li key={change.noteId}>{props.onLocate
             ? <button type="button" className="btn btn-small" onClick={() => props.onLocate?.(change)}>{label}</button>
             : label}</li>;

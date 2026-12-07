@@ -1,32 +1,41 @@
 import { areScoresMechanismIdentical, commitRevisionEdit, updateTrackOnlyRevision, type EditorSession } from "./editorCommands";
 import {
   ACCOMP_TRACK_ID,
+  addTrackOnScore,
   getNormalizedTracksForScore,
+  MAX_EDITOR_TRACKS,
   MELODY_TRACK_ID,
   normalizeEditorTracks,
   resolveFallbackTrackIdForRole,
   resolveNoteTrackId,
   resolveValidActiveTrackId,
   type EditorTracksV1,
+  type TrackTimbreSetting,
 } from "./editorTracks";
+import { collectLiveMechanismHints } from "./liveMechanismHints";
 import {
   addFraction,
   addMeasureToScore,
   cmpFraction,
   createRevisionState,
+  ensureScoreCoversEnd,
   formatFraction,
+  fractionToNumber,
   generateUniqueEventId,
   parseFraction,
   sortNoteEvents,
+  subFraction,
   type FractionVal,
+  type IssueWire,
   type NoteEventWire,
   type ProfileWire,
   type ScoreWire,
   type WorkbenchRevisionState,
 } from "./score";
 
-export const MAX_AGENT_BATCH_OPS = 32;
-export const MAX_APPEND_MEASURES_PER_OP = 4;
+export const MAX_AGENT_BATCH_OPS = 128;
+export const MAX_APPEND_MEASURES_PER_OP = 32;
+export const MAX_BATCH_NOTE_DELTA = 1024;
 
 export interface AgentNoteUpdateChanges {
   midi?: number;
@@ -39,7 +48,9 @@ export type AgentEditOp =
   | {
       op: "add_note";
       midi: number;
-      onset_q: string;
+      onset_q?: string;
+      measure?: number;
+      measure_offset_q?: string;
       duration_q: string;
       velocity?: number;
       track_id?: string;
@@ -61,6 +72,57 @@ export type AgentEditOp =
   | {
       op: "append_measures";
       count: number;
+    }
+  | {
+      op: "clear_range";
+      from_measure: number;
+      to_measure: number;
+      track_id?: string;
+      preserve_melody?: boolean;
+    }
+  | {
+      op: "copy_range";
+      from_measure: number;
+      to_measure: number;
+      target_measure: number;
+      source_track_id?: string;
+      target_track_id?: string;
+      transpose_semitones?: number;
+      snap_to_allowed?: "error" | "nearest_octave" | "skip";
+      overwrite_target?: boolean;
+      preserve_melody?: boolean;
+    }
+  | {
+      op: "transpose_range";
+      from_measure: number;
+      to_measure: number;
+      semitones: number;
+      track_id?: string;
+      note_ids?: string[];
+      preserve_melody?: boolean;
+    }
+  | {
+      op: "set_velocity_curve";
+      from_measure: number;
+      to_measure: number;
+      start_velocity: number;
+      end_velocity: number;
+      curve?: "linear" | "ease_in" | "ease_out";
+      track_id?: string;
+      accent_downbeat?: number;
+    }
+  | {
+      op: "set_tempo";
+      bpm: string | number;
+      onset_q?: string;
+      mode?: "replace_single" | "upsert_point" | "remove_point";
+    }
+  | {
+      op: "create_track";
+      name: string;
+      timbre?: TrackTimbreSetting;
+      volume?: number;
+      track_id?: string;
     };
 
 export type AgentEditErrorCode =
@@ -89,6 +151,8 @@ export interface AgentEditStats {
   focusMidi: number | null;
   focusNoteId: string | null;
   mechanismChanged: boolean;
+  createdTrackIds?: string[];
+  tempoChanged?: boolean;
 }
 
 export interface AgentEditAppliedResult {
@@ -253,6 +317,111 @@ function validateVelocityValue(
   return { ok: true, velocity: raw };
 }
 
+function resolveNoteOnsetInput(
+  work: ScoreWire,
+  rawOp: Record<string, unknown>,
+  opIndex: number
+): { ok: true; value: FractionVal; formatted: string } | { ok: false; failure: AgentEditFailureResult } {
+  if (rawOp.onset_q !== undefined && rawOp.onset_q !== null && String(rawOp.onset_q).trim() !== "") {
+    return parseStrictRationalString(rawOp.onset_q, opIndex, "onset_q");
+  }
+  const measureNum = rawOp.measure;
+  if (
+    typeof measureNum !== "number" ||
+    !Number.isInteger(measureNum) ||
+    measureNum < 1 ||
+    measureNum > work.measures.length
+  ) {
+    return {
+      ok: false,
+      failure: failOp(
+        opIndex,
+        "OUT_OF_SCORE_BOUNDS",
+        `字段 'measure' 必须是 1..${work.measures.length} 之间的整数。`
+      ),
+    };
+  }
+  const bar = work.measures[measureNum - 1];
+  let offsetVal: FractionVal = ZERO_FRAC;
+  if (rawOp.measure_offset_q !== undefined && rawOp.measure_offset_q !== null) {
+    const offCheck = parseStrictRationalString(rawOp.measure_offset_q, opIndex, "measure_offset_q");
+    if (!offCheck.ok) return offCheck;
+    if (cmpFraction(offCheck.value, ZERO_FRAC) < 0) {
+      return {
+        ok: false,
+        failure: failOp(opIndex, "OUT_OF_SCORE_BOUNDS", `measure_offset_q 不能小于 0。`),
+      };
+    }
+    offsetVal = offCheck.value;
+  }
+  const absVal = addFraction(parseFraction(bar.start_q), offsetVal);
+  return { ok: true, value: absVal, formatted: formatFraction(absVal) };
+}
+
+function validateMeasureRange(
+  work: ScoreWire,
+  fromRaw: unknown,
+  toRaw: unknown,
+  opIndex: number
+): { ok: true; from: number; to: number; startFrac: FractionVal; endFrac: FractionVal } | { ok: false; failure: AgentEditFailureResult } {
+  if (
+    typeof fromRaw !== "number" ||
+    !Number.isInteger(fromRaw) ||
+    typeof toRaw !== "number" ||
+    !Number.isInteger(toRaw) ||
+    fromRaw < 1 ||
+    toRaw < fromRaw ||
+    toRaw > work.measures.length
+  ) {
+    return {
+      ok: false,
+      failure: failOp(
+        opIndex,
+        "OUT_OF_SCORE_BOUNDS",
+        `小节范围 [${String(fromRaw)}, ${String(toRaw)}] 超出当前 1..${work.measures.length} 小节。`
+      ),
+    };
+  }
+  const first = work.measures[fromRaw - 1];
+  const last = work.measures[toRaw - 1];
+  return {
+    ok: true,
+    from: fromRaw,
+    to: toRaw,
+    startFrac: parseFraction(first.start_q),
+    endFrac: parseFraction(last.end_q),
+  };
+}
+
+function isProtectedMelodyEvent(score: ScoreWire, ev: NoteEventWire): boolean {
+  return ev.role === "melody" || resolveNoteTrackId(score, ev) === MELODY_TRACK_ID;
+}
+
+function snapMidiToAllowed(midi: number, allowedList: readonly number[]): number | null {
+  const pc = ((midi % 12) + 12) % 12;
+  const candidates = allowedList.filter((p) => ((p % 12) + 12) % 12 === pc);
+  if (candidates.length === 0) return null;
+  let best = candidates[0];
+  let bestDist = Math.abs(best - midi);
+  for (const c of candidates) {
+    const d = Math.abs(c - midi);
+    if (d < bestDist) {
+      best = c;
+      bestDist = d;
+    }
+  }
+  return best;
+}
+
+const VALID_TRACK_TIMBRES = new Set([
+  "inherit",
+  "music_box",
+  "music_box_warm",
+  "soft_music_box",
+  "piano",
+  "glockenspiel",
+]);
+
 function cloneSourceRefs(refs: NoteEventWire["source_refs"]): NoteEventWire["source_refs"] {
   return Array.isArray(refs) ? refs.map((r) => ({ ...r })) : [];
 }
@@ -371,7 +540,9 @@ export function applyAgentOperations(
     };
   }
 
-  const allowedSet = new Set<number>(profile.pitches ?? []);
+  const allowedList = [...(profile.pitches ?? [])].sort((a, b) => a - b);
+  const allowedSet = new Set<number>(allowedList);
+  const createdTrackIds: string[] = [];
   let work = cloneScoreForWork(score);
 
   for (let i = 0; i < operations.length; i += 1) {
@@ -385,7 +556,7 @@ export function applyAgentOperations(
         const midiCheck = validateMidiValue(rawOp.midi, allowedSet, i, true);
         if (!midiCheck.ok) return midiCheck.failure;
 
-        const onsetCheck = parseStrictRationalString(rawOp.onset_q, i, "onset_q");
+        const onsetCheck = resolveNoteOnsetInput(work, rawOp, i);
         if (!onsetCheck.ok) return onsetCheck.failure;
         if (cmpFraction(onsetCheck.value, ZERO_FRAC) < 0) {
           return failOp(i, "OUT_OF_SCORE_BOUNDS", `起拍 ${onsetCheck.formatted}q 不能小于 0。`);
@@ -634,6 +805,377 @@ export function applyAgentOperations(
         break;
       }
 
+      case "clear_range": {
+        const rng = validateMeasureRange(work, rawOp.from_measure, rawOp.to_measure, i);
+        if (!rng.ok) return rng.failure;
+        const preserveMelody = rawOp.preserve_melody !== false;
+        let filterTrackId: string | null = null;
+        if (rawOp.track_id !== undefined) {
+          if (typeof rawOp.track_id !== "string" || !rawOp.track_id.trim()) {
+            return failOp(i, "INVALID_OPERATION", "clear_range.track_id 必须是非空字符串。");
+          }
+          filterTrackId = rawOp.track_id.trim();
+          const tracksMeta = getNormalizedTracksForScore(work);
+          if (!tracksMeta.tracks.some((t) => t.id === filterTrackId)) {
+            return failOp(i, "UNKNOWN_TRACK", `目标音轨 '${filterTrackId}' 不存在。`);
+          }
+        }
+        const nextEvents = work.events.filter((ev) => {
+          const onset = parseFraction(ev.onset_q);
+          if (cmpFraction(onset, rng.startFrac) < 0 || cmpFraction(onset, rng.endFrac) >= 0) {
+            return true;
+          }
+          if (filterTrackId && resolveNoteTrackId(work, ev) !== filterTrackId) {
+            return true;
+          }
+          if (preserveMelody && isProtectedMelodyEvent(work, ev)) {
+            return true;
+          }
+          return false;
+        });
+        const nextTracks = work.editor_tracks_v1
+          ? normalizeEditorTracks(work.editor_tracks_v1, nextEvents)
+          : undefined;
+        work = {
+          ...work,
+          events: nextEvents,
+          event_count: nextEvents.length,
+          ...(nextTracks ? { editor_tracks_v1: nextTracks } : {}),
+        };
+        break;
+      }
+
+      case "copy_range": {
+        const rng = validateMeasureRange(work, rawOp.from_measure, rawOp.to_measure, i);
+        if (!rng.ok) return rng.failure;
+        const targetMeasure = rawOp.target_measure;
+        if (typeof targetMeasure !== "number" || !Number.isInteger(targetMeasure) || targetMeasure < 1) {
+          return failOp(i, "INVALID_OPERATION", "copy_range.target_measure 必须是 >= 1 的整数。");
+        }
+        const spanCount = rng.to - rng.from + 1;
+        const requiredEndMeasure = targetMeasure + spanCount - 1;
+        while (work.measures.length < requiredEndMeasure) {
+          try {
+            work = addMeasureToScore(work);
+          } catch (err) {
+            return failOp(i, "OUT_OF_SCORE_BOUNDS", err instanceof Error ? err.message : String(err));
+          }
+        }
+        const tracksMeta = getNormalizedTracksForScore(work);
+        let srcTrackFilter: string | null = null;
+        if (rawOp.source_track_id !== undefined) {
+          if (typeof rawOp.source_track_id !== "string" || !rawOp.source_track_id.trim()) {
+            return failOp(i, "INVALID_OPERATION", "copy_range.source_track_id 必须是非空字符串。");
+          }
+          srcTrackFilter = rawOp.source_track_id.trim();
+          if (!tracksMeta.tracks.some((t) => t.id === srcTrackFilter)) {
+            return failOp(i, "UNKNOWN_TRACK", `源音轨 '${srcTrackFilter}' 不存在。`);
+          }
+        }
+        let dstTrackOverride: string | null = null;
+        if (rawOp.target_track_id !== undefined) {
+          if (typeof rawOp.target_track_id !== "string" || !rawOp.target_track_id.trim()) {
+            return failOp(i, "INVALID_OPERATION", "copy_range.target_track_id 必须是非空字符串。");
+          }
+          dstTrackOverride = rawOp.target_track_id.trim();
+          if (!tracksMeta.tracks.some((t) => t.id === dstTrackOverride)) {
+            return failOp(i, "UNKNOWN_TRACK", `目标音轨 '${dstTrackOverride}' 不存在。`);
+          }
+        }
+        const trSemi = rawOp.transpose_semitones === undefined ? 0 : rawOp.transpose_semitones;
+        if (typeof trSemi !== "number" || !Number.isInteger(trSemi) || trSemi < -36 || trSemi > 36) {
+          return failOp(i, "INVALID_OPERATION", "copy_range.transpose_semitones 必须是 -36..36 的整数。");
+        }
+        const snapPolicy = rawOp.snap_to_allowed ?? "error";
+        if (snapPolicy !== "error" && snapPolicy !== "nearest_octave" && snapPolicy !== "skip") {
+          return failOp(i, "INVALID_OPERATION", "copy_range.snap_to_allowed 必须是 error / nearest_octave / skip。");
+        }
+        const overwriteTarget = Boolean(rawOp.overwrite_target);
+        const preserveMelody = rawOp.preserve_melody !== false;
+
+        // Snapshot source events BEFORE optional overwrite so overlapping copies remain deterministic.
+        const sourceNotes: Array<{ ev: NoteEventWire; barOffset: number; relOnset: FractionVal; srcTrackId: string }> = [];
+        for (const ev of work.events) {
+          const onset = parseFraction(ev.onset_q);
+          if (cmpFraction(onset, rng.startFrac) < 0 || cmpFraction(onset, rng.endFrac) >= 0) continue;
+          const evTrack = resolveNoteTrackId(work, ev);
+          if (srcTrackFilter && evTrack !== srcTrackFilter) continue;
+          const mNum = findMeasureNumberForOnset(work, ev.onset_q);
+          if (mNum === null || mNum < rng.from || mNum > rng.to) continue;
+          const srcBar = work.measures[mNum - 1];
+          sourceNotes.push({
+            ev,
+            barOffset: mNum - rng.from,
+            relOnset: subFraction(onset, parseFraction(srcBar.start_q)),
+            srcTrackId: evTrack,
+          });
+        }
+
+        let nextEvents = [...work.events];
+        const nextNoteTracks = { ...(work.editor_tracks_v1?.note_tracks ?? tracksMeta.note_tracks) };
+        let tracksTouched = Boolean(work.editor_tracks_v1);
+
+        if (overwriteTarget) {
+          const tgtStart = parseFraction(work.measures[targetMeasure - 1].start_q);
+          const tgtEnd = parseFraction(work.measures[requiredEndMeasure - 1].end_q);
+          const clearTrackId = dstTrackOverride ?? srcTrackFilter;
+          nextEvents = nextEvents.filter((ev) => {
+            const onset = parseFraction(ev.onset_q);
+            if (cmpFraction(onset, tgtStart) < 0 || cmpFraction(onset, tgtEnd) >= 0) return true;
+            if (clearTrackId && resolveNoteTrackId(work, ev) !== clearTrackId) return true;
+            if (preserveMelody && isProtectedMelodyEvent(work, ev)) return true;
+            delete nextNoteTracks[ev.id];
+            return false;
+          });
+        }
+
+        for (const item of sourceNotes) {
+          let nextMidi = item.ev.midi + trSemi;
+          if (nextMidi < 0 || nextMidi > 127 || (allowedSet.size > 0 && !allowedSet.has(nextMidi))) {
+            if (snapPolicy === "skip") {
+              continue;
+            }
+            if (snapPolicy === "nearest_octave") {
+              const snapped = snapMidiToAllowed(nextMidi, allowedList);
+              if (snapped === null) continue;
+              nextMidi = snapped;
+            } else {
+              return failOp(
+                i,
+                "DISALLOWED_PITCH",
+                `copy_range 移调后音符 '${item.ev.id}' 的 MIDI ${nextMidi} 不在 30 音机芯范围内。`
+              );
+            }
+          }
+          const dstBar = work.measures[targetMeasure - 1 + item.barOffset];
+          const dstOnset = addFraction(parseFraction(dstBar.start_q), item.relOnset);
+          const dstDur = parseFraction(item.ev.duration_q);
+          const dstEnd = addFraction(dstOnset, dstDur);
+          if (cmpFraction(dstEnd, parseFraction(work.total_q)) > 0) {
+            try {
+              work = ensureScoreCoversEnd(work, dstEnd);
+            } catch (err) {
+              return failOp(i, "OUT_OF_SCORE_BOUNDS", err instanceof Error ? err.message : String(err));
+            }
+          }
+          const createdId = generateUniqueEventId(nextEvents, "usr");
+          const assignedTrack = dstTrackOverride ?? item.srcTrackId;
+          const created: NoteEventWire = {
+            ...cloneEvent(item.ev),
+            id: createdId,
+            midi: nextMidi,
+            onset_q: formatFraction(dstOnset),
+            duration_q: formatFraction(dstDur),
+            role: assignedTrack === ACCOMP_TRACK_ID ? "accompaniment" : assignedTrack === MELODY_TRACK_ID ? "melody" : item.ev.role,
+            source_refs: [],
+          };
+          nextEvents.push(created);
+          if (assignedTrack !== MELODY_TRACK_ID && assignedTrack !== ACCOMP_TRACK_ID) {
+            nextNoteTracks[createdId] = assignedTrack;
+            tracksTouched = true;
+          }
+        }
+
+        work = {
+          ...work,
+          events: nextEvents,
+          event_count: nextEvents.length,
+          ...(tracksTouched
+            ? { editor_tracks_v1: normalizeEditorTracks({ ...tracksMeta, note_tracks: nextNoteTracks }, nextEvents) }
+            : {}),
+        };
+        break;
+      }
+
+      case "transpose_range": {
+        const rng = validateMeasureRange(work, rawOp.from_measure, rawOp.to_measure, i);
+        if (!rng.ok) return rng.failure;
+        const semi = rawOp.semitones;
+        if (typeof semi !== "number" || !Number.isInteger(semi) || semi === 0 || semi < -36 || semi > 36) {
+          return failOp(i, "INVALID_OPERATION", "transpose_range.semitones 必须是 -36..36 之间的非零整数。");
+        }
+        const preserveMelody = Boolean(rawOp.preserve_melody);
+        let filterTrackId: string | null = null;
+        if (rawOp.track_id !== undefined) {
+          if (typeof rawOp.track_id !== "string" || !rawOp.track_id.trim()) {
+            return failOp(i, "INVALID_OPERATION", "transpose_range.track_id 必须是非空字符串。");
+          }
+          filterTrackId = rawOp.track_id.trim();
+          const tracksMeta = getNormalizedTracksForScore(work);
+          if (!tracksMeta.tracks.some((t) => t.id === filterTrackId)) {
+            return failOp(i, "UNKNOWN_TRACK", `目标音轨 '${filterTrackId}' 不存在。`);
+          }
+        }
+        const idFilter = Array.isArray(rawOp.note_ids) ? new Set(rawOp.note_ids.map(String)) : null;
+        const nextEvents: NoteEventWire[] = [];
+        for (const ev of work.events) {
+          const onset = parseFraction(ev.onset_q);
+          const inRange = cmpFraction(onset, rng.startFrac) >= 0 && cmpFraction(onset, rng.endFrac) < 0;
+          const matchTrack = !filterTrackId || resolveNoteTrackId(work, ev) === filterTrackId;
+          const matchId = !idFilter || idFilter.has(ev.id);
+          if (!inRange || !matchTrack || !matchId || (preserveMelody && isProtectedMelodyEvent(work, ev))) {
+            nextEvents.push(ev);
+            continue;
+          }
+          const nextMidi = ev.midi + semi;
+          const midiCheck = validateMidiValue(nextMidi, allowedSet, i, true);
+          if (!midiCheck.ok) {
+            return failOp(
+              i,
+              midiCheck.failure.code,
+              `音符 '${ev.id}' 移调 ${semi > 0 ? "+" : ""}${semi} 半音后 MIDI ${nextMidi} 不在 30 音机芯范围内。`
+            );
+          }
+          nextEvents.push({ ...ev, midi: midiCheck.midi });
+        }
+        work = { ...work, events: nextEvents };
+        break;
+      }
+
+      case "set_velocity_curve": {
+        const rng = validateMeasureRange(work, rawOp.from_measure, rawOp.to_measure, i);
+        if (!rng.ok) return rng.failure;
+        const startCheck = validateVelocityValue(rawOp.start_velocity, i);
+        if (!startCheck.ok) return startCheck.failure;
+        const endCheck = validateVelocityValue(rawOp.end_velocity, i);
+        if (!endCheck.ok) return endCheck.failure;
+        const curve = rawOp.curve ?? "linear";
+        if (curve !== "linear" && curve !== "ease_in" && curve !== "ease_out") {
+          return failOp(i, "INVALID_OPERATION", "set_velocity_curve.curve 必须是 linear / ease_in / ease_out。");
+        }
+        const accent = rawOp.accent_downbeat === undefined ? 0 : rawOp.accent_downbeat;
+        if (typeof accent !== "number" || !Number.isInteger(accent) || accent < -20 || accent > 20) {
+          return failOp(i, "INVALID_OPERATION", "set_velocity_curve.accent_downbeat 必须是 -20..20 的整数。");
+        }
+        let filterTrackId: string | null = null;
+        if (rawOp.track_id !== undefined) {
+          if (typeof rawOp.track_id !== "string" || !rawOp.track_id.trim()) {
+            return failOp(i, "INVALID_OPERATION", "set_velocity_curve.track_id 必须是非空字符串。");
+          }
+          filterTrackId = rawOp.track_id.trim();
+          const tracksMeta = getNormalizedTracksForScore(work);
+          if (!tracksMeta.tracks.some((t) => t.id === filterTrackId)) {
+            return failOp(i, "UNKNOWN_TRACK", `目标音轨 '${filterTrackId}' 不存在。`);
+          }
+        }
+        const spanNum = Math.max(1e-6, fractionToNumber(subFraction(rng.endFrac, rng.startFrac)));
+        const startNum = fractionToNumber(rng.startFrac);
+        const downbeatSet = new Set(
+          work.measures.slice(rng.from - 1, rng.to).map((m) => formatFraction(parseFraction(m.start_q)))
+        );
+        const nextEvents = work.events.map((ev) => {
+          const onset = parseFraction(ev.onset_q);
+          if (cmpFraction(onset, rng.startFrac) < 0 || cmpFraction(onset, rng.endFrac) >= 0) return ev;
+          if (filterTrackId && resolveNoteTrackId(work, ev) !== filterTrackId) return ev;
+          const tRaw = Math.max(0, Math.min(1, (fractionToNumber(onset) - startNum) / spanNum));
+          const t = curve === "ease_in" ? tRaw * tRaw : curve === "ease_out" ? 1 - (1 - tRaw) * (1 - tRaw) : tRaw;
+          let vel = Math.round(startCheck.velocity + (endCheck.velocity - startCheck.velocity) * t);
+          if (accent !== 0 && downbeatSet.has(formatFraction(onset))) {
+            vel += accent;
+          }
+          vel = Math.max(1, Math.min(127, vel));
+          return { ...ev, velocity: vel };
+        });
+        work = { ...work, events: nextEvents };
+        break;
+      }
+
+      case "set_tempo": {
+        const mode = rawOp.mode ?? "replace_single";
+        if (mode !== "replace_single" && mode !== "upsert_point" && mode !== "remove_point") {
+          return failOp(i, "INVALID_OPERATION", "set_tempo.mode 必须是 replace_single / upsert_point / remove_point。");
+        }
+        const onsetRaw = rawOp.onset_q === undefined ? "0" : String(rawOp.onset_q);
+        const onsetCheck = parseStrictRationalString(onsetRaw, i, "onset_q");
+        if (!onsetCheck.ok) return onsetCheck.failure;
+        if (cmpFraction(onsetCheck.value, ZERO_FRAC) < 0) {
+          return failOp(i, "OUT_OF_SCORE_BOUNDS", "set_tempo.onset_q 不能小于 0。");
+        }
+        if (mode === "remove_point") {
+          if (cmpFraction(onsetCheck.value, ZERO_FRAC) === 0) {
+            return failOp(i, "INVALID_OPERATION", "不能删除 0q 处的初始速度点。");
+          }
+          const filtered = work.tempos.filter(
+            (t) => cmpFraction(parseFraction(t.onset_q), onsetCheck.value) !== 0
+          );
+          if (filtered.length === 0) {
+            return failOp(i, "INVALID_OPERATION", "谱面至少保留一个速度点。");
+          }
+          work = { ...work, tempos: filtered };
+          break;
+        }
+        const bpmStr = typeof rawOp.bpm === "number" ? String(rawOp.bpm) : rawOp.bpm;
+        const bpmCheck = parseStrictRationalString(bpmStr, i, "bpm");
+        if (!bpmCheck.ok) return bpmCheck.failure;
+        const minBpm: FractionVal = { n: BigInt(Math.round(profile.min_bpm || 100)), d: 1n };
+        const maxBpm: FractionVal = { n: BigInt(Math.round(profile.max_bpm || 220)), d: 1n };
+        if (cmpFraction(bpmCheck.value, minBpm) < 0 || cmpFraction(bpmCheck.value, maxBpm) > 0) {
+          return failOp(
+            i,
+            "OUT_OF_SCORE_BOUNDS",
+            `速度 ${bpmCheck.formatted} BPM 超出机芯范围 [${profile.min_bpm}, ${profile.max_bpm}]。`
+          );
+        }
+        if (mode === "replace_single") {
+          work = {
+            ...work,
+            tempos: [{ onset_q: "0", quarter_bpm: bpmCheck.formatted, source: "agent" }],
+          };
+        } else {
+          const rest = work.tempos.filter(
+            (t) => cmpFraction(parseFraction(t.onset_q), onsetCheck.value) !== 0
+          );
+          const merged = [
+            ...rest,
+            { onset_q: onsetCheck.formatted, quarter_bpm: bpmCheck.formatted, source: "agent" },
+          ].sort((a, b) => cmpFraction(parseFraction(a.onset_q), parseFraction(b.onset_q)));
+          work = { ...work, tempos: merged };
+        }
+        break;
+      }
+
+      case "create_track": {
+        if (typeof rawOp.name !== "string" || !rawOp.name.trim()) {
+          return failOp(i, "INVALID_OPERATION", "create_track.name 必须是非空字符串。");
+        }
+        const meta = getNormalizedTracksForScore(work);
+        if (meta.tracks.length >= MAX_EDITOR_TRACKS) {
+          return failOp(i, "INVALID_OPERATION", `最多支持 ${MAX_EDITOR_TRACKS} 条试听音轨。`);
+        }
+        const timbreRaw = rawOp.timbre === undefined ? "inherit" : rawOp.timbre;
+        if (typeof timbreRaw !== "string" || !VALID_TRACK_TIMBRES.has(timbreRaw)) {
+          return failOp(i, "INVALID_OPERATION", `create_track.timbre '${String(timbreRaw)}' 无效。`);
+        }
+        const volRaw = rawOp.volume === undefined ? 1 : rawOp.volume;
+        if (typeof volRaw !== "number" || !Number.isFinite(volRaw) || volRaw < 0 || volRaw > 1) {
+          return failOp(i, "INVALID_OPERATION", "create_track.volume 必须是 0..1 的数值。");
+        }
+        const added = addTrackOnScore(work, rawOp.name.trim().slice(0, 40));
+        if (!added || !added.editor_tracks_v1) {
+          return failOp(i, "INVALID_OPERATION", `无法新建音轨（已达上限 ${MAX_EDITOR_TRACKS}）。`);
+        }
+        const tracks = added.editor_tracks_v1.tracks.map((t) => ({ ...t }));
+        const newest = tracks[tracks.length - 1];
+        if (typeof rawOp.track_id === "string" && rawOp.track_id.trim()) {
+          const customId = rawOp.track_id.trim();
+          if (FORBIDDEN_PLAIN_KEYS.has(customId) || meta.tracks.some((t) => t.id === customId)) {
+            return failOp(i, "INVALID_OPERATION", `track_id '${customId}' 非法或已存在。`);
+          }
+          newest.id = customId;
+        }
+        newest.timbre = timbreRaw as TrackTimbreSetting;
+        newest.volume = Math.round(volRaw * 1000) / 1000;
+        createdTrackIds.push(newest.id);
+        work = {
+          ...added,
+          editor_tracks_v1: normalizeEditorTracks(
+            { ...added.editor_tracks_v1, tracks },
+            added.events
+          ),
+        };
+        break;
+      }
+
       default:
         return failOp(i, "INVALID_OPERATION", `不支持的编辑操作 '${String(rawOp.op)}'。`);
     }
@@ -703,6 +1245,16 @@ export function applyAgentOperations(
     }
   }
 
+  if (createdNoteIds.length + deletedNoteIds.length > MAX_BATCH_NOTE_DELTA) {
+    return failOp(
+      null,
+      "TOO_MANY_OPERATIONS",
+      `单批音符增删总量（${createdNoteIds.length + deletedNoteIds.length}）超过安全上限 ${MAX_BATCH_NOTE_DELTA}，请分批提交。`
+    );
+  }
+
+  const tempoChanged = JSON.stringify(score.tempos) !== JSON.stringify(candidateNext.tempos);
+
   const appendedMeasuresCount = Math.max(0, candidateNext.measure_count - score.measure_count);
   for (let idx = score.measure_count; idx < candidateNext.measure_count; idx += 1) {
     affectedMeasuresSet.add(idx + 1);
@@ -733,7 +1285,58 @@ export function applyAgentOperations(
       focusMidi: primaryFocusEv?.midi ?? fallbackDeletedEv?.midi ?? null,
       focusNoteId: primaryFocusEv?.id ?? null,
       mechanismChanged,
+      ...(createdTrackIds.length > 0 ? { createdTrackIds } : {}),
+      ...(tempoChanged ? { tempoChanged: true } : {}),
     },
+  };
+}
+
+function hintFingerprint(issue: IssueWire): string {
+  return `${issue.code}|${issue.onset_q ?? ""}|${issue.midi ?? ""}|${issue.previous_onset_q ?? ""}|${issue.quarter_bpm ?? ""}`;
+}
+
+export interface AgentDryRunPreviewResult {
+  ok: true;
+  dry_run: true;
+  status: "applied" | "no_change";
+  stats: AgentEditStats;
+  createdNoteIds: string[];
+  before_hint_count: number;
+  after_hint_count: number;
+  added_hints: IssueWire[];
+  resolved_hints: IssueWire[];
+  remaining_hints: IssueWire[];
+  remaining_hints_truncated: boolean;
+}
+
+export function previewAgentOperationsDryRun(
+  score: ScoreWire,
+  operations: readonly AgentEditOp[],
+  profile: ProfileWire,
+  activeTrackId = MELODY_TRACK_ID,
+  maxHints = 24
+): AgentDryRunPreviewResult | AgentEditFailureResult {
+  const res = applyAgentOperations(score, operations, profile, activeTrackId);
+  if (!res.ok) return res;
+  const beforeHints = collectLiveMechanismHints(score, profile);
+  const afterHints = res.status === "no_change" ? beforeHints : collectLiveMechanismHints(res.nextScore, profile);
+  const beforeKeys = new Set(beforeHints.map(hintFingerprint));
+  const afterKeys = new Set(afterHints.map(hintFingerprint));
+  const addedHints = afterHints.filter((h) => !beforeKeys.has(hintFingerprint(h)));
+  const resolvedHints = beforeHints.filter((h) => !afterKeys.has(hintFingerprint(h)));
+  const cap = Math.max(1, Math.trunc(maxHints));
+  return {
+    ok: true,
+    dry_run: true,
+    status: res.status,
+    stats: res.stats,
+    createdNoteIds: res.createdNoteIds,
+    before_hint_count: beforeHints.length,
+    after_hint_count: afterHints.length,
+    added_hints: addedHints.slice(0, cap),
+    resolved_hints: resolvedHints.slice(0, cap),
+    remaining_hints: afterHints.slice(0, cap),
+    remaining_hints_truncated: afterHints.length > cap,
   };
 }
 

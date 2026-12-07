@@ -216,6 +216,8 @@ class LauncherRegressionTests(unittest.TestCase):
             ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
 

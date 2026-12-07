@@ -33,9 +33,9 @@ MAX_DIAGNOSTIC_EVENTS = 200
 MAX_CONNECT_FAILURES = 5
 CONNECT_RATE_WINDOW_S = 60.0
 CONNECT_RATE_MAX_FAILURES = 8
-MAX_BATCH_OPS = 32
-MAX_INSPECT_SPAN = 8
-MAX_INSPECT_PAGE_NOTES = 128
+MAX_BATCH_OPS = 128
+MAX_INSPECT_SPAN = 16
+MAX_INSPECT_PAGE_NOTES = 256
 
 _LOGGER = logging.getLogger("musicbox_web.agent_bridge")
 
@@ -706,7 +706,7 @@ class AgentBridgeManager:
         with self._lock:
             sess = self._require_window_locked(window_token)
             if sess is None:
-                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+                return self._window_error_response_locked(window_token, now)
             if sess.agent_token is not None:
                 return 409, _err_payload("ALREADY_CONNECTED", "已连接外部 agent；如需重配请先断开当前会话。")
             pair_code = _mint_pair_code()
@@ -1117,6 +1117,21 @@ class AgentBridgeManager:
                 self._session = sess
                 self._suspended = None
 
+            # Invalidate stale pre-resume commands that have not obtained a write lease.
+            for cmd in list(sess.commands_by_id.values()):
+                if cmd.finished:
+                    continue
+                if cmd.lease_token is not None and cmd.kind == "apply_batch":
+                    continue
+                if cmd.auth_epoch != sess.auth_epoch:
+                    code = "COLLAB_PAUSED" if sess.paused and cmd.kind == "apply_batch" else "AUTH_EPOCH_MISMATCH"
+                    msg = (
+                        "用户已暂停或撤销，待提交写入命令已作废。"
+                        if code == "COLLAB_PAUSED"
+                        else "授权代次或权限已变更，旧命令已失效。"
+                    )
+                    self._finish_command_locked(sess, cmd, _err_payload(code, msg), "rejected")
+
             self._record_diag_locked(
                 now=now,
                 reason_code="WINDOW_RECOVERED",
@@ -1277,7 +1292,7 @@ class AgentBridgeManager:
         with self._lock:
             sess = self._require_window_locked(window_token)
             if sess is None:
-                return 401, _err_payload("SESSION_CLOSED", "协作会话已关闭、已断开或因心跳超时失效。")
+                return self._window_error_response_locked(window_token, now)
             sess.last_seen_at = now
             if sess.agent_token is None:
                 return 409, _err_payload("UNAUTHORIZED", "外部 agent 连接已断开。")
@@ -1370,7 +1385,7 @@ class AgentBridgeManager:
         with self._lock:
             sess = self._require_window_locked(window_token)
             if sess is None:
-                return 401, _err_payload("UNAUTHORIZED", "窗口协作会话无效或已关闭。")
+                return self._window_error_response_locked(window_token, now)
             sess.last_seen_at = now
             cmd = sess.commands_by_id.get(command_id)
             if cmd is None:
@@ -1380,7 +1395,8 @@ class AgentBridgeManager:
 
             clean_result = _sanitize_plain(result_payload)
             ok_flag = bool(clean_result.get("ok"))
-            if cmd.kind == "apply_batch" and ok_flag:
+            is_dry_run_batch = cmd.kind == "apply_batch" and bool(cmd.payload.get("dry_run"))
+            if cmd.kind == "apply_batch" and ok_flag and not is_dry_run_batch:
                 if (
                     not cmd.lease_token
                     or not commit_lease_token
@@ -1392,8 +1408,21 @@ class AgentBridgeManager:
                     )
 
             data_obj = clean_result.get("data", {}) if ok_flag and isinstance(clean_result.get("data"), dict) else {}
-            if ok_flag and isinstance(data_obj.get("revision"), str):
-                if cmd.kind != "apply_batch" or cmd.lease_auth_epoch == sess.auth_epoch:
+            skip_revision_update = (
+                is_dry_run_batch
+                or cmd.kind == "arrange_preview"
+                or (
+                    cmd.kind in ("inspect_score", "get_overview")
+                    and (cmd.payload.get("target") == "source" or data_obj.get("target") == "source")
+                )
+            )
+            if ok_flag and not skip_revision_update and isinstance(data_obj.get("revision"), str):
+                epoch_matches = (
+                    cmd.lease_auth_epoch == sess.auth_epoch
+                    if cmd.kind == "apply_batch"
+                    else cmd.auth_epoch == sess.auth_epoch
+                )
+                if epoch_matches:
                     sess.collab_revision = data_obj["revision"]
             wrapped = {
                 "api_version": API_VERSION,
@@ -1529,6 +1558,7 @@ class AgentBridgeManager:
                 exp_rev = args.get("expected_revision")
                 reason = args.get("reason")
                 ops = args.get("operations")
+                dry_run = bool(args.get("dry_run", False))
                 if not isinstance(req_id, str) or not req_id.strip() or len(req_id.strip()) > 128:
                     return 400, _err_payload("INVALID_OPERATION", "apply_batch 需要 1..128 字符的 request_id。")
                 req_id = req_id.strip()
@@ -1547,37 +1577,39 @@ class AgentBridgeManager:
                     "expected_revision": exp_rev,
                     "reason": clean_reason,
                     "operations": ops,
+                    **({"dry_run": True} if dry_run else {}),
                 }
                 fingerprint = hashlib.sha256(
                     json.dumps(payload_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
 
-                existing_rec = sess.requests_by_id.get(req_id)
-                if existing_rec is not None:
-                    if existing_rec.fingerprint != fingerprint:
+                if not dry_run:
+                    existing_rec = sess.requests_by_id.get(req_id)
+                    if existing_rec is not None:
+                        if existing_rec.fingerprint != fingerprint:
+                            return (
+                                409,
+                                _err_payload(
+                                    "REQUEST_ID_CONFLICT",
+                                    f"request_id '{req_id}' 已被用于不同的编辑内容，请更换新 ID。",
+                                ),
+                            )
+                        sess.requests_by_id.move_to_end(req_id)
+                        if existing_rec.status != "pending" and existing_rec.receipt is not None:
+                            return 200, existing_rec.receipt
+                        wait_rec = existing_rec
+                        if existing_rec.done_event is None:
+                            existing_rec.done_event = asyncio.Event()
+                            existing_rec.done_loop = loop
+                    elif sess.paused:
                         return (
-                            409,
+                            200,
                             _err_payload(
-                                "REQUEST_ID_CONFLICT",
-                                f"request_id '{req_id}' 已被用于不同的编辑内容，请更换新 ID。",
+                                "COLLAB_PAUSED",
+                                "AI 协作当前处于暂停状态，需用户在工作台点击「恢复」后再读取最新版本并提交。",
+                                revision=sess.collab_revision or None,
                             ),
                         )
-                    sess.requests_by_id.move_to_end(req_id)
-                    if existing_rec.status != "pending" and existing_rec.receipt is not None:
-                        return 200, existing_rec.receipt
-                    wait_rec = existing_rec
-                    if existing_rec.done_event is None:
-                        existing_rec.done_event = asyncio.Event()
-                        existing_rec.done_loop = loop
-                elif sess.paused:
-                    return (
-                        200,
-                        _err_payload(
-                            "COLLAB_PAUSED",
-                            "AI 协作当前处于暂停状态，需用户在工作台点击「恢复」后再读取最新版本并提交。",
-                            revision=sess.collab_revision or None,
-                        ),
-                    )
             elif tool_kind == "inspect_score":
                 target = str(args.get("target") or "working")
                 if target not in ("working", "source"):
@@ -1604,19 +1636,84 @@ class AgentBridgeManager:
                 cursor = args.get("cursor")
                 if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 256):
                     return 200, _err_payload("INVALID_OPERATION", "cursor 必须是有效分页令牌。")
+                include_source_refs = bool(args.get("include_source_refs", False))
+                include_occupancy = bool(args.get("include_occupancy", False))
                 payload_obj = {
                     "target": target,
                     "from_measure": from_m,
                     "to_measure": to_m,
                     **({"track_id": track_id.strip()} if isinstance(track_id, str) else {}),
                     **({"cursor": cursor} if isinstance(cursor, str) else {}),
+                    **({"include_source_refs": True} if include_source_refs else {}),
+                    **({"include_occupancy": True} if include_occupancy else {}),
                     "page_limit": MAX_INSPECT_PAGE_NOTES,
+                }
+            elif tool_kind == "get_overview":
+                target = str(args.get("target") or "working")
+                if target not in ("working", "source"):
+                    return 200, _err_payload("INVALID_OPERATION", "get_overview.target 必须是 'working' 或 'source'。")
+                if target == "source" and not sess.allow_source_read:
+                    return (
+                        200,
+                        _err_payload(
+                            "SOURCE_READ_NOT_ALLOWED",
+                            "当前协作连接未授权读取关联原谱，请在工作台勾选「允许读取关联原谱」。",
+                        ),
+                    )
+                from_m = args.get("from_measure")
+                to_m = args.get("to_measure")
+                if from_m is not None and (not isinstance(from_m, int) or isinstance(from_m, bool) or from_m < 1):
+                    return 200, _err_payload("INVALID_OPERATION", "from_measure 必须是 >= 1 的整数。")
+                if to_m is not None and (not isinstance(to_m, int) or isinstance(to_m, bool) or to_m < 1):
+                    return 200, _err_payload("INVALID_OPERATION", "to_measure 必须是 >= 1 的整数。")
+                if from_m is not None and to_m is not None and to_m < from_m:
+                    return 200, _err_payload("INVALID_OPERATION", "to_measure 必须 >= from_measure。")
+                include_harmony = bool(args.get("include_harmony", True))
+                payload_obj = {
+                    "target": target,
+                    "include_harmony": include_harmony,
+                    **({"from_measure": from_m} if from_m is not None else {}),
+                    **({"to_measure": to_m} if to_m is not None else {}),
+                }
+            elif tool_kind == "arrange_preview":
+                mode = str(args.get("mode") or "status")
+                if mode not in ("status", "suggest_roles", "preview"):
+                    return 200, _err_payload("INVALID_OPERATION", "arrange_preview.mode 必须是 'status'、'suggest_roles' 或 'preview'。")
+                commit_as_group = bool(args.get("commit_as_group", False))
+                if mode != "status" and not sess.allow_source_read:
+                    return (
+                        200,
+                        _err_payload(
+                            "SOURCE_READ_NOT_ALLOWED",
+                            "读取原谱声部角色或基于原谱预览编曲需要先在工作台勾选「允许读取关联原谱」。",
+                        ),
+                    )
+                if commit_as_group and sess.paused:
+                    return (
+                        200,
+                        _err_payload(
+                            "COLLAB_PAUSED",
+                            "AI 协作当前处于暂停状态，暂停期间不可新增方案组。",
+                            revision=sess.collab_revision or None,
+                        ),
+                    )
+                raw_opts = args.get("options")
+                if raw_opts is not None and not isinstance(raw_opts, dict):
+                    return 200, _err_payload("INVALID_OPERATION", "arrange_preview.options 必须是对象。")
+                payload_obj = {
+                    "mode": mode,
+                    "commit_as_group": commit_as_group,
+                    **({"options": raw_opts} if isinstance(raw_opts, dict) else {}),
                 }
             elif tool_kind == "validate":
                 exp_rev = args.get("expected_revision")
                 if not isinstance(exp_rev, str) or not exp_rev.strip():
                     return 200, _err_payload("INVALID_OPERATION", "validate 需要 expected_revision。")
-                payload_obj = {"expected_revision": exp_rev}
+                include_musicality = bool(args.get("include_musicality", True))
+                payload_obj = {
+                    "expected_revision": exp_rev,
+                    "include_musicality": include_musicality,
+                }
             elif tool_kind == "get_context":
                 payload_obj = {}
             else:
@@ -1628,7 +1725,8 @@ class AgentBridgeManager:
                     return 429, _err_payload("QUEUE_FULL", "工作台待处理 AI 命令队列已满，请稍后重试。")
 
                 cmd_id = f"cmd_{secrets.token_hex(8)}"
-                req_id_opt = payload_obj.get("request_id") if tool_kind == "apply_batch" else None
+                is_tracked_batch = tool_kind == "apply_batch" and not bool(payload_obj.get("dry_run"))
+                req_id_opt = payload_obj.get("request_id") if is_tracked_batch else None
                 cmd = PendingCommand(
                     command_id=cmd_id,
                     kind=tool_kind,
@@ -1649,7 +1747,7 @@ class AgentBridgeManager:
                     for cid in finished_ids[: len(finished_ids) // 2]:
                         sess.commands_by_id.pop(cid, None)
 
-                if tool_kind == "apply_batch" and req_id_opt:
+                if is_tracked_batch and req_id_opt:
                     rec = RequestRecord(
                         request_id=req_id_opt,
                         fingerprint=fingerprint,
@@ -1717,13 +1815,18 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
         if not isinstance(body, dict):
             return _err_response(400, "INVALID_OPERATION", "Request body must be an object.")
+        raw_open_epoch = body.get("auth_epoch", 1)
+        if raw_open_epoch is None:
+            raw_open_epoch = 1
+        if not isinstance(raw_open_epoch, int) or isinstance(raw_open_epoch, bool) or raw_open_epoch < 1:
+            return _err_response(400, "INVALID_OPERATION", "window/open auth_epoch must be a positive integer.")
         status_code, payload = manager.open_window_session(
             window_id=str(body.get("window_id") or "").strip() or f"win_{secrets.token_hex(6)}",
             slot_label=str(body.get("slot_label") or "target"),
             editable=bool(body.get("editable", False)),
             allow_source_read=bool(body.get("allow_source_read", False)),
             collab_revision=str(body.get("collab_revision") or ""),
-            auth_epoch=int(body.get("auth_epoch") or 1),
+            auth_epoch=raw_open_epoch,
             project_id=str(body.get("project_id") or ""),
             slot_key=str(body.get("slot_key") or ""),
         )
@@ -1812,6 +1915,12 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             return _err_response(400, "INVALID_OPERATION", "Expected JSON request body.")
         if not isinstance(body, dict):
             return _err_response(400, "INVALID_OPERATION", "Request body must be an object.")
+        resume_epoch_param: int | None = None
+        if "auth_epoch" in body and body["auth_epoch"] is not None:
+            raw_resume_epoch = body["auth_epoch"]
+            if not isinstance(raw_resume_epoch, int) or isinstance(raw_resume_epoch, bool) or raw_resume_epoch < 1:
+                return _err_response(400, "INVALID_OPERATION", "window/resume auth_epoch must be a positive integer.")
+            resume_epoch_param = raw_resume_epoch
         status_code, payload = manager.resume_window_session(
             request.headers.get("x-musicbox-window-token"),
             window_id=str(body.get("window_id") or "").strip(),
@@ -1821,7 +1930,7 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
             editable=bool(body["editable"]) if "editable" in body else None,
             allow_source_read=bool(body["allow_source_read"]) if "allow_source_read" in body else None,
             paused=bool(body["paused"]) if "paused" in body else None,
-            auth_epoch=int(body["auth_epoch"]) if "auth_epoch" in body and body["auth_epoch"] is not None else None,
+            auth_epoch=resume_epoch_param,
             collab_revision=str(body["collab_revision"]) if "collab_revision" in body else None,
             server_boot_id=str(body["server_boot_id"]) if "server_boot_id" in body and body["server_boot_id"] else None,
         )
@@ -1939,4 +2048,4 @@ def create_agent_router(manager: AgentBridgeManager) -> APIRouter:
 
 
 def tool_kind_long(tool_name: str) -> bool:
-    return tool_name.strip() == "validate"
+    return tool_name.strip() in ("validate", "get_overview", "arrange_preview")

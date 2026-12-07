@@ -20,6 +20,42 @@ interface ArrangeSummaryCardProps {
 
 const EMPTY_CHANGES: Record<string, unknown>[] = [];
 
+function formatReadableRational(raw: unknown, maxDecimals = 1): string {
+  const str = String(raw ?? "").trim();
+  if (!str) return "-";
+  try {
+    const num = fractionToNumber(parseFraction(str));
+    if (!Number.isFinite(num)) return str;
+    const factor = 10 ** maxDecimals;
+    const rounded = Math.round(num * factor) / factor;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(maxDecimals).replace(/\.?0+$/, "");
+  } catch {
+    return str;
+  }
+}
+
+function formatReadableBpmRange(raw: unknown): { display: string; exactTitle: string } | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const rawList = raw.map((item) => String(item ?? "").trim()).filter(Boolean);
+  if (rawList.length === 0) return null;
+  const formatted = rawList.map((item) => formatReadableRational(item, 1));
+  const first = formatted[0];
+  const last = formatted[formatted.length - 1];
+  const display = first === last ? `${first} BPM` : `${first}–${last} BPM`;
+  return {
+    display,
+    exactTitle: rawList.length > 1 && rawList[0] !== rawList[rawList.length - 1]
+      ? `精确速度范围: ${rawList.join(" – ")} BPM`
+      : `精确速度: ${rawList[0]} BPM`,
+  };
+}
+
+function formatTransposeLabel(raw: unknown): string {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n) || n === 0) return "0 半音";
+  return `${n > 0 ? "+" : ""}${n} 半音`;
+}
+
 export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
   group,
   activeVariant,
@@ -84,14 +120,20 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
   const harmonySum = (activeVarChanges.harmony_window_summary ?? {}) as Record<string, unknown>;
   const initBpmAssumption = analysis.initial_bpm_assumption as Record<string, unknown> | null | undefined;
   const quantSummary = analysis.quantization_summary as Record<string, unknown> | null | undefined;
-  const scaledBpmRange = Array.isArray(sel?.scaled_bpm_range)
-    ? (sel?.scaled_bpm_range as string[]).join("–")
-    : undefined;
+  const bpmSummary = formatReadableBpmRange(sel?.scaled_bpm_range);
+  const totalRecordedChanges = octAdjustments.length + durationClamps.length;
+  const transposeLabel = formatTransposeLabel(sel?.transpose_semitones);
+  const timeScaleLabel = `${String(sel?.time_scale ?? "1")}x`;
 
   return (
     <div className="summary-card" data-testid="arrangement-summary-card">
       <div className="summary-header">
-        <strong>改编来源与变动摘要 ({activeVariant === "flowing" ? "流动版" : "简洁版"})</strong>
+        <div className="summary-header-top">
+          <strong className="summary-title">改编来源与变动摘要</strong>
+          <span className="summary-variant-badge">
+            {activeVariant === "flowing" ? "流动版" : "简洁版"}
+          </span>
+        </div>
         <span className="summary-subtag">
           {selScope === "auto_part"
             ? "自动估计来源 · 同刻多音取最高"
@@ -99,39 +141,62 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
         </span>
       </div>
 
+      <div className="summary-metrics-grid">
+        <div className="summary-metric-tile">
+          <span className="summary-metric-label">移调 / 倍率</span>
+          <span className="summary-metric-value">
+            {transposeLabel} · {timeScaleLabel}
+          </span>
+        </div>
+        <div className="summary-metric-tile" title={bpmSummary?.exactTitle}>
+          <span className="summary-metric-label">目标速度</span>
+          <span className="summary-metric-value">
+            {bpmSummary ? bpmSummary.display : "-"}
+          </span>
+        </div>
+        <div className="summary-metric-tile summary-metric-tile--wide">
+          <span className="summary-metric-label">两版对照</span>
+          <div className="summary-compare-row">
+            <span className={`summary-compare-item ${activeVariant === "sparse" ? "is-active" : ""}`}>
+              {sparseScore
+                ? `简洁 ${sparseScore.event_count} 音 (${sparseMelCount}主+${sparseAccCount}伴)`
+                : "无简洁版"}
+            </span>
+            <span className={`summary-compare-item ${activeVariant === "flowing" ? "is-active" : ""}`}>
+              {flowingScore
+                ? `流动 ${flowingScore.event_count} 音 (${flowingMelCount}主+${flowingAccCount}伴)`
+                : "无流动版"}
+            </span>
+          </div>
+        </div>
+      </div>
+
       <div className="meta-list">
-        <div>
-          <strong>主旋律来源:</strong> part={chosenPart}
-          {chosenStaff ? ` · staff=${String(chosenStaff)}` : ""}
-          {chosenVoice ? ` · voice=${String(chosenVoice)}` : ""}
-          {melodySummary.strike_count !== undefined
-            ? ` · 主旋律 ${String(melodySummary.strike_count)} 次起音`
-            : ""}
-          {analysis.accompaniment_pool_count !== undefined
-            ? ` · 伴奏源池 ${String(analysis.accompaniment_pool_count)} 音`
-            : ""}
-        </div>
-
-        <div>
-          <strong>移调与速度:</strong> 移调 {String(sel?.transpose_semitones ?? 0)} 半音 · 时值倍率{" "}
-          {String(sel?.time_scale ?? "1")}x
-          {scaledBpmRange ? ` · 目标 ${scaledBpmRange} BPM` : ""}
-        </div>
-
-        <div>
-          <strong>两版对照:</strong>{" "}
-          {sparseScore
-            ? `简洁 ${sparseScore.event_count} 音 (${sparseMelCount}主+${sparseAccCount}伴)`
-            : "无简洁版"}
-          {" / "}
-          {flowingScore
-            ? `流动 ${flowingScore.event_count} 音 (${flowingMelCount}主+${flowingAccCount}伴)`
-            : "无流动版"}
+        <div className="summary-source-block">
+          <span className="summary-metric-label">主旋律来源</span>
+          <div className="summary-source-line">
+            <span className="summary-code-tag">part={chosenPart}</span>
+            {chosenStaff ? <span className="summary-code-tag">staff={String(chosenStaff)}</span> : null}
+            {chosenVoice ? <span className="summary-code-tag">voice={String(chosenVoice)}</span> : null}
+          </div>
+          {(melodySummary.strike_count !== undefined || analysis.accompaniment_pool_count !== undefined) && (
+            <div className="summary-source-stats">
+              {melodySummary.strike_count !== undefined
+                ? `主旋律 ${String(melodySummary.strike_count)} 次起音`
+                : ""}
+              {melodySummary.strike_count !== undefined && analysis.accompaniment_pool_count !== undefined
+                ? " · "
+                : ""}
+              {analysis.accompaniment_pool_count !== undefined
+                ? `伴奏源池 ${String(analysis.accompaniment_pool_count)} 音`
+                : ""}
+            </div>
+          )}
         </div>
 
         {initBpmAssumption && (
           <div className="assumption-pill">
-            <strong>初速前提:</strong> 用户补录 {String(initBpmAssumption.quarter_bpm)} BPM @ 0q
+            <strong>初速前提:</strong> 用户补录 {formatReadableRational(initBpmAssumption.quarter_bpm, 1)} BPM @ 0q
           </div>
         )}
         {quantSummary && (
@@ -143,22 +208,46 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
 
         {(octAdjustments.length > 0 || durationClamps.length > 0 || dedupMerged > 0) && (
           <div className="evidence-changes-block">
-            <div>
-              <strong>已记录改编取舍:</strong>{" "}
-              {octAdjustments.length > 0 ? `八度折返 ${octAdjustments.length} 处` : ""}
-              {octAdjustments.length > 0 && durationClamps.length > 0 ? " · " : ""}
-              {totalClamps > 0 ? `同音重击缩时值 ${totalClamps} 处` : ""}
-              {dedupMerged > 0 ? ` · 同刻同音合并 ${dedupMerged} 处` : ""}
+            <div className="evidence-changes-head">
+              <div className="evidence-changes-summary">
+                <strong>已记录改编取舍</strong>
+                <span className="evidence-changes-counts">
+                  {octAdjustments.length > 0 ? `八度折返 ${octAdjustments.length} 处` : ""}
+                  {octAdjustments.length > 0 && totalClamps > 0 ? " · " : ""}
+                  {totalClamps > 0 ? `缩时 ${totalClamps} 处` : ""}
+                  {dedupMerged > 0 ? ` · 合并 ${dedupMerged} 处` : ""}
+                </span>
+              </div>
+              {(octAdjustments.length > 4 || durationClamps.length > 4) && (
+                <button
+                  type="button"
+                  className="btn btn-small summary-expand-btn"
+                  aria-expanded={expanded}
+                  data-testid="change-list-toggle"
+                  onClick={() => setExpanded(!expanded)}
+                >
+                  {expanded ? "收起明细" : `展开全部 (${totalRecordedChanges})`}
+                </button>
+              )}
             </div>
-            {(octAdjustments.length > 4 || durationClamps.length > 4) &&
-              <button type="button" className="btn btn-small" aria-expanded={expanded} data-testid="change-list-toggle"
-                onClick={() => setExpanded(!expanded)}>{expanded ? "收起明细" : "展开全部改动"}</button>}
-            {durationClamps.length < totalClamps && <p>此旧工程保存了 {durationClamps.length} 处缩时明细。</p>}
-            {located && <button type="button" className="btn btn-small" data-testid="change-audition"
-              onClick={() => onAuditionMeasure(located.start, located.end)}>
-              循环试听第 {located.number} 小节</button>}
-            <div className="evidence-chips" style={expanded ? {maxHeight: "22rem", overflowY: "auto"} : undefined}>
-              {rows.octaves.map(({resolved, label}, idx) => {
+            {durationClamps.length < totalClamps && (
+              <p className="muted-copy">此旧工程保存了 {durationClamps.length} 处缩时明细。</p>
+            )}
+            {located && (
+              <button
+                type="button"
+                className="btn btn-small summary-audition-btn"
+                data-testid="change-audition"
+                onClick={() => onAuditionMeasure(located.start, located.end)}
+              >
+                循环试听第 {located.number} 小节
+              </button>
+            )}
+            <div
+              className="evidence-change-list"
+              style={expanded ? { maxHeight: "22rem", overflowY: "auto" } : undefined}
+            >
+              {rows.octaves.map(({ resolved, label }, idx) => {
                 if (resolved.status === "unlocatable") {
                   return (
                     <span
@@ -172,26 +261,35 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
                     </span>
                   );
                 }
+                const shortOnset = formatReadableRational(resolved.targetOnsetQ, 1);
                 return (
                   <button
                     key={`oct-${idx}`}
                     type="button"
-                    className={`btn btn-small issue-chip-btn ${resolved.status === "historical" ? "chip-historical" : ""}`}
+                    className={`evidence-change-row ${resolved.status === "historical" ? "chip-historical" : ""}`}
                     data-testid="octave-jump-btn"
                     data-locatable="true"
                     data-target-status={resolved.status}
                     data-target-onset-q={resolved.targetOnsetQ}
                     data-target-midi={resolved.assignedMidi ?? ""}
+                    title={`精确起拍: ${resolved.targetOnsetQ}q`}
                     onClick={() => locate(resolved)}
                   >
-                    八度@{resolved.targetOnsetQ}q: {resolved.rawPitchLabel} →{" "}
-                    {resolved.assignedPitchLabel}
-                    {" · "}{label}
-                    {resolved.status === "historical" ? "（原落点）" : ""}
+                    <span className="evidence-change-main">
+                      <span className="change-kind-tag change-kind-tag--octave">八度</span>
+                      <span className="evidence-change-pitch">
+                        {resolved.rawPitchLabel} → {resolved.assignedPitchLabel}
+                      </span>
+                      <span className="evidence-change-onset">@{shortOnset}q</span>
+                    </span>
+                    <span className="evidence-change-meta">
+                      {label}
+                      {resolved.status === "historical" ? " · 原落点" : ""}
+                    </span>
                   </button>
                 );
               })}
-              {rows.clamps.map(({record: cl, resolved, label}, idx) => {
+              {rows.clamps.map(({ record: cl, resolved, label }, idx) => {
                 if (resolved.status === "unlocatable") {
                   return (
                     <span
@@ -205,21 +303,30 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
                     </span>
                   );
                 }
+                const shortOnset = formatReadableRational(resolved.targetOnsetQ, 1);
                 return (
                   <button
                     key={`cl-${idx}`}
                     type="button"
-                    className={`btn btn-small issue-chip-btn ${resolved.status === "historical" ? "chip-historical" : ""}`}
+                    className={`evidence-change-row ${resolved.status === "historical" ? "chip-historical" : ""}`}
                     data-testid="clamp-jump-btn"
                     data-locatable="true"
                     data-target-status={resolved.status}
                     data-target-onset-q={resolved.targetOnsetQ}
+                    title={`精确起拍: ${resolved.targetOnsetQ}q，时值 ${String(cl.clamped_from_q)}q → ${String(cl.clamped_to_q)}q`}
                     onClick={() => locate(resolved)}
                   >
-                    缩时@{resolved.targetOnsetQ}q {resolved.assignedPitchLabel}:{" "}
-                    {String(cl.clamped_from_q)}→{String(cl.clamped_to_q)}
-                    {" · "}{label}
-                    {resolved.status === "historical" ? "（原落点）" : ""}
+                    <span className="evidence-change-main">
+                      <span className="change-kind-tag change-kind-tag--clamp">缩时</span>
+                      <span className="evidence-change-pitch">
+                        {resolved.assignedPitchLabel} · {String(cl.clamped_from_q)}→{String(cl.clamped_to_q)}q
+                      </span>
+                      <span className="evidence-change-onset">@{shortOnset}q</span>
+                    </span>
+                    <span className="evidence-change-meta">
+                      {label}
+                      {resolved.status === "historical" ? " · 原落点" : ""}
+                    </span>
                   </button>
                 );
               })}
@@ -228,11 +335,11 @@ export const ArrangeSummaryCard: React.FC<ArrangeSummaryCardProps> = ({
         )}
 
         {(harmonySum.total_windows !== undefined || accStats.windows_written !== undefined) && (
-          <div className="muted-copy">
-            和声半小节窗口: {String(harmonySum.total_windows ?? accStats.windows_total ?? "-")}
-            {accStats.drops_for_repeat_or_slot !== undefined
-              ? ` · 因机械间隔/档位避让略过候选 ${String(accStats.drops_for_repeat_or_slot)} 次`
-              : ""}
+          <div className="summary-tech-footnote">
+            <span>和声半小节窗口 {String(harmonySum.total_windows ?? accStats.windows_total ?? "-")}</span>
+            {accStats.drops_for_repeat_or_slot !== undefined && (
+              <span>机械避让略过 {String(accStats.drops_for_repeat_or_slot)} 次</span>
+            )}
           </div>
         )}
       </div>

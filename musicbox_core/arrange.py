@@ -26,6 +26,91 @@ ALLOWED_SET: frozenset[int] = frozenset(ALLOWED_MIDI)
 MIN_BPM = F(100)
 MAX_BPM = F(220)
 DEFAULT_SCALES: tuple[F, ...] = (F(1, 2), F(1), F(2))
+
+
+def _candidate_scales(
+    min_src_bpm: F,
+    max_src_bpm: F,
+    measures: list[MeasureSpan] | None = None,
+) -> tuple[F, ...]:
+    """Pick tempo-scale candidates that can land the source tempo map inside [100, 220].
+
+    Filters candidates against measure meter feasibility when ``measures`` are provided
+    so non-power-of-two fractions cannot crowd out valid integer/binary scales, and keeps
+    both near-1x scales and upper-range scales (needed to clear >=1q same-pitch spacing).
+    """
+    if min_src_bpm <= 0 or max_src_bpm <= 0:
+        return DEFAULT_SCALES
+    lo = MIN_BPM / min_src_bpm
+    hi = MAX_BPM / max_src_bpm
+    scales = list(DEFAULT_SCALES)
+    if lo <= hi:
+        unique_meters = (
+            {(m.beats, m.beat_type, m.nominal_q) for m in measures}
+            if measures
+            else set()
+        )
+        default_has_valid = any(
+            lo <= s <= hi
+            and (
+                not unique_meters
+                or all(
+                    _scale_time_signature(beats, bt, nom, s) is not None
+                    for beats, bt, nom in unique_meters
+                )
+            )
+            for s in DEFAULT_SCALES
+        )
+        if default_has_valid:
+            return DEFAULT_SCALES
+        raw_extras: set[F] = set()
+        for den in (1, 2, 4, 8, 16, 3, 5, 6, 10, 12):
+            start = max(1, math.floor(lo * den) - 1)
+            end = math.ceil(hi * den) + 1
+            for num in range(start, end + 1):
+                value = F(num, den)
+                if lo <= value <= hi:
+                    raw_extras.add(value)
+        if unique_meters:
+            feasible_extras = [
+                value
+                for value in raw_extras
+                if all(
+                    _scale_time_signature(beats, bt, nom, value) is not None
+                    for beats, bt, nom in unique_meters
+                )
+            ]
+        else:
+            feasible_extras = list(raw_extras)
+
+        def _scale_priority(value: F) -> tuple[int, int, F, F]:
+            is_pow2_den = (value.denominator & (value.denominator - 1)) == 0
+            return (
+                0 if is_pow2_den else 1,
+                value.denominator,
+                abs(value - 1),
+                value,
+            )
+
+        ordered_near = sorted(feasible_extras, key=_scale_priority)
+        picked: list[F] = list(ordered_near[:6])
+        # Also retain top-end feasible scales (preferring simpler denominators) so tight
+        # same-pitch intervals on slow pieces can stretch to >= 1q.
+        ordered_high = sorted(
+            feasible_extras,
+            key=lambda v: (
+                0 if (v.denominator & (v.denominator - 1)) == 0 else 1,
+                -v,
+                v.denominator,
+            ),
+        )
+        for value in ordered_high:
+            if len(picked) >= 10:
+                break
+            if value not in picked:
+                picked.append(value)
+        scales = picked + [value for value in DEFAULT_SCALES if value not in picked]
+    return tuple(scales)
 DEFAULT_TRANSPOSES: tuple[int, ...] = tuple(range(-5, 7))
 VALID_BEAT_TYPES: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
 
@@ -1436,7 +1521,15 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
             issues=[{"code": "invalid_texture", "texture": texture}],
         )
 
-    explicit_scale = parse_fraction(opts["time_scale"]) if opts.get("time_scale") is not None else None
+    explicit_scale: F | None = None
+    if opts.get("time_scale") is not None:
+        try:
+            explicit_scale = parse_fraction(opts["time_scale"])
+        except (ValueError, TypeError, ZeroDivisionError) as exc:
+            raise UnsupportedScoreError(
+                f"Invalid --time-scale '{opts['time_scale']}': {exc}",
+                issues=[{"code": "invalid_time_scale", "time_scale": str(opts["time_scale"])}],
+            ) from exc
     if explicit_scale is not None and explicit_scale <= 0:
         raise UnsupportedScoreError(
             f"Invalid --time-scale '{explicit_scale}': must be positive.",
@@ -1453,15 +1546,23 @@ def arrange_score(score: ScoreIR, options: dict[str, Any] | None = None) -> dict
         source_roles=source_roles,
     )
 
-    scales = (explicit_scale,) if explicit_scale is not None else DEFAULT_SCALES
+    if not score.tempos:
+        raise UnsupportedScoreError(
+            "Source score has no tempo events.",
+            issues=[{"code": "missing_initial_tempo"}],
+        )
+    min_src_bpm = min(t.quarter_bpm for t in score.tempos)
+    max_src_bpm = max(t.quarter_bpm for t in score.tempos)
+    scales = (
+        (explicit_scale,)
+        if explicit_scale is not None
+        else _candidate_scales(min_src_bpm, max_src_bpm, measures=score.measures)
+    )
     transposes = (explicit_tr,) if explicit_tr is not None else DEFAULT_TRANSPOSES
 
     candidates: list[dict[str, Any]] = []
     best_payload: dict[str, Any] | None = None
     best_sort_key: tuple[Any, ...] | None = None
-
-    min_src_bpm = min(t.quarter_bpm for t in score.tempos)
-    max_src_bpm = max(t.quarter_bpm for t in score.tempos)
 
     for scale in scales:
         scaled_min_bpm = min_src_bpm * scale

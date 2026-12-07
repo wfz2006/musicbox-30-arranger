@@ -5,6 +5,7 @@ import {
   commitAgentOperationsOnSession,
   formatCollabSlotKey,
   mintCollabRevisionBinding,
+  previewAgentOperationsDryRun,
   type AgentEditOp,
 } from "./agentEdits";
 import { createEditorSession, redoEditor, undoEditor } from "./editorCommands";
@@ -272,7 +273,7 @@ describe("W8A transactional agent edits & collaboration revision bindings", () =
 
     const failAppendCount = applyAgentOperations(
       sc,
-      [{ op: "append_measures", count: 5 }],
+      [{ op: "append_measures", count: 33 }],
       PROFILE_30
     );
     expect(failAppendCount.ok).toBe(false);
@@ -280,7 +281,7 @@ describe("W8A transactional agent edits & collaboration revision bindings", () =
       expect(failAppendCount.code).toBe("INVALID_OPERATION");
     }
 
-    const tooMany: AgentEditOp[] = Array.from({ length: 33 }, () => ({
+    const tooMany: AgentEditOp[] = Array.from({ length: 129 }, () => ({
       op: "append_measures",
       count: 1,
     }));
@@ -365,8 +366,9 @@ describe("W8A transactional agent edits & collaboration revision bindings", () =
       nonce
     );
 
-    expect(res1.ok).toBe(true);
-    if (!res1.ok || res1.status !== "applied") return;
+    if (!res1.ok) throw new Error(`res1 failed: ${res1.code} - ${res1.message} (op_index=${res1.op_index})`);
+    expect(res1.status).toBe("applied");
+    if (res1.status !== "applied") return;
 
     expect(res1.nextSession.past).toHaveLength(1);
     expect(res1.nextSession.present!.validation.status).toBe("stale");
@@ -462,5 +464,60 @@ describe("W8A transactional agent edits & collaboration revision bindings", () =
       expect(noOp2.status).toBe("no_change");
       expect(noOp2.nextScore).toBe(sc);
     }
+  });
+
+  it("supports Phase 1 arrangement primitives, relative measure placement, and dry_run conflict diffing", () => {
+    const sc = makeRichScore();
+
+    // 1. append_measures + create_track + add_note via measure/measure_offset_q + set_tempo + set_velocity_curve
+    const res1 = applyAgentOperations(
+      sc,
+      [
+        { op: "append_measures", count: 1 },
+        { op: "create_track", name: "高音点缀", timbre: "music_box" },
+        { op: "add_note", midi: 79, measure: 2, measure_offset_q: "1/2", duration_q: "1/2", velocity: 72, track_id: "accompaniment" },
+        { op: "set_tempo", onset_q: "0", bpm: "132" },
+        { op: "set_velocity_curve", from_measure: 1, to_measure: 2, track_id: "accompaniment", start_velocity: 56, end_velocity: 84 },
+      ],
+      PROFILE_30
+    );
+    if (!res1.ok) throw new Error(`res1 failed: ${res1.code} - ${res1.message} (op_index=${res1.op_index})`);
+    expect(res1.status).toBe("applied");
+    if (res1.status !== "applied") return;
+    expect(res1.stats.createdTrackIds?.length).toBe(1);
+    expect(res1.stats.tempoChanged).toBe(true);
+    expect(res1.nextScore.tempos[0].quarter_bpm).toBe("132");
+    const addedNote = res1.nextScore.events.find((e) => e.id === res1.createdNoteIds[0]);
+    expect(addedNote?.onset_q).toBe("9/2");
+
+    // 2. copy_range (auto-extends measures) + transpose_range + clear_range(preserve_melody)
+    const res2 = applyAgentOperations(
+      res1.nextScore,
+      [
+        { op: "copy_range", from_measure: 1, to_measure: 1, target_measure: 3, transpose_semitones: 0 },
+        { op: "transpose_range", from_measure: 3, to_measure: 3, track_id: "accompaniment", semitones: 2 },
+        { op: "clear_range", from_measure: 3, to_measure: 3, preserve_melody: true },
+      ],
+      PROFILE_30
+    );
+    expect(res2.ok).toBe(true);
+    if (!res2.ok || res2.status !== "applied") return;
+    expect(res2.nextScore.measures.length).toBeGreaterThanOrEqual(3);
+    const bar3Notes = res2.nextScore.events.filter((e) => Number(e.onset_q.split("/")[0]) / Number(e.onset_q.split("/")[1] ?? 1) >= 8);
+    expect(bar3Notes.length).toBeGreaterThan(0);
+    expect(bar3Notes.every((e) => e.role === "melody")).toBe(true);
+
+    // 3. dry_run preview surfaces newly introduced repeat_gap without mutating original score
+    const dry = previewAgentOperationsDryRun(
+      sc,
+      [{ op: "add_note", midi: 72, measure: 1, measure_offset_q: "1/2", duration_q: "1/2", track_id: "accompaniment" }],
+      PROFILE_30
+    );
+    expect(dry.ok).toBe(true);
+    if (!dry.ok) return;
+    expect(dry.dry_run).toBe(true);
+    expect(dry.after_hint_count).toBeGreaterThan(dry.before_hint_count);
+    expect(dry.added_hints.some((h) => h.code === "repeat_gap")).toBe(true);
+    expect(sc.events.length).toBe(2);
   });
 });

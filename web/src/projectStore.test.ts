@@ -8,6 +8,7 @@ import {
   ProjectFormatError,
   saveProject,
   serializeProjectFile,
+  validateAndSanitizeProject,
   type ProjectStorageAdapter,
   type ProjectV1,
 } from "./projectStore";
@@ -382,5 +383,83 @@ describe("ProjectV1 serialization, validation, and IndexedDB adapter", () => {
     expect(parsed.arrangement_groups![0].edited_variants.sparse!.editor_tracks_v1?.tracks.map((t) => t.id)).toContain("trk_sp");
     expect(parsed.arrangement_groups![0].edited_variants.sparse!.editor_tracks_v1?.note_tracks).toEqual({ sp_1: "trk_sp" });
     expect("editor_tracks_v1" in parsed.arrangement_groups![0].edited_variants.flowing!).toBe(false);
+  });
+
+  it("preserves slashes in group labels, project titles, and named versions while still redacting real paths", () => {
+    const score = newScore("3/4拍 练习");
+    const snap = buildProjectSnapshot({
+      projectId: "proj-slash-labels",
+      title: "3/4拍 A/B 对比",
+      mode: "arranged",
+      source: { filename: "C:\\Users\\alice\\Music\\waltz.mid", kind: "midi", score },
+      variants: { sparse: score },
+      activeScore: score,
+      arrangementGroups: [
+        {
+          group_id: "grp_1",
+          label: "#1 · P1/staff=1/voice=1 · tr +0 · 1/2x · 1/4q量化副本",
+          created_at: "2026-12-05T00:00:00Z",
+          options: {},
+          selected: {},
+          analysis: {},
+          changes: {},
+          snapshots: { sparse: score },
+          edited_variants: { sparse: score },
+          active_variant: "sparse",
+        },
+      ],
+      activeGroupId: "grp_1",
+      activeVariantKey: "sparse",
+      previewSettings: { timbre: "music_box", volume: 0.75, loopEnabled: false, loopStartQ: 0, loopEndQ: 4 },
+      namedVersions: [
+        {
+          id: "ver-1",
+          name: "A/B 副歌 1/2x",
+          created_at: "2026-12-05T00:00:00Z",
+          snapshot: {
+            schema_version: 1,
+            project_id: "proj-slash-labels",
+            title: "3/4拍 A/B 对比",
+            updated_at: "2026-12-05T00:00:00Z",
+            mode: "manual",
+            source: null,
+            variants: {},
+            active_revision: { score, arrange_selection: null },
+            preview_settings: { timbre: "music_box", volume: 0.75, loopEnabled: false, loopStartQ: 0, loopEndQ: 4 },
+          },
+        },
+      ],
+    });
+
+    const parsed = parseProjectFile(serializeProjectFile(snap));
+    expect(parsed.title).toBe("3/4拍 A/B 对比");
+    expect(parsed.source?.filename).toBe("waltz.mid");
+    expect(parsed.arrangement_groups?.[0]?.label).toBe("#1 · P1/staff=1/voice=1 · tr +0 · 1/2x · 1/4q量化副本");
+    expect(parsed.named_versions?.[0]?.name).toBe("A/B 副歌 1/2x");
+
+    const withAbsTitle = validateAndSanitizeProject({
+      ...parsed,
+      title: "C:\\Users\\alice\\secret\\demo.musicbox.json",
+    });
+    expect(withAbsTitle.title).toBe("demo.musicbox.json");
+  });
+
+  it("rejects malformed projects with non-positive measure nominal_q or length_q", () => {
+    const score = newScore("BadMeasure");
+    const bad = {
+      ...score,
+      measures: [{ ...score.measures[0], nominal_q: "0", length_q: "0", end_q: "0" }],
+    };
+    expect(() =>
+      buildProjectSnapshot({
+        projectId: "proj-bad-measure",
+        title: "BadMeasure",
+        mode: "manual",
+        source: null,
+        variants: {},
+        activeScore: bad,
+        previewSettings: { timbre: "music_box", volume: 0.75, loopEnabled: false, loopStartQ: 0, loopEndQ: 4 },
+      })
+    ).toThrow(ProjectFormatError);
   });
 });

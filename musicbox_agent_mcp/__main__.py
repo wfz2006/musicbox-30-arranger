@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 
@@ -34,12 +35,41 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PROFILE",
         help="Windows only: reuse the workbench authorization within this Windows sign-in and adapter profile.",
     )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run in standalone headless mode without a browser or desktop GUI window (requires --workspace).",
+    )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Sandboxed workspace directory for --headless mode (or set $MUSICBOX_WORKSPACE).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     configure_stderr_logging()
     args = parse_args(argv)
+    if args.headless:
+        if args.remember_session:
+            print("[musicbox-agent-mcp] --remember-session cannot be combined with --headless.", file=sys.stderr)
+            return 2
+        workspace_raw = args.workspace or os.environ.get("MUSICBOX_WORKSPACE")
+        if not workspace_raw or not str(workspace_raw).strip():
+            print("[musicbox-agent-mcp] --headless requires --workspace <dir> (or $MUSICBOX_WORKSPACE).", file=sys.stderr)
+            return 2
+        try:
+            from .headless import HeadlessAgentSession
+
+            session = HeadlessAgentSession(workspace_raw)
+        except Exception as exc:
+            print(f"[musicbox-agent-mcp] Failed to initialize headless workspace: {exc}", file=sys.stderr)
+            return 2
+        mcp = build_mcp_server(session, headless=True)
+        mcp.run(transport="stdio")
+        return 0
+
     try:
         base_url = resolve_workbench_url(args.workbench_url)
     except ValueError as exc:
@@ -51,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[musicbox-agent-mcp] {exc}", file=sys.stderr)
         return 2
 
-    mcp = build_mcp_server(client)
+    mcp = build_mcp_server(client, headless=False)
     mcp.run(transport="stdio")
     return 0
 

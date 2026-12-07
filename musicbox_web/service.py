@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
+from musicbox_core.analysis import build_score_overview, evaluate_musicality
 from musicbox_core.arrange import arrange_score
 from musicbox_core.exporter import export_score_file
 from musicbox_core.importer import load_score
@@ -103,11 +104,14 @@ def import_uploaded_score(
                 else load_score(tmp_path, initial_bpm=initial_bpm, import_choices=import_choices)
             )
         except UnsupportedScoreError as exc:
+            clean_exc_msg = exc.message.replace(str(tmp_path), safe_name).replace(str(tmp_dir), "")
             sanitized_issues = _strip_local_paths(
                 [
                     describe_import_issue({
                         "code": issue.get("code", "unsupported_input"),
-                        "message": issue.get("detail") or issue.get("message") or exc.message,
+                        "message": str(issue.get("detail") or issue.get("message") or clean_exc_msg)
+                        .replace(str(tmp_path), safe_name)
+                        .replace(str(tmp_dir), ""),
                         "event_ids": issue.get("event_ids", []),
                         **{k: v for k, v in issue.items() if k not in ("path", "source_path", "code", "message", "event_ids")},
                     })
@@ -116,7 +120,7 @@ def import_uploaded_score(
             )
             raise ValidationFailedError(
                 "unsupported_input",
-                exc.message.replace(str(tmp_path), safe_name),
+                clean_exc_msg,
                 issues=sanitized_issues,
             ) from exc
 
@@ -180,7 +184,51 @@ def arrange_wire_score(source_wire: dict[str, Any], options: dict[str, Any] | No
     )
 
 
-def validate_wire_revision(revision_id: str, score_wire: dict[str, Any]) -> dict[str, Any]:
+def _extract_track_map(score_wire: dict[str, Any]) -> dict[str, str] | None:
+    raw = score_wire.get("editor_tracks_v1")
+    if isinstance(raw, dict) and isinstance(raw.get("note_tracks"), dict):
+        return {str(k): str(v) for k, v in raw["note_tracks"].items() if isinstance(k, str) and isinstance(v, str)}
+    return None
+
+
+def analyze_wire_score(
+    score_wire: dict[str, Any],
+    *,
+    include_overview: bool = True,
+    include_musicality: bool = True,
+    from_measure: int | None = None,
+    to_measure: int | None = None,
+    include_harmony: bool = True,
+) -> dict[str, Any]:
+    """Compute shared structural overview and/or soft musicality report for a ScoreWire."""
+    try:
+        score = score_from_wire(score_wire)
+    except UnsupportedScoreError as exc:
+        raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues) from exc
+
+    track_map = _extract_track_map(score_wire)
+    out: dict[str, Any] = {}
+    if include_overview:
+        issues = check_score(score)
+        out["overview"] = build_score_overview(
+            score,
+            from_measure=from_measure,
+            to_measure=to_measure,
+            include_harmony=include_harmony,
+            track_map=track_map,
+            issues=issues,
+        )
+    if include_musicality:
+        out["musicality"] = evaluate_musicality(score, track_map=track_map)
+    return out
+
+
+def validate_wire_revision(
+    revision_id: str,
+    score_wire: dict[str, Any],
+    *,
+    include_musicality: bool = False,
+) -> dict[str, Any]:
     """Evaluate 30-note music box rules for a specific revision_id and ScoreWire."""
     rev = str(revision_id or "").strip()
     if not rev:
@@ -192,11 +240,37 @@ def validate_wire_revision(revision_id: str, score_wire: dict[str, Any]) -> dict
         raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues, revision_id=rev) from exc
 
     issues = check_score(score)
-    return {
+    if not issues:
+        issues = _preflight_export_issues(score)
+    result: dict[str, Any] = {
         "revision_id": rev,
         "passed": len(issues) == 0,
         "issues": issues,
     }
+    if include_musicality:
+        result["musicality"] = evaluate_musicality(score, track_map=_extract_track_map(score_wire))
+    return result
+
+
+def _preflight_export_issues(score: Any) -> list[dict[str, Any]]:
+    """Check that every note segment is representable by the MusicXML writer.
+
+    BUG-07 in the w14-rc.1 report: /validate could say "passed" while /export
+    returned 500 on a non-representable duration.  This runs the same segmentation
+    and duration check as the writer without paying for a full XML serialization.
+    """
+    from musicbox_core.musicxml_writer import check_representable
+
+    try:
+        check_representable(score)
+    except ValueError as exc:
+        return [{
+            "code": "export_preflight_failed",
+            "severity": "error",
+            "message": f"MusicXML 无法精确写出：{exc}",
+            "event_ids": [],
+        }]
+    return []
 
 
 def export_wire_revision(
@@ -255,6 +329,14 @@ def export_wire_revision(
             export_score_file(score, out_path, fmt)
         except UnsupportedScoreError as exc:
             raise ValidationFailedError("unsupported_input", exc.message, issues=exc.issues, revision_id=rev) from exc
+        except ValueError as exc:
+            msg = f"MusicXML 无法精确写出：{exc}" if fmt == "musicxml" else str(exc)
+            raise ValidationFailedError(
+                "export_preflight_failed",
+                msg,
+                issues=[{"code": "export_preflight_failed", "severity": "error", "message": msg, "event_ids": []}],
+                revision_id=rev,
+            ) from exc
 
         report = _strip_local_paths(validate_arrangement_midi(score, out_path) if layout == "arrangement"
                                     else validate_score_file(score, out_path, fmt))

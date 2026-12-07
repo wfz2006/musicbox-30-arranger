@@ -23,6 +23,7 @@ MAX_DESKTOP_WAV_BYTES = 180 * 1024 * 1024
 SAVE_DIALOG_SPECS = {
     "project": ("保存八音盒工程", "八音盒工程文件 (*.musicbox.json)|*.musicbox.json", "musicbox.json"),
     "midi": ("导出三十音八音盒 MIDI", "标准 MIDI (*.mid)|*.mid", "mid"),
+    "arrangement_midi": ("导出编曲 MIDI（保留分轨）", "标准 MIDI (*.mid)|*.mid", "mid"),
     "musicxml": ("导出三十音八音盒 MusicXML", "MusicXML 乐谱 (*.musicxml)|*.musicxml", "musicxml"),
     "wav": ("导出试听 WAV", "立体声音频 (*.wav)|*.wav", "wav"),
 }
@@ -62,7 +63,7 @@ def _enforce_expected_suffix(chosen_path: Path, kind: str) -> Path:
             stem = chosen_path.name[:-5] or "musicbox_project"
             return chosen_path.with_name(f"{stem}.musicbox.json")
         return chosen_path.with_name(f"{chosen_path.name}.musicbox.json")
-    if kind == "midi":
+    if kind in ("midi", "arrangement_midi"):
         if name_lower.endswith(".mid"):
             return chosen_path
         return chosen_path.with_name(f"{chosen_path.name}.mid")
@@ -86,7 +87,13 @@ def _prompt_native_target_confirmation(
     if os.name != "nt":
         return False
     user32 = ctypes.windll.user32
-    hwnd = owner_hwnd or int(user32.GetActiveWindow() or 0)
+    from ctypes import wintypes
+
+    user32.GetActiveWindow.argtypes = []
+    user32.GetActiveWindow.restype = wintypes.HWND
+    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    user32.MessageBoxW.restype = ctypes.c_int
+    hwnd = wintypes.HWND(owner_hwnd) if owner_hwnd else user32.GetActiveWindow()
     if already_exists:
         text = (
             f"为符合标准格式，文件名将从「{chosen_path.name}」规范化为：\n"
@@ -252,6 +259,7 @@ class DesktopSaveBridge:
                 dialog.FileName = default_filename
 
                 def _on_file_ok(sender: Any, cancel_args: Any) -> None:
+                    holder["error"] = None
                     try:
                         raw_str = str(dialog.FileName or "").strip()
                         if not raw_str:
@@ -282,6 +290,7 @@ class DesktopSaveBridge:
                 if res == WinForms.DialogResult.OK and holder["path"]:
                     return
                 holder["path"] = None
+                holder["error"] = None
                 holder["overwrite_authorized"] = False
                 holder["suffix_confirmed"] = False
             except Exception as exc:

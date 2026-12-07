@@ -12,6 +12,7 @@ interface Props {
   scope: string;
   player: WorkbenchPlayer | null;
   exporting: boolean;
+  exportProgress?: number;
   canExport: boolean;
   canUndo: boolean;
   onSelect: (id: string) => void;
@@ -38,7 +39,7 @@ function panText(pan: number) {
   return pan === 0 ? "居中" : `${pan < 0 ? "左" : "右"} ${Math.round(Math.abs(pan) * 100)}%`;
 }
 
-export function MixConsole({ tracks, activeId, scope, player, exporting, canExport, canUndo, onSelect, onUpdate, onGesture, onExport, onUndo }: Props) {
+export function MixConsole({ tracks, activeId, scope, player, exporting, exportProgress = 0, canExport, canUndo, onSelect, onUpdate, onGesture, onExport, onUndo }: Props) {
   const [levels, setLevels] = useState<MixerMeterSnapshot | null>(null);
   useEffect(() => player ? player.subscribeMeters(setLevels) : undefined, [player]);
   const anySolo = tracks.some(track => track.solo);
@@ -51,7 +52,7 @@ export function MixConsole({ tracks, activeId, scope, player, exporting, canExpo
       <div className="mix-mute-solo">
         <button type="button" className="btn btn-small" data-testid="mix-undo" onClick={onUndo} disabled={!canUndo}>撤销</button>
         <button type="button" className="btn btn-primary" data-testid="mix-export-wav" onClick={onExport} disabled={exporting || !canExport}>
-          {exporting ? "正在渲染…" : "导出试听 WAV"}
+          {exporting ? `正在渲染 ${Math.round(exportProgress * 100)}%…` : "导出试听 WAV"}
         </button>
       </div>
     </header>

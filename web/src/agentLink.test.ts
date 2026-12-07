@@ -73,12 +73,13 @@ function makeScoreWithNotes(count: number): ScoreWire {
 }
 
 describe("W8B agentLink inspect pagination, path stripping, and context summary", () => {
-  it("caps page size at 128 notes, binds cursor to revision, and strips source_refs/paths", () => {
-    const sc = makeScoreWithNotes(140);
+  it("caps page size at 256 notes, binds cursor to revision, includes beat_in_measure/occupancy, and strips source_refs/paths by default", () => {
+    const sc = makeScoreWithNotes(270);
     const page1 = inspectScoreSlice({
       target: "working",
       fromMeasure: 1,
-      toMeasure: 5,
+      toMeasure: 10,
+      includeOccupancy: true,
       allowSourceRead: false,
       workingScore: sc,
       workingRevision: "rev_tok_1",
@@ -88,10 +89,11 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
 
     expect(page1.ok).toBe(true);
     if (!page1.ok) return;
-    expect(page1.data.returned_count).toBe(128);
-    expect(page1.data.total_matching_notes).toBe(140);
+    expect(page1.data.returned_count).toBe(256);
+    expect(page1.data.total_matching_notes).toBe(270);
     expect(page1.data.has_more).toBe(true);
     expect(typeof page1.data.next_cursor).toBe("string");
+    expect(page1.data.occupancy).toBeTruthy();
 
     const notes1 = page1.data.notes as Array<Record<string, unknown>>;
     expect("source_refs" in notes1[0]).toBe(false);
@@ -104,6 +106,9 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
       duration_q: "1/8",
       velocity: 88,
       measure: 1,
+      measure_offset_q: "0",
+      beat_in_measure: "1",
+      on_strong_beat: true,
       track_id: "melody",
       role: "melody",
       voice: "1",
@@ -113,7 +118,7 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     const page2 = inspectScoreSlice({
       target: "working",
       fromMeasure: 1,
-      toMeasure: 5,
+      toMeasure: 10,
       cursor: String(page1.data.next_cursor),
       allowSourceRead: false,
       workingScore: sc,
@@ -123,7 +128,7 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     });
     expect(page2.ok).toBe(true);
     if (!page2.ok) return;
-    expect(page2.data.returned_count).toBe(12);
+    expect(page2.data.returned_count).toBe(14);
     expect(page2.data.has_more).toBe(false);
     expect(page2.data.next_cursor).toBeNull();
 
@@ -131,7 +136,7 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     const stalePage2 = inspectScoreSlice({
       target: "working",
       fromMeasure: 1,
-      toMeasure: 5,
+      toMeasure: 10,
       cursor: String(page1.data.next_cursor),
       allowSourceRead: false,
       workingScore: sc,
@@ -145,7 +150,7 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     }
   });
 
-  it("enforces allowSourceRead and 8-measure cap on inspectScoreSlice", () => {
+  it("enforces allowSourceRead and 16-measure cap on inspectScoreSlice", () => {
     const sc = makeScoreWithNotes(16);
     const denied = inspectScoreSlice({
       target: "source",
@@ -165,7 +170,7 @@ describe("W8B agentLink inspect pagination, path stripping, and context summary"
     const tooWide = inspectScoreSlice({
       target: "working",
       fromMeasure: 1,
-      toMeasure: 9,
+      toMeasure: 17,
       allowSourceRead: true,
       workingScore: sc,
       workingRevision: "rev_1",

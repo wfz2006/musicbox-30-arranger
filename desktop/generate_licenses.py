@@ -22,6 +22,7 @@ PYTHON_ROOT_PACKAGES = (
     "bottle",
     "mcp",
     "httpx",
+    "pywin32-ctypes",
 )
 
 
@@ -29,36 +30,66 @@ def _norm_pkg(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _parse_req_name(req_line: str) -> str | None:
-    if ";" in req_line:
-        base, marker = req_line.split(";", 1)
-        if "extra ==" in marker:
+def _parse_req(req_line: str, active_extras: frozenset[str] = frozenset()) -> tuple[str, frozenset[str]] | None:
+    try:
+        from packaging.requirements import Requirement
+
+        req = Requirement(req_line)
+        if req.marker is not None:
+            if not active_extras:
+                if not req.marker.evaluate({"extra": ""}):
+                    return None
+            else:
+                if not any(req.marker.evaluate({"extra": ex}) for ex in ("", *active_extras)):
+                    return None
+        return req.name, frozenset(ex.lower() for ex in req.extras)
+    except Exception:
+        if ";" in req_line:
+            base, marker = req_line.split(";", 1)
+            if "extra ==" in marker and not any(
+                re.search(rf"extra\s*==\s*['\"]{re.escape(ex)}['\"]", marker, re.IGNORECASE)
+                for ex in active_extras
+            ):
+                return None
+        else:
+            base = req_line
+        m = re.match(r"^\s*([A-Za-z0-9_.\-]+)(?:\[([^\]]+)\])?", base)
+        if not m:
             return None
-    else:
-        base = req_line
-    m = re.match(r"^\s*([A-Za-z0-9_.\-]+)", base)
-    return m.group(1) if m else None
+        extras = (
+            frozenset(part.strip().lower() for part in m.group(2).split(",") if part.strip())
+            if m.group(2)
+            else frozenset()
+        )
+        return m.group(1), extras
 
 
 def _collect_python_runtime_dists() -> list[meta.Distribution]:
     dist_map = {_norm_pkg(d.metadata["Name"]): d for d in meta.distributions() if d.metadata.get("Name")}
-    seen: set[str] = set()
-    queue = deque(_norm_pkg(p) for p in PYTHON_ROOT_PACKAGES)
-    collected: list[meta.Distribution] = []
+    seen_extras: dict[str, set[str]] = {}
+    queue: deque[tuple[str, frozenset[str]]] = deque((_norm_pkg(p), frozenset()) for p in PYTHON_ROOT_PACKAGES)
+    collected: dict[str, meta.Distribution] = {}
     while queue:
-        key = queue.popleft()
-        if key in seen or key not in dist_map:
+        key, extras = queue.popleft()
+        if key not in dist_map:
             continue
-        seen.add(key)
+        prev = seen_extras.get(key)
+        if prev is not None and extras.issubset(prev):
+            continue
+        merged_extras = (prev or set()) | set(extras)
+        seen_extras[key] = merged_extras
         dist = dist_map[key]
-        collected.append(dist)
+        collected[key] = dist
         for req in dist.requires or []:
-            dep = _parse_req_name(req)
-            if dep:
-                dep_norm = _norm_pkg(dep)
-                if dep_norm not in seen and dep_norm in dist_map:
-                    queue.append(dep_norm)
-    return sorted(collected, key=lambda d: (d.metadata["Name"] or "").lower())
+            parsed = _parse_req(req, frozenset(merged_extras))
+            if parsed:
+                dep_name, dep_extras = parsed
+                dep_norm = _norm_pkg(dep_name)
+                if dep_norm in dist_map:
+                    prev_dep = seen_extras.get(dep_norm)
+                    if prev_dep is None or not dep_extras.issubset(prev_dep):
+                        queue.append((dep_norm, dep_extras))
+    return sorted(collected.values(), key=lambda d: (d.metadata["Name"] or "").lower())
 
 
 def _extract_python_license(dist: meta.Distribution) -> str:

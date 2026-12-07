@@ -338,161 +338,10 @@ def _pack_part_voice_lanes(events: list[NoteEvent]) -> list[tuple[str, list[dict
 
 
 def _export_musicxml(score: ScoreIR, xml_path: Path) -> None:
-    """Export ScoreIR to concert-pitch MusicXML using music21 10.5.2 and clean implicit flags."""
-    m21_score = m21_stream.Score()
-    tempos_by_q = defaultdict(list)
-    for t in score.tempos:
-        tempos_by_q[t.onset_q].append(t)
+    """Export ScoreIR to concert-pitch MusicXML with exact rational durations."""
+    from .musicxml_writer import write_musicxml
 
-    part_events_map: dict[str, list[NoteEvent]] = defaultdict(list)
-    for ev in score.events:
-        part_events_map[ev.part].append(ev)
-
-    implicit_indices: set[int] = set()
-    measure_num_labels: list[str] = []
-    for m in score.measures:
-        measure_num_labels.append(m.measure)
-        if m.implicit or m.length_q < m.nominal_q:
-            implicit_indices.add(m.measure_index)
-
-    exported_tempo_texts: list[str] = []
-    for p_idx, part_id in enumerate(score.parts):
-        part_stream = m21_stream.Part(id=part_id)
-        part_stream.partName = score.part_names.get(part_id, part_id)
-        lanes = _pack_part_voice_lanes(part_events_map.get(part_id, []))
-        if not lanes:
-            lanes = [("1", [])]
-
-        # Pre-index slices per measure index and voice id.
-        slices_by_mi_voice: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
-        for voice_id, lane_items in lanes:
-            for item in lane_items:
-                item_start = item["onset_q"]
-                item_end = item["end_q"]
-                for m in score.measures:
-                    ov_start = max(m.start_q, item_start)
-                    ov_end = min(m.end_q, item_end)
-                    if ov_start < ov_end:
-                        slices_by_mi_voice[(m.measure_index, voice_id)].append(
-                            {
-                                "local_offset": ov_start - m.start_q,
-                                "dur_q": ov_end - ov_start,
-                                "midis": item["midis"],
-                                "tie_in": item_start < m.start_q,
-                                "tie_out": item_end > m.end_q,
-                            }
-                        )
-
-        prev_sig: tuple[int, int] | None = None
-        for m_idx, m in enumerate(score.measures):
-            # Music21 requires numeric measure numbers or clean post-fixup; set m_idx + 1 then fix attribute in XML.
-            m_stream = m21_stream.Measure(number=m_idx + 1)
-            if m_idx == 0:
-                m_stream.insert(0, m21_clef.TrebleClef())
-                m_stream.insert(0, m21_key.KeySignature(0))
-            sig = (m.beats, m.beat_type)
-            if sig != prev_sig:
-                prev_sig = sig
-                m_stream.insert(0, m21_meter.TimeSignature(f"{m.beats}/{m.beat_type}"))
-
-            if p_idx == 0:
-                for q in sorted(tempos_by_q.keys()):
-                    for t in tempos_by_q[q]:
-                        if m.start_q <= t.onset_q < m.end_q:
-                            _q_bpm, bpm_val, bpm_text = encode_tempo_xml(t.quarter_bpm)
-                            exported_tempo_texts.append(bpm_text)
-                            m_stream.insert(t.onset_q - m.start_q, m21_tempo.MetronomeMark(number=bpm_val))
-
-            active_voices = [
-                vid for vid, _ in lanes
-                if vid == "1" or slices_by_mi_voice.get((m.measure_index, vid))
-            ]
-            use_voice_wrappers = len(active_voices) > 1
-
-            for vid in active_voices:
-                target_container: m21_stream.Stream = m21_stream.Voice(id=vid) if use_voice_wrappers else m_stream
-                cursor_q = F(0)
-                m_slices = sorted(slices_by_mi_voice.get((m.measure_index, vid), []), key=lambda s: s["local_offset"])
-                for sl in m_slices:
-                    gap = sl["local_offset"] - cursor_q
-                    if gap > 0:
-                        rest_pieces = _split_rest_elements(gap, is_full_nominal_measure=False)
-                        for rp in rest_pieces:
-                            target_container.insert(cursor_q, rp)
-                            cursor_q += F(rp.duration.quarterLength)
-                    midis = sl["midis"]
-                    if len(midis) == 1:
-                        proto_fn = lambda m_val=midis[0]: m21_note.Note(_make_pitch(m_val))
-                    else:
-                        proto_fn = lambda m_vals=midis: m21_chord.Chord([_make_pitch(mv) for mv in m_vals])
-                    note_pieces = _split_duration_elements(
-                        proto_fn,
-                        sl["dur_q"],
-                        tie_in=sl["tie_in"],
-                        tie_out=sl["tie_out"],
-                    )
-                    for np_el in note_pieces:
-                        target_container.insert(cursor_q, np_el)
-                        cursor_q += F(np_el.duration.quarterLength)
-
-                trailing_gap = m.length_q - cursor_q
-                if trailing_gap > 0:
-                    is_full_nom = (
-                        cursor_q == 0
-                        and not m.implicit
-                        and m.length_q == m.nominal_q
-                    )
-                    rest_pieces = _split_rest_elements(trailing_gap, is_full_nominal_measure=is_full_nom)
-                    for rp in rest_pieces:
-                        target_container.insert(cursor_q, rp)
-                        cursor_q += F(rp.duration.quarterLength)
-
-                if use_voice_wrappers:
-                    m_stream.insert(0, target_container)
-
-            part_stream.append(m_stream)
-        m21_score.insert(0, part_stream)
-
-    # Write MusicXML and fix measure number labels + implicit="yes" cleanly in UTF-8 XML.
-    written = m21_score.write("musicxml", fp=str(xml_path))
-    xml_bytes = Path(written).read_bytes()
-    root = ET.fromstring(xml_bytes)
-    for part_idx, part_el in enumerate(root.findall("part")):
-        for idx, meas_el in enumerate(part_el.findall("measure")):
-            if idx < len(measure_num_labels):
-                meas_el.set("number", measure_num_labels[idx])
-            if idx in implicit_indices:
-                meas_el.set("implicit", "yes")
-                # music21 pads short implicit measures up to nominal TimeSignature with invisible print-object="no" rests.
-                for child in list(meas_el):
-                    if child.tag == "note" and child.attrib.get("print-object") == "no" and child.find("rest") is not None:
-                        meas_el.remove(child)
-            elif "implicit" in meas_el.attrib:
-                del meas_el.attrib["implicit"]
-
-        if part_idx == 0 and exported_tempo_texts:
-            tempo_dirs = [
-                d
-                for d in part_el.findall("./measure/direction")
-                if d.find(".//metronome/per-minute") is not None or d.find("sound[@tempo]") is not None
-            ]
-            if len(tempo_dirs) == len(exported_tempo_texts):
-                for dir_el, tempo_text in zip(tempo_dirs, exported_tempo_texts):
-                    pm_el = dir_el.find(".//metronome/per-minute")
-                    if pm_el is not None:
-                        pm_el.text = tempo_text
-                    sound_el = dir_el.find("sound[@tempo]")
-                    if sound_el is not None:
-                        sound_el.set("tempo", tempo_text)
-
-    ET.indent(root, space="  ")
-    doctype = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" '
-        '"http://www.musicxml.org/dtds/partwise.dtd">\n'
-    )
-    xml_text = doctype + ET.tostring(root, encoding="unicode")
-    xml_path.write_text(xml_text, encoding="utf-8")
+    write_musicxml(score, xml_path)
 
 
 def _validate_export_preconditions(score: ScoreIR, out_path: Path) -> None:
@@ -506,6 +355,13 @@ def _validate_export_preconditions(score: ScoreIR, out_path: Path) -> None:
             "Cannot export empty score.",
             issues=[{"code": "empty_score", "detail": "Score contains zero note events."}],
         )
+
+    for tempo in score.tempos:
+        if tempo.onset_q < 0:
+            raise UnsupportedScoreError(
+                f"Cannot export negative tempo onset {tempo.onset_q}.",
+                issues=[{"code": "invalid_tempo_offset", "onset_q": str(tempo.onset_q)}],
+            )
 
     for ev in score.events:
         if ev.midi not in ALLOWED_SET:

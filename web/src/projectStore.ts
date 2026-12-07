@@ -206,24 +206,31 @@ function assertValidScoreWire(raw: unknown, label: string, stripTracks = false):
     throw new ProjectFormatError(`${label} 缺少有效的声部信息。`);
   }
   try {
+    const zero = { n: 0n, d: 1n };
     parseFraction(obj.total_q as string | number);
     for (let i = 0; i < obj.measures.length; i += 1) {
       const m = obj.measures[i] as Record<string, unknown>;
-      parseFraction(m.start_q as string | number);
-      parseFraction(m.end_q as string | number);
-      parseFraction(m.length_q as string | number);
-      parseFraction(m.nominal_q as string | number);
+      const startQ = parseFraction(m.start_q as string | number);
+      const endQ = parseFraction(m.end_q as string | number);
+      const lengthQ = parseFraction(m.length_q as string | number);
+      const nominalQ = parseFraction(m.nominal_q as string | number);
+      if (
+        cmpFraction(nominalQ, zero) <= 0 ||
+        cmpFraction(lengthQ, zero) <= 0 ||
+        cmpFraction(endQ, startQ) <= 0
+      ) {
+        throw new Error("Non-positive measure span");
+      }
     }
     for (let i = 0; i < obj.tempos.length; i += 1) {
       const t = obj.tempos[i] as Record<string, unknown>;
       parseFraction(t.onset_q as string | number);
       const bpm = parseFraction(t.quarter_bpm as string | number);
-      if (cmpFraction(bpm, { n: 0n, d: 1n }) <= 0) {
+      if (cmpFraction(bpm, zero) <= 0) {
         throw new Error("Non-positive BPM");
       }
     }
     const seenIds = new Set<string>();
-    const zero = { n: 0n, d: 1n };
     for (let i = 0; i < obj.events.length; i += 1) {
       const ev = obj.events[i] as Record<string, unknown>;
       const id = typeof ev.id === "string" ? ev.id.trim() : "";
@@ -322,7 +329,7 @@ function readNamedVersions(raw: unknown, projectId: string): ProjectNamedVersion
     ids.add(id);
     return {
       id,
-      name: cleanFilenameOnly(name, "命名版本"),
+      name: stripPathsDeep(name).trim() || "命名版本",
       created_at,
       ...(typeof restored_from === "string" ? { restored_from } : {}),
       snapshot: { ...readProject(snapshot, false), project_id: projectId },
@@ -426,7 +433,7 @@ function readProject(raw: unknown, includeVersions: boolean): ProjectV1 {
 
       return {
         group_id: groupId,
-        label: cleanFilenameOnly(typeof g.label === "string" ? g.label : groupId, groupId),
+        label: (typeof g.label === "string" ? stripPathsDeep(g.label).trim() : "") || groupId,
         created_at: typeof g.created_at === "string" ? g.created_at : new Date().toISOString(),
         options: stripPathsDeep(
           (g.options && typeof g.options === "object" && !Array.isArray(g.options) ? g.options : {}) as Record<
@@ -497,10 +504,12 @@ function readProject(raw: unknown, includeVersions: boolean): ProjectV1 {
   return {
     schema_version: 1,
     project_id: projectId,
-    title: cleanFilenameOnly(
-      typeof obj.title === "string" ? obj.title : source?.filename ?? "未命名八音盒作品",
-      "未命名八音盒作品"
-    ),
+    title:
+      (typeof obj.title === "string"
+        ? stripPathsDeep(obj.title).trim()
+        : source?.filename
+          ? stripPathsDeep(source.filename).trim()
+          : "") || "未命名八音盒作品",
     updated_at:
       typeof obj.updated_at === "string" && obj.updated_at.trim()
         ? obj.updated_at
@@ -561,7 +570,7 @@ export function buildProjectSnapshot(params: {
   return validateAndSanitizeProject({
     schema_version: 1,
     project_id: params.projectId,
-    title: cleanFilenameOnly(params.title, "未命名八音盒作品"),
+    title: stripPathsDeep(params.title || "").trim() || "未命名八音盒作品",
     updated_at: new Date().toISOString(),
     mode: params.mode,
     source: isManual ? null : params.source,

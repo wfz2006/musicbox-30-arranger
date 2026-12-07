@@ -11,9 +11,13 @@ import {
 } from "./editorTracks";
 import { collectLiveMechanismHints } from "./liveMechanismHints";
 import {
+  addFraction,
   cmpFraction,
+  formatFraction,
   midiToName,
+  normalizeFraction,
   parseFraction,
+  subFraction,
   type FractionVal,
   type IssueWire,
   type ProfileWire,
@@ -21,8 +25,8 @@ import {
   type WorkbenchRevisionState,
 } from "./score";
 
-export const MAX_INSPECT_MEASURES = 8;
-export const MAX_INSPECT_PAGE_NOTES = 128;
+export const MAX_INSPECT_MEASURES = 16;
+export const MAX_INSPECT_PAGE_NOTES = 256;
 export const MAX_RECEIPT_LIVE_HINTS = 24;
 
 export type AgentCollabStatus = "off" | "pairing" | "connected" | "paused";
@@ -91,7 +95,7 @@ export interface AgentWindowSessionInfo {
 
 export interface PolledAgentCommand {
   command_id: string;
-  kind: "get_context" | "inspect_score" | "apply_batch" | "validate";
+  kind: "get_context" | "get_overview" | "inspect_score" | "apply_batch" | "validate" | "arrange_preview";
   auth_epoch: number;
   allow_source_read: boolean;
   expires_at: number;
@@ -349,6 +353,8 @@ export function buildAgentContextData(params: {
   activeTrackId: string;
   profile: ProfileWire;
   liveHints: readonly IssueWire[];
+  arrangementSummary?: Record<string, unknown> | null;
+  phraseCandidates?: ReadonlyArray<{ id: string; name: string; summary: string }>;
 }): Record<string, unknown> {
   const {
     collabBinding,
@@ -365,6 +371,8 @@ export function buildAgentContextData(params: {
     activeTrackId,
     profile,
     liveHints,
+    arrangementSummary = null,
+    phraseCandidates = [],
   } = params;
   const score = targetRevision?.score ?? null;
   const editable = activeView !== "source" && Boolean(targetRevision) && collabBinding.editable;
@@ -435,18 +443,36 @@ export function buildAgentContextData(params: {
     live_hint_total: liveHints.length,
     live_hints_truncated: liveHints.length > MAX_RECEIPT_LIVE_HINTS,
     live_hints: liveHints.slice(0, MAX_RECEIPT_LIVE_HINTS).map(serializeIssueHintForAgent),
+    ...(arrangementSummary ? { arrangement_summary: arrangementSummary } : {}),
+    ...(phraseCandidates.length > 0 ? { phrase_candidates: phraseCandidates.slice(0, 12) } : {}),
     profile,
     capabilities: {
       tools: [
         "musicbox_get_context",
+        "musicbox_get_overview",
         "musicbox_inspect_score",
         "musicbox_apply_batch",
         "musicbox_validate",
+        "musicbox_arrange_preview",
         "musicbox_request_status",
       ],
-      operations: ["add_note", "update_note", "delete_note", "assign_track", "append_measures"],
-      max_ops_per_batch: 32,
-      max_append_measures_per_op: 4,
+      operations: [
+        "add_note",
+        "update_note",
+        "delete_note",
+        "assign_track",
+        "append_measures",
+        "clear_range",
+        "copy_range",
+        "transpose_range",
+        "set_velocity_curve",
+        "set_tempo",
+        "create_track",
+        "propose_phrase",
+      ],
+      supports_dry_run: true,
+      max_ops_per_batch: 128,
+      max_append_measures_per_op: 32,
       max_inspect_measures: MAX_INSPECT_MEASURES,
       max_inspect_notes_per_page: MAX_INSPECT_PAGE_NOTES,
     },
@@ -460,6 +486,8 @@ export function inspectScoreSlice(params: {
   trackId?: string;
   cursor?: string;
   pageLimit?: number;
+  includeSourceRefs?: boolean;
+  includeOccupancy?: boolean;
   allowSourceRead: boolean;
   workingScore: ScoreWire | null;
   workingRevision: string | null;
@@ -473,6 +501,8 @@ export function inspectScoreSlice(params: {
     trackId,
     cursor,
     pageLimit = MAX_INSPECT_PAGE_NOTES,
+    includeSourceRefs = false,
+    includeOccupancy = false,
     allowSourceRead,
     workingScore,
     workingRevision,
@@ -573,6 +603,27 @@ export function inspectScoreSlice(params: {
     if (measureNum < fromMeasure || measureNum > toMeasure) continue;
     const noteTrackId = target === "working" ? resolveNoteTrackId(score, ev) : ev.role === "accompaniment" ? "accompaniment" : "melody";
     if (normalizedTrackFilter && noteTrackId !== normalizedTrackFilter) continue;
+    const bar = score.measures[measureNum - 1];
+    let measureOffsetStr = "0";
+    let beatInMeasureStr = "1";
+    let onStrongBeat = false;
+    if (bar) {
+      try {
+        const onsetFrac = parseFraction(ev.onset_q);
+        const relFrac = subFraction(onsetFrac, parseFraction(bar.start_q));
+        measureOffsetStr = formatFraction(relFrac);
+        const beatScale = normalizeFraction(BigInt(bar.beat_type || 4), 4n);
+        const beatZeroBased = normalizeFraction(relFrac.n * beatScale.n, relFrac.d * beatScale.d);
+        const beatOneBased = addFraction(beatZeroBased, { n: 1n, d: 1n });
+        beatInMeasureStr = formatFraction(beatOneBased);
+        const isDownbeat = relFrac.n === 0n;
+        const isHalfBarStrong =
+          bar.beats === 4 && bar.beat_type === 4 && cmpFraction(relFrac, { n: 2n, d: 1n }) === 0;
+        onStrongBeat = isDownbeat || isHalfBarStrong;
+      } catch {
+        // Keep defaults on malformed measure boundary
+      }
+    }
     matchedNotes.push({
       id: ev.id,
       midi: ev.midi,
@@ -581,10 +632,52 @@ export function inspectScoreSlice(params: {
       duration_q: ev.duration_q,
       velocity: ev.velocity ?? 90,
       measure: measureNum,
+      measure_offset_q: measureOffsetStr,
+      beat_in_measure: beatInMeasureStr,
+      on_strong_beat: onStrongBeat,
       track_id: noteTrackId,
       role: ev.role,
       voice: ev.voice,
+      ...(includeSourceRefs && ev.source_refs?.[0] ? { source_ref: ev.source_refs[0] } : {}),
     });
+  }
+
+  let occupancy: Record<string, unknown> | undefined;
+  if (includeOccupancy && score.measures.length > 0) {
+    const firstBar = score.measures[Math.max(0, fromMeasure - 1)];
+    const lastBar = score.measures[Math.min(score.measures.length - 1, toMeasure - 1)];
+    if (firstBar && lastBar) {
+      const edge: FractionVal = { n: 1n, d: 1n };
+      const loQ = subFraction(parseFraction(firstBar.start_q), edge);
+      const hiQ = addFraction(parseFraction(lastBar.end_q), edge);
+      const byMidi = new Map<number, Map<string, FractionVal>>();
+      for (const ev of score.events) {
+        try {
+          const onset = parseFraction(ev.onset_q);
+          if (cmpFraction(onset, loQ) < 0 || cmpFraction(onset, hiQ) > 0) continue;
+          const key = formatFraction(onset);
+          let set = byMidi.get(ev.midi);
+          if (!set) {
+            set = new Map();
+            byMidi.set(ev.midi, set);
+          }
+          set.set(key, onset);
+        } catch {
+          continue;
+        }
+      }
+      const strikesByMidi: Record<string, string[]> = {};
+      for (const midiKey of [...byMidi.keys()].sort((a, b) => a - b)) {
+        const entries = [...byMidi.get(midiKey)!.entries()].sort((a, b) => cmpFraction(a[1], b[1]));
+        strikesByMidi[String(midiKey)] = entries.map(([s]) => s);
+      }
+      occupancy = {
+        min_repeat_q: "1",
+        edge_buffer_q: "1",
+        window_q: [formatFraction(cmpFraction(loQ, { n: 0n, d: 1n }) < 0 ? { n: 0n, d: 1n } : loQ), formatFraction(hiQ)],
+        strikes_by_midi: strikesByMidi,
+      };
+    }
   }
 
   const pageNotes = matchedNotes.slice(offset, offset + effectiveLimit);
@@ -629,6 +722,7 @@ export function inspectScoreSlice(params: {
       has_more: hasMore,
       next_cursor: nextCursor,
       notes: pageNotes,
+      ...(occupancy ? { occupancy } : {}),
     },
   };
 }

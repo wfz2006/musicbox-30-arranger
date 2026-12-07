@@ -763,6 +763,7 @@ export class WorkbenchPlayer {
       return;
     }
     if (this.masterGain) {
+      this.disposeVoice();
       this.syncTrackChannels(mix);
     }
     this.emitStats();

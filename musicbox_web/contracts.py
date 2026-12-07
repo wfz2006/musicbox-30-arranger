@@ -215,7 +215,15 @@ def score_from_wire(data: dict[str, Any]) -> ScoreIR:
             )
 
         total_q = parse_fraction(data["total_q"])
-    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raw_warnings = data.get("warnings", [])
+        raw_unsupported = data.get("unsupported_issues", [])
+        raw_metadata = data.get("metadata", {})
+        if not isinstance(raw_warnings, list) or not isinstance(raw_unsupported, list) or not isinstance(raw_metadata, dict):
+            raise TypeError("warnings/unsupported_issues must be lists and metadata must be an object.")
+        warnings = list(raw_warnings)
+        unsupported_issues = list(raw_unsupported)
+        metadata = _strip_local_paths(dict(raw_metadata))
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, AttributeError, OverflowError) as exc:
         raise UnsupportedScoreError(
             f"Invalid ScoreWire payload: {exc}",
             issues=[{"code": "unsupported_input", "subcode": "invalid_wire_fields", "message": str(exc), "event_ids": []}],
@@ -230,9 +238,9 @@ def score_from_wire(data: dict[str, Any]) -> ScoreIR:
         total_q=total_q,
         source_path=None,
         source_sha256=str(data["source_sha256"]) if data.get("source_sha256") is not None else None,
-        warnings=list(data.get("warnings", [])),
-        unsupported_issues=list(data.get("unsupported_issues", [])),
-        metadata=_strip_local_paths(dict(data.get("metadata", {}))),
+        warnings=warnings,
+        unsupported_issues=unsupported_issues,
+        metadata=metadata,
     )
 
 
@@ -308,9 +316,21 @@ def check_score(score: ScoreIR) -> list[dict[str, Any]]:
                 item["source_ref"] = ref
             issues.append(item)
 
-    # Tempo checks (initial tempo, conflicts, [100, 220] BPM inclusive).
+    # Tempo checks (initial tempo, non-negative onset, conflicts, [100, 220] BPM inclusive).
     tempo_groups: dict[F, set[F]] = defaultdict(set)
     for t in score.tempos:
+        if t.onset_q < 0:
+            issues.append(
+                {
+                    "code": "unsupported_input",
+                    "subcode": "invalid_tempo_offset",
+                    "message": f"Tempo at negative onset {t.onset_q}q is invalid.",
+                    "event_ids": [],
+                    "onset_q": str(t.onset_q),
+                    "quarter_bpm": str(t.quarter_bpm),
+                }
+            )
+            continue
         tempo_groups[t.onset_q].add(t.quarter_bpm)
         if not (MIN_BPM <= t.quarter_bpm <= MAX_BPM):
             issues.append(
@@ -323,7 +343,7 @@ def check_score(score: ScoreIR) -> list[dict[str, Any]]:
                 }
             )
 
-    if not score.tempos or not any(q <= 0 for q in tempo_groups):
+    if not score.tempos or not any(q == 0 for q in tempo_groups):
         issues.append(
             {
                 "code": "tempo_out_of_range",

@@ -1,13 +1,23 @@
 import {
-  ACCOMP_TRACK_ID, getNormalizedTracksForScore, MELODY_TRACK_ID, resolveNoteTrackIdFromNormalized,
+  ACCOMP_TRACK_ID, getNormalizedTracksForScore, MELODY_TRACK_ID, normalizeEditorTracks, resolveNoteTrackIdFromNormalized,
 } from "./editorTracks";
 import { collectLiveMechanismHints } from "./liveMechanismHints";
 import {
-  cmpFraction, formatFraction, fractionToNumber, parseFraction, sortNoteEvents, subFraction,
-  type MeasureSpanWire, type NoteEventWire, type ProfileWire, type ScoreWire,
+  addFraction, cmpFraction, formatFraction, fractionToNumber, generateUniqueEventId, parseFraction, sortNoteEvents, subFraction,
+  type FractionVal, type MeasureSpanWire, type NoteEventWire, type ProfileWire, type ScoreWire,
 } from "./score";
 
-export type PhraseMode = "thin_accompaniment" | "octave_up" | "octave_down" | "match_register";
+export type PhraseMode = "thin_accompaniment" | "octave_up" | "octave_down" | "match_register" | "custom";
+
+export interface CustomPhraseNoteInput {
+  midi: number;
+  onset_q?: string;
+  measure?: number;
+  measure_offset_q?: string;
+  duration_q: string;
+  velocity?: number;
+  track_id?: string;
+}
 
 export interface PhraseRequest {
   from_measure: number;
@@ -19,13 +29,15 @@ export interface PhraseRequest {
   selected_note_ids?: string[];
   reference_from_measure?: number;
   name?: string;
+  notes?: CustomPhraseNoteInput[];
+  require_clean?: boolean;
 }
 
 export interface PhraseChange {
   noteId: string;
   measure: number;
   onsetQ: string;
-  fromMidi: number;
+  fromMidi: number | null;
   toMidi: number | null;
 }
 
@@ -47,6 +59,7 @@ export const PHRASE_MODE_LABELS: Record<PhraseMode, string> = {
   octave_up: "提高八度",
   octave_down: "降低八度",
   match_register: "沿用首次乐句音区",
+  custom: "AI 自由编排",
 };
 
 function inSpan(event: NoteEventWire, first: MeasureSpanWire, last = first): boolean {
@@ -105,15 +118,24 @@ function matchRegister(
 }
 
 export function describePhraseChanges(before: ScoreWire, after: ScoreWire): PhraseChange[] {
+  const oldNotes = new Map(before.events.map(note => [note.id, note]));
   const newNotes = new Map(after.events.map(note => [note.id, note]));
-  return before.events.flatMap(note => {
+  const removedOrChanged: PhraseChange[] = before.events.flatMap(note => {
     const other = newNotes.get(note.id);
     if (other?.midi === note.midi) return [];
     return [{
-      noteId: note.id, measure: before.measures.findIndex(bar => inSpan(note, bar)) + 1,
+      noteId: note.id, measure: Math.max(1, before.measures.findIndex(bar => inSpan(note, bar)) + 1),
       onsetQ: note.onset_q, fromMidi: note.midi, toMidi: other?.midi ?? null,
     }];
   });
+  const added: PhraseChange[] = after.events.flatMap(note => {
+    if (oldNotes.has(note.id)) return [];
+    return [{
+      noteId: note.id, measure: Math.max(1, after.measures.findIndex(bar => inSpan(note, bar)) + 1),
+      onsetQ: note.onset_q, fromMidi: null, toMidi: note.midi,
+    }];
+  });
+  return [...removedOrChanged, ...added];
 }
 
 export function buildPhraseCandidate(
@@ -129,7 +151,7 @@ export function buildPhraseCandidate(
   const bars = score.measures.slice(from - 1, to);
   const first = bars[0], last = bars[bars.length - 1];
   const tracks = getNormalizedTracksForScore(score);
-  const trackId = request.track_id ?? (mode === "thin_accompaniment" ? ACCOMP_TRACK_ID : MELODY_TRACK_ID);
+  const trackId = request.track_id ?? (mode === "thin_accompaniment" || mode === "custom" ? ACCOMP_TRACK_ID : MELODY_TRACK_ID);
   if (!tracks.tracks.some(track => track.id === trackId)) throw new Error("请选择现有的目标音轨。");
   const melodyId = request.melody_track_id ?? MELODY_TRACK_ID;
   if (request.melody_track_id && !tracks.tracks.some(track => track.id === melodyId)) throw new Error("旋律轨已改变，请重新选择。");
@@ -139,6 +161,113 @@ export function buildPhraseCandidate(
   if (mode === "thin_accompaniment" && trackId === melodyId) throw new Error("伴奏减密请选择伴奏轨。");
   const isMelody = (note: NoteEventWire) =>
     note.role === "melody" || resolveNoteTrackIdFromNormalized(tracks, note) === melodyId;
+
+  if (mode === "custom") {
+    if (!Array.isArray(request.notes)) {
+      throw new Error("custom 模式必须提供 notes 音符数组。");
+    }
+    if (request.notes.length > 256) {
+      throw new Error("custom 乐句候选单次最多包含 256 个音符。");
+    }
+    if (request.lock_melody && trackId === melodyId) {
+      throw new Error("锁定旋律时不可直接替换旋律轨，请指定伴奏轨或解除 lock_melody。");
+    }
+    const allowedSet = new Set<number>(profile.pitches ?? []);
+    const spanStart = parseFraction(first.start_q);
+    const spanEnd = parseFraction(last.end_q);
+    const totalEnd = parseFraction(score.total_q);
+    const zero: FractionVal = { n: 0n, d: 1n };
+
+    const keptEvents = score.events.filter(note => {
+      if (!inSpan(note, first, last)) return true;
+      if (resolveNoteTrackIdFromNormalized(tracks, note) !== trackId) return true;
+      if (request.lock_melody && isMelody(note)) return true;
+      return false;
+    });
+    const nextEvents: NoteEventWire[] = [...keptEvents];
+    const nextNoteTracks = { ...(score.editor_tracks_v1?.note_tracks ?? tracks.note_tracks) };
+    let tracksTouched = Boolean(score.editor_tracks_v1);
+    const createdIds = new Set<string>();
+
+    for (let idx = 0; idx < request.notes.length; idx += 1) {
+      const spec = request.notes[idx];
+      if (!Number.isInteger(spec.midi) || spec.midi < 0 || spec.midi > 127 || (allowedSet.size > 0 && !allowedSet.has(spec.midi))) {
+        throw new Error(`候选第 ${idx + 1} 个音符 MIDI ${spec.midi} 不在 30 音机芯范围内。`);
+      }
+      let onsetFrac: FractionVal;
+      if (spec.onset_q !== undefined && spec.onset_q !== null && String(spec.onset_q).trim() !== "") {
+        onsetFrac = parseFraction(spec.onset_q);
+      } else if (Number.isInteger(spec.measure) && (spec.measure as number) >= from && (spec.measure as number) <= to) {
+        const bar = score.measures[(spec.measure as number) - 1];
+        const rel = spec.measure_offset_q !== undefined ? parseFraction(spec.measure_offset_q) : zero;
+        if (cmpFraction(rel, zero) < 0) throw new Error(`候选第 ${idx + 1} 个音符的 measure_offset_q 不能小于 0。`);
+        onsetFrac = addFraction(parseFraction(bar.start_q), rel);
+      } else {
+        throw new Error(`候选第 ${idx + 1} 个音符缺少有效 onset_q 或在选区内的 measure。`);
+      }
+      const durFrac = parseFraction(spec.duration_q);
+      if (cmpFraction(durFrac, zero) <= 0) throw new Error(`候选第 ${idx + 1} 个音符时值必须大于 0。`);
+      if (cmpFraction(onsetFrac, spanStart) < 0 || cmpFraction(onsetFrac, spanEnd) >= 0) {
+        throw new Error(`候选第 ${idx + 1} 个音符起拍 ${formatFraction(onsetFrac)}q 超出第 ${from}–${to} 小节选区。`);
+      }
+      if (cmpFraction(addFraction(onsetFrac, durFrac), totalEnd) > 0) {
+        throw new Error(`候选第 ${idx + 1} 个音符结束拍超出谱面总长度。`);
+      }
+      const noteTrack = spec.track_id?.trim() || trackId;
+      if (!tracks.tracks.some(t => t.id === noteTrack)) {
+        throw new Error(`候选音轨 '${noteTrack}' 不存在。`);
+      }
+      if (request.lock_melody && noteTrack === melodyId) {
+        throw new Error("锁定旋律时不可向旋律轨写入候选音符。");
+      }
+      const vel = spec.velocity !== undefined ? Math.max(1, Math.min(127, Math.round(spec.velocity))) : 72;
+      const newId = generateUniqueEventId(nextEvents, "phr");
+      createdIds.add(newId);
+      nextEvents.push({
+        id: newId,
+        midi: spec.midi,
+        onset_q: formatFraction(onsetFrac),
+        duration_q: formatFraction(durFrac),
+        role: noteTrack === ACCOMP_TRACK_ID ? "accompaniment" : "melody",
+        source_refs: [],
+        part: score.parts[0] || "P1",
+        voice: "1",
+        staff: "1",
+        velocity: vel,
+      });
+      if (noteTrack !== MELODY_TRACK_ID && noteTrack !== ACCOMP_TRACK_ID) {
+        nextNoteTracks[newId] = noteTrack;
+        tracksTouched = true;
+      }
+    }
+
+    const sortedAfter = sortNoteEvents(nextEvents);
+    const after: ScoreWire = {
+      ...score,
+      events: sortedAfter,
+      event_count: sortedAfter.length,
+      ...(tracksTouched ? { editor_tracks_v1: normalizeEditorTracks({ ...tracks, note_tracks: nextNoteTracks }, sortedAfter) } : {}),
+    };
+    const requireClean = request.require_clean !== false;
+    if (requireClean) {
+      const conflict = collectLiveMechanismHints(after, profile).find(issue => issue.event_ids.some(id => createdIds.has(id)));
+      if (conflict) throw new Error(`候选与机芯规则冲突：${conflict.message}`);
+    }
+    const changes = describePhraseChanges(score, after);
+    if (changes.length === 0) throw new Error("候选与当前选区完全一致，未产生变化。");
+    const range = from === to ? `第 ${from} 小节` : `第 ${from}–${to} 小节`;
+    const name = request.name?.trim() || `${range} · ${PHRASE_MODE_LABELS.custom}`;
+    const addedCount = changes.filter(c => c.fromMidi === null).length;
+    const removedCount = changes.filter(c => c.toMidi === null).length;
+    return {
+      before: score, after, name, request: { ...request, name }, baseRevision, changes,
+      changedIds: changes.map(c => c.noteId),
+      summary: `${range}，AI 自由编排（新增 ${addedCount} 音、替换移除 ${removedCount} 音）。`,
+      startQ: fractionToNumber(parseFraction(score.measures[Math.max(0, from - 2)].start_q)),
+      endQ: fractionToNumber(parseFraction(last.end_q)),
+    };
+  }
+
   const route = score.events.filter(note => resolveNoteTrackIdFromNormalized(tracks, note) === trackId);
   let target = sortNoteEvents(route.filter(note => inSpan(note, first, last)));
   if (request.selected_note_ids !== undefined) {

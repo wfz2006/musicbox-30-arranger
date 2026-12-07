@@ -4,14 +4,18 @@
   max-height: calc(100dvh - 2rem);
   overflow-y: auto;
   border: 1px solid var(--border);
-  border-radius: .8rem;
+  border-radius: var(--radius-panel);
   padding: 1rem;
   background: var(--surface);
   color: var(--text);
   box-shadow: 0 1rem 4rem rgb(12 8 19 / 25%);
 }
 
-.project-library-dialog::backdrop { background: rgb(12 8 19 / 45%); }
+.project-library-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
 .project-library-dialog h2,
 .project-versions h2 { margin: 0; }
 .project-library-dialog > header,
@@ -34,7 +38,7 @@
   min-width: 0;
   max-width: 100%;
   border: 1px solid var(--border);
-  border-radius: .35rem;
+  border-radius: var(--radius-control);
   padding: .3rem .45rem;
   background: var(--surface);
   color: var(--text);

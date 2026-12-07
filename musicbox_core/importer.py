@@ -391,7 +391,7 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None,
         measure_map = [] if "written_order" in import_choices else expand_written_repeats(raw_xml, parsed, parsed_initial_bpm)
     except UnsupportedScoreError:
         raise
-    except (ET.ParseError, ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
+    except (ET.ParseError, ValueError, KeyError, OSError, zipfile.BadZipFile, ZeroDivisionError, TypeError, AttributeError) as exc:
         raise UnsupportedScoreError(
             f"Failed to parse MusicXML '{score_path}': {exc}",
             issues=[{"code": "xml_parse_error", "path": str(score_path), "detail": str(exc)}],
@@ -416,7 +416,7 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None,
     part_strikes: list[dict[str, Any]] = []
 
     for ev in events_sorted:
-        if ev["grace"] and "omit_grace" in import_choices:
+        if ev["grace"]:
             continue
         midi_frac = F(ev["midi"])
         if midi_frac.denominator != 1:
@@ -521,6 +521,18 @@ def load_score(path: Path | str, initial_bpm: F | int | str | None = None,
     for t in sorted(parsed["tempos"], key=lambda x: (x["onset"], x["qpm"])):
         onset_q = F(t["onset"])
         qpm = F(t["qpm"])
+        if onset_q < 0:
+            blockers.append(
+                {
+                    "code": "invalid_tempo_offset",
+                    "part": t.get("part"),
+                    "measure": t.get("measure"),
+                    "measure_index": t.get("measure_index"),
+                    "onset": onset_q,
+                    "qpm": qpm,
+                }
+            )
+            continue
         if qpm <= 0:
             blockers.append(
                 {

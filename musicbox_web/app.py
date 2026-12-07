@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from musicbox_web.agent_bridge import AgentBridgeManager, create_agent_router
 from musicbox_web.service import (
@@ -17,6 +18,7 @@ from musicbox_web.service import (
     MAX_UPLOAD_BYTES,
     PayloadTooLargeError,
     ServiceError,
+    analyze_wire_score,
     analyze_wire_voices,
     arrange_wire_score,
     export_wire_revision,
@@ -36,11 +38,22 @@ class ArrangeRequest(BaseModel):
 class RevisionScoreRequest(BaseModel):
     revision_id: str
     score: dict[str, Any]
+    include_musicality: bool = False
+
+
+class AnalyzeScoreRequest(BaseModel):
+    score: dict[str, Any]
+    include_overview: bool = True
+    include_musicality: bool = True
+    from_measure: int | None = None
+    to_measure: int | None = None
+    include_harmony: bool = True
 
 
 class ExportRequest(RevisionScoreRequest):
     layout: str | None = None
     track_layout: dict[str, Any] | None = None
+    filename: str | None = None
 
 
 def create_app(
@@ -100,23 +113,43 @@ def create_app(
                 )
             chunks.append(chunk)
         content = b"".join(chunks)
-        return import_uploaded_score(file.filename or "upload", content, initial_bpm=initial_bpm,
-                                     import_choices=frozenset(import_choice or ()))
+        return await run_in_threadpool(
+            import_uploaded_score,
+            file.filename or "upload",
+            content,
+            initial_bpm=initial_bpm,
+            import_choices=frozenset(import_choice or ()),
+        )
 
     @app.post("/api/v1/arrange")
-    async def api_arrange(payload: ArrangeRequest) -> dict[str, Any]:
+    def api_arrange(payload: ArrangeRequest) -> dict[str, Any]:
         return arrange_wire_score(payload.source, payload.options)
 
     @app.post("/api/v1/analyze-voices")
-    async def api_analyze_voices(payload: ArrangeRequest) -> dict[str, Any]:
+    def api_analyze_voices(payload: ArrangeRequest) -> dict[str, Any]:
         return analyze_wire_voices(payload.source, payload.options)
 
+    @app.post("/api/v1/analyze-score")
+    def api_analyze_score(payload: AnalyzeScoreRequest) -> dict[str, Any]:
+        return analyze_wire_score(
+            payload.score,
+            include_overview=payload.include_overview,
+            include_musicality=payload.include_musicality,
+            from_measure=payload.from_measure,
+            to_measure=payload.to_measure,
+            include_harmony=payload.include_harmony,
+        )
+
     @app.post("/api/v1/validate")
-    async def api_validate(payload: RevisionScoreRequest) -> dict[str, Any]:
-        return validate_wire_revision(payload.revision_id, payload.score)
+    def api_validate(payload: RevisionScoreRequest) -> dict[str, Any]:
+        return validate_wire_revision(
+            payload.revision_id,
+            payload.score,
+            include_musicality=payload.include_musicality,
+        )
 
     @app.post("/api/v1/export/{file_format}")
-    async def api_export(file_format: str, payload: ExportRequest) -> Response:
+    def api_export(file_format: str, payload: ExportRequest) -> Response:
         file_bytes, media_type, report = export_wire_revision(
             payload.revision_id,
             payload.score,
@@ -126,14 +159,38 @@ def create_app(
         )
         fmt_lower = file_format.strip().lower()
         ext = ".mid" if fmt_lower == "midi" else ".musicxml"
-        safe_rev = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in payload.revision_id) or "rev"
+        safe_rev = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_")) else "_" for ch in payload.revision_id).strip("_") or "rev"
+        metadata = payload.score.get("metadata") if isinstance(payload.score, dict) else None
+        hint = str(payload.filename or "").strip()
+        if hint:
+            hint = Path(hint).name
+            for _ext in (".musicxml", ".midi", ".mid"):
+                if hint.lower().endswith(_ext):
+                    hint = hint[: -len(_ext)]
+                    break
+            hint = hint.strip()[:80]
+        raw_title = hint or str((metadata or {}).get("title") or "").strip()
+        ascii_title = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_")) else "_" for ch in raw_title)
+        ascii_title = ascii_title.strip("_")[:80]
+        suffix = "_tracks" if payload.layout == "arrangement" else ""
+        base_name = ascii_title or f"musicbox_{safe_rev}"
+        fallback = f"{base_name}{suffix}{ext}"
+        if raw_title:
+            from urllib.parse import quote
+
+            disposition = f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(raw_title + suffix + ext, safe='')}"
+        else:
+            disposition = f'attachment; filename="{fallback}"'
+        header_rev = "".join(
+            ch for ch in payload.revision_id if ch.isascii() and ch.isprintable() and ch not in "\r\n"
+        ).strip() or safe_rev
         return Response(
             content=file_bytes,
             media_type=media_type,
             headers={
-                "X-Revision-Id": payload.revision_id,
+                "X-Revision-Id": header_rev,
                 "X-Readback-Status": str(report.get("status", "pass")),
-                "Content-Disposition": f'attachment; filename="musicbox_{safe_rev}{"_tracks" if payload.layout == "arrangement" else ""}{ext}"',
+                "Content-Disposition": disposition,
                 "Cache-Control": "no-store",
             },
         )

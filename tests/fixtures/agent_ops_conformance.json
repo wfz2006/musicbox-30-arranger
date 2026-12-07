@@ -1,0 +1,294 @@
+{
+  "schema_version": 1,
+  "profile": {
+    "id": "musicbox-30-v1",
+    "pitches": [
+      53, 55, 60, 62, 64, 65, 67, 69, 70, 71,
+      72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+      82, 83, 84, 85, 86, 87, 88, 89, 91, 93
+    ],
+    "min_bpm": 100,
+    "max_bpm": 220,
+    "min_repeat_q": "1"
+  },
+  "base_score": {
+    "schema_version": 1,
+    "source_sha256": null,
+    "parts": ["P1"],
+    "part_names": { "P1": "Music Box" },
+    "total_q": "8",
+    "measure_count": 2,
+    "event_count": 4,
+    "measures": [
+      {
+        "measure_index": 0,
+        "measure": "1",
+        "start_q": "0",
+        "end_q": "4",
+        "length_q": "4",
+        "nominal_q": "4",
+        "beats": 4,
+        "beat_type": 4,
+        "implicit": false
+      },
+      {
+        "measure_index": 1,
+        "measure": "2",
+        "start_q": "4",
+        "end_q": "8",
+        "length_q": "4",
+        "nominal_q": "4",
+        "beats": 4,
+        "beat_type": 4,
+        "implicit": false
+      }
+    ],
+    "tempos": [
+      { "onset_q": "0", "quarter_bpm": "120", "source": "score" }
+    ],
+    "events": [
+      {
+        "id": "m_1",
+        "midi": 72,
+        "onset_q": "0",
+        "duration_q": "1",
+        "role": "melody",
+        "source_refs": [],
+        "part": "P1",
+        "voice": "1",
+        "staff": "1",
+        "velocity": 100
+      },
+      {
+        "id": "a_1",
+        "midi": 60,
+        "onset_q": "0",
+        "duration_q": "2",
+        "role": "accompaniment",
+        "source_refs": [],
+        "part": "P1",
+        "voice": "1",
+        "staff": "1",
+        "velocity": 68
+      },
+      {
+        "id": "m_2",
+        "midi": 76,
+        "onset_q": "4",
+        "duration_q": "1",
+        "role": "melody",
+        "source_refs": [],
+        "part": "P1",
+        "voice": "1",
+        "staff": "1",
+        "velocity": 98
+      },
+      {
+        "id": "a_2",
+        "midi": 67,
+        "onset_q": "5",
+        "duration_q": "1",
+        "role": "accompaniment",
+        "source_refs": [],
+        "part": "P1",
+        "voice": "1",
+        "staff": "1",
+        "velocity": 64
+      }
+    ],
+    "warnings": [],
+    "unsupported_issues": [],
+    "metadata": { "title": "Conformance Fixture", "manual": true }
+  },
+  "cases": [
+    {
+      "name": "add_update_delete_and_relative_measure_onset",
+      "operations": [
+        { "op": "add_note", "midi": 79, "measure": 1, "measure_offset_q": "3/2", "duration_q": "1/2", "track_id": "melody" },
+        { "op": "update_note", "note_id": "a_2", "changes": { "midi": 64, "velocity": 72, "duration_q": "3/2" } },
+        { "op": "delete_note", "note_id": "a_1" }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "createdNoteIds": ["usr_00001"],
+        "updatedNoteIds": ["a_2"],
+        "deletedNoteIds": ["a_1"],
+        "event_count": 4,
+        "events_signature": [
+          ["m_1", 72, "0", "1", 100, "melody"],
+          ["usr_00001", 79, "3/2", "1/2", 90, "melody"],
+          ["m_2", 76, "4", "1", 98, "melody"],
+          ["a_2", 64, "5", "3/2", 72, "accompaniment"]
+        ]
+      }
+    },
+    {
+      "name": "create_track_and_assign_track",
+      "operations": [
+        { "op": "create_track", "name": "Counter", "timbre": "soft_music_box", "volume": 0.8, "track_id": "counter" },
+        { "op": "assign_track", "note_id": "a_2", "track_id": "counter" },
+        { "op": "add_note", "midi": 84, "onset_q": "6", "duration_q": "1", "track_id": "counter", "velocity": 82 }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "createdNoteIds": ["usr_00001"],
+        "reassignedNoteIds": ["a_2"],
+        "createdTrackIds": ["counter"],
+        "track_ids": ["melody", "accompaniment", "counter"],
+        "note_tracks": { "a_2": "counter", "usr_00001": "counter" }
+      }
+    },
+    {
+      "name": "clear_range_preserves_melody_by_default",
+      "operations": [
+        { "op": "clear_range", "from_measure": 1, "to_measure": 2 }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "deletedNoteIds": ["a_1", "a_2"],
+        "event_count": 2,
+        "events_signature": [
+          ["m_1", 72, "0", "1", 100, "melody"],
+          ["m_2", 76, "4", "1", 98, "melody"]
+        ]
+      }
+    },
+    {
+      "name": "copy_range_auto_appends_and_snaps_nearest_octave",
+      "operations": [
+        {
+          "op": "copy_range",
+          "from_measure": 1,
+          "to_measure": 1,
+          "target_measure": 3,
+          "transpose_semitones": -12,
+          "snap_to_allowed": "nearest_octave"
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "measure_count": 3,
+        "total_q": "12",
+        "appendedMeasuresCount": 1,
+        "createdNoteIds": ["usr_00001", "usr_00002"],
+        "events_signature": [
+          ["a_1", 60, "0", "2", 68, "accompaniment"],
+          ["m_1", 72, "0", "1", 100, "melody"],
+          ["m_2", 76, "4", "1", 98, "melody"],
+          ["a_2", 67, "5", "1", 64, "accompaniment"],
+          ["usr_00001", 60, "8", "1", 100, "melody"],
+          ["usr_00002", 60, "8", "2", 68, "accompaniment"]
+        ]
+      }
+    },
+    {
+      "name": "transpose_range_accompaniment_only",
+      "operations": [
+        { "op": "transpose_range", "from_measure": 1, "to_measure": 2, "semitones": 12, "track_id": "accompaniment" }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "updatedNoteIds": ["a_1", "a_2"],
+        "events_signature": [
+          ["a_1", 72, "0", "2", 68, "accompaniment"],
+          ["m_1", 72, "0", "1", 100, "melody"],
+          ["m_2", 76, "4", "1", 98, "melody"],
+          ["a_2", 79, "5", "1", 64, "accompaniment"]
+        ]
+      }
+    },
+    {
+      "name": "set_velocity_curve_with_downbeat_accent",
+      "operations": [
+        {
+          "op": "set_velocity_curve",
+          "from_measure": 1,
+          "to_measure": 2,
+          "start_velocity": 60,
+          "end_velocity": 100,
+          "curve": "linear",
+          "accent_downbeat": 5
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "events_signature": [
+          ["a_1", 60, "0", "2", 65, "accompaniment"],
+          ["m_1", 72, "0", "1", 65, "melody"],
+          ["m_2", 76, "4", "1", 85, "melody"],
+          ["a_2", 67, "5", "1", 85, "accompaniment"]
+        ]
+      }
+    },
+    {
+      "name": "set_tempo_upsert_and_remove",
+      "operations": [
+        { "op": "set_tempo", "bpm": "144", "mode": "replace_single" },
+        { "op": "set_tempo", "bpm": "160", "onset_q": "4", "mode": "upsert_point" }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "tempoChanged": true,
+        "tempos": [
+          ["0", "144"],
+          ["4", "160"]
+        ]
+      }
+    },
+    {
+      "name": "append_measures_basic",
+      "operations": [
+        { "op": "append_measures", "count": 2 }
+      ],
+      "expected": {
+        "ok": true,
+        "status": "applied",
+        "measure_count": 4,
+        "total_q": "16",
+        "appendedMeasuresCount": 2
+      }
+    },
+    {
+      "name": "atomic_rollback_on_disallowed_pitch",
+      "operations": [
+        { "op": "add_note", "midi": 79, "onset_q": "2", "duration_q": "1" },
+        { "op": "transpose_range", "from_measure": 1, "to_measure": 1, "semitones": 1, "track_id": "accompaniment" }
+      ],
+      "expected": {
+        "ok": false,
+        "code": "DISALLOWED_PITCH",
+        "op_index": 1
+      }
+    },
+    {
+      "name": "no_change_on_empty_ops",
+      "operations": [],
+      "expected": {
+        "ok": true,
+        "status": "no_change",
+        "event_count": 4
+      }
+    }
+  ],
+  "dry_run_case": {
+    "name": "dry_run_detects_repeat_gap_conflict",
+    "operations": [
+      { "op": "add_note", "midi": 72, "onset_q": "1/2", "duration_q": "1/2", "track_id": "melody" }
+    ],
+    "expected": {
+      "ok": true,
+      "dry_run": true,
+      "status": "applied",
+      "before_hint_count": 0,
+      "after_hint_count": 1,
+      "added_hint_codes": ["repeat_gap"]
+    }
+  }
+}

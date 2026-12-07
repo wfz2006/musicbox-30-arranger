@@ -441,11 +441,25 @@ class W8McpAdapterTests(unittest.TestCase):
                             [
                                 "musicbox_connect",
                                 "musicbox_get_context",
+                                "musicbox_get_overview",
                                 "musicbox_inspect_score",
                                 "musicbox_apply_batch",
                                 "musicbox_validate",
+                                "musicbox_arrange_preview",
                                 "musicbox_request_status",
                             ],
+                        )
+
+                        resources_res = await session.list_resources()
+                        resource_uris = {str(r.uri) for r in resources_res.resources}
+                        self.assertIn("musicbox://guide/30-note-arranging", resource_uris)
+                        self.assertIn("musicbox://profile/30-note", resource_uris)
+
+                        prompts_res = await session.list_prompts()
+                        prompt_names = {p.name for p in prompts_res.prompts}
+                        self.assertEqual(
+                            prompt_names,
+                            {"arrange_from_piano", "reharmonize_section", "polish_and_fix"},
                         )
 
                         # 1. Pair using single-use code (token never returned in MCP output)

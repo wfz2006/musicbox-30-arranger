@@ -51,7 +51,7 @@ function Get-ListeningPidsOnEndpoint {
 
     if ($pids.Count -eq 0) {
         try {
-            $lines = & netstat.exe -ano -p TCP 2>$null
+            $lines = @(& netstat.exe -ano -p TCP 2>$null) + @(& netstat.exe -ano -p TCPv6 2>$null)
             $escapedHost = [regex]::Escape($TargetHost)
             $pattern = "^\s*TCP\s+(${escapedHost}|0\.0\.0\.0|\[::\]|\[::1\]):${TargetPort}\s+\S+\s+LISTENING\s+(\d+)\s*$"
             foreach ($line in @($lines)) {
@@ -122,12 +122,17 @@ function Get-DescendantProcessIds {
         $AllProcs = Get-AllWindowsProcesses
     }
     $childrenByParent = @{}
+    $ticksByPid = @{}
     foreach ($p in $AllProcs) {
+        $pidVal = [int]$p.ProcessId
         $ppid = [int]$p.ParentProcessId
+        if ($null -ne $p.CreationDate) {
+            try { $ticksByPid[$pidVal] = [int64]$p.CreationDate.ToUniversalTime().Ticks } catch {}
+        }
         if (-not $childrenByParent.ContainsKey($ppid)) {
             $childrenByParent[$ppid] = New-Object System.Collections.Generic.List[int]
         }
-        $childrenByParent[$ppid].Add([int]$p.ProcessId)
+        $childrenByParent[$ppid].Add($pidVal)
     }
 
     $visited = New-Object System.Collections.Generic.HashSet[int]
@@ -139,12 +144,16 @@ function Get-DescendantProcessIds {
     while ($queue.Count -gt 0) {
         $cur = $queue.Dequeue()
         $order.Add($cur)
+        $hasParentTicks = $ticksByPid.ContainsKey($cur)
         if ($childrenByParent.ContainsKey($cur)) {
             foreach ($childId in $childrenByParent[$cur]) {
-                if (-not $visited.Contains($childId)) {
-                    [void]$visited.Add($childId)
-                    $queue.Enqueue($childId)
+                if ($visited.Contains($childId)) { continue }
+                if ($hasParentTicks) {
+                    if (-not $ticksByPid.ContainsKey($childId)) { continue }
+                    if ($ticksByPid[$childId] -lt $ticksByPid[$cur]) { continue }
                 }
+                [void]$visited.Add($childId)
+                $queue.Enqueue($childId)
             }
         }
     }
@@ -569,6 +578,25 @@ if ($Status) {
     exit 0
 }
 
+# Acquire a repo-scoped mutex for mutating lifecycle operations (-Stop, -Restart, Start)
+# to prevent concurrent launches from clobbering server-state.json (TOCTOU).
+$rootSha = [System.Security.Cryptography.SHA256]::Create()
+$rootHashBytes = $rootSha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($RootDir.ToLowerInvariant()))
+$rootSha.Dispose()
+$rootHashHex = ([System.BitConverter]::ToString($rootHashBytes)).Replace("-", "").Substring(0, 24)
+$launcherMutex = New-Object System.Threading.Mutex($false, "Local\MusicBoxWebLauncher.$rootHashHex")
+$mutexOwned = $false
+try {
+    try {
+        $mutexOwned = $launcherMutex.WaitOne(15000)
+    } catch [System.Threading.AbandonedMutexException] {
+        $mutexOwned = $true
+    }
+    if (-not $mutexOwned) {
+        [Console]::Error.WriteLine("[错误] 另一份本目录启动器正在执行启动/停止操作，请稍后重试。")
+        exit 4
+    }
+
 if ($Stop) {
     $stopRes = Stop-TrackedService
     if (-not $stopRes.ok) {
@@ -676,12 +704,32 @@ try {
     $env:MB_HOST = $BindHost
     $env:MB_PORT = "$Port"
 
-    $pidOut = & $PythonExe -B -c $spawnHelperPy 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        [Console]::Error.WriteLine("[错误] 启动后端进程失败：$($pidOut -join ' ')")
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $PythonExe
+    $psi.Arguments = "-B -c `"$($spawnHelperPy.Replace('"', '\"'))`""
+    $psi.WorkingDirectory = $RootDir
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $helperProc = [System.Diagnostics.Process]::Start($psi)
+    $stderrTask = $helperProc.StandardError.ReadToEndAsync()
+    $helperStdout = $helperProc.StandardOutput.ReadToEnd()
+    $helperProc.WaitForExit()
+    $helperStderr = $stderrTask.GetAwaiter().GetResult()
+    $helperCode = $helperProc.ExitCode
+    $helperProc.Dispose()
+    if ($helperCode -ne 0) {
+        $errDetail = ($helperStderr + " " + $helperStdout).Trim()
+        [Console]::Error.WriteLine("[错误] 启动后端进程失败：$errDetail")
         exit 5
     }
-    $launchedPid = [int](($pidOut | Select-Object -Last 1).ToString().Trim())
+    $pidLine = ($helperStdout -split "`r?`n" | Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -Last 1)
+    if (-not $pidLine) {
+        [Console]::Error.WriteLine("[错误] 启动后端进程失败：未能解析进程 PID（stdout=$helperStdout, stderr=$helperStderr）。")
+        exit 5
+    }
+    $launchedPid = [int]$pidLine.Trim()
 } finally {
     foreach ($k in $prevEnv.Keys) {
         if ($null -eq $prevEnv[$k]) {
@@ -748,7 +796,8 @@ while ((Get-Date) -lt $deadline) {
                 [Console]::Error.WriteLine("已保留占用进程，未打开页面且未换端口。")
                 exit 4
             }
-            $errText = if (Test-Path -LiteralPath $StderrLog) { (Get-Content -LiteralPath $StderrLog -Raw -Encoding UTF8).Trim() } else { "" }
+            $rawErrText = if (Test-Path -LiteralPath $StderrLog) { Get-Content -LiteralPath $StderrLog -Raw -Encoding UTF8 } else { $null }
+            $errText = if ($null -ne $rawErrText) { $rawErrText.Trim() } else { "" }
             [Console]::Error.WriteLine("[错误] 后端服务启动后提前退出（PID $launchedPid）。")
             if ($errText) {
                 [Console]::Error.WriteLine($errText)
@@ -786,7 +835,10 @@ if (-not $ready) {
     [void](Stop-ProcessTargetsSafely -Targets @($timeoutTargets))
     [Console]::Error.WriteLine("[错误] 等待 $BaseUrl 健康检查或进程归属校验超时（25s），已停止本脚本启动的进程。")
     if (Test-Path -LiteralPath $StderrLog) {
-        [Console]::Error.WriteLine((Get-Content -LiteralPath $StderrLog -Raw -Encoding UTF8))
+        $timeoutErr = Get-Content -LiteralPath $StderrLog -Raw -Encoding UTF8
+        if ($null -ne $timeoutErr -and $timeoutErr.Trim()) {
+            [Console]::Error.WriteLine($timeoutErr.Trim())
+        }
     }
     exit 5
 }
@@ -805,7 +857,9 @@ $stateObj = [ordered]@{
     process_tree = $verifiedTree
 }
 $stateJson = $stateObj | ConvertTo-Json -Depth 5
-[System.IO.File]::WriteAllText($StateFile, $stateJson, [System.Text.UTF8Encoding]::new($false))
+$tmpStateFile = "$StateFile.tmp.$PID"
+[System.IO.File]::WriteAllText($tmpStateFile, $stateJson, [System.Text.UTF8Encoding]::new($false))
+Move-Item -LiteralPath $tmpStateFile -Destination $StateFile -Force
 
 $McpAgentExe = Join-Path $RootDir ".venv\Scripts\musicbox-agent-mcp.exe"
 $McpMainScript = Join-Path $RootDir "musicbox_agent_mcp\__main__.py"
@@ -825,3 +879,9 @@ if (-not $NoOpen) {
 }
 
 exit 0
+} finally {
+    if ($mutexOwned) {
+        try { $launcherMutex.ReleaseMutex() } catch {}
+    }
+    $launcherMutex.Dispose()
+}

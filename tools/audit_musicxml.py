@@ -96,9 +96,30 @@ def parse_text(xml):
                         if len(beats) != len(types) or not beats:
                             issue('unsupported_meter', **loc)
                         else:
-                            nominal = sum((sum(F(n) for n in b.text.split('+')) * 4 / F(t.text)
-                                           for b, t in zip(beats, types)), F(0))
-                            out['attributes'].append(dict(**loc, kind='time', value=[(b.text, t.text) for b, t in zip(beats, types)]))
+                            try:
+                                if any(
+                                    b.text is None
+                                    or not b.text.strip()
+                                    or t.text is None
+                                    or not t.text.strip()
+                                    or F(t.text.strip()) <= 0
+                                    for b, t in zip(beats, types)
+                                ):
+                                    raise ValueError("invalid time signature")
+                                nominal = sum(
+                                    (
+                                        sum(F(n.strip()) for n in b.text.split('+')) * 4 / F(t.text.strip())
+                                        for b, t in zip(beats, types)
+                                    ),
+                                    F(0),
+                                )
+                                if nominal <= 0:
+                                    raise ValueError("non-positive meter nominal duration")
+                                out['attributes'].append(
+                                    dict(**loc, kind='time', value=[(b.text, t.text) for b, t in zip(beats, types)])
+                                )
+                            except (ValueError, ZeroDivisionError, TypeError, AttributeError):
+                                issue('unsupported_meter', **loc)
                     key = item.find('key')
                     if key is not None:
                         out['attributes'].append(dict(**loc, kind='key', fifths=key.findtext('fifths'), mode=key.findtext('mode')))
@@ -143,9 +164,13 @@ def parse_text(xml):
                     extent = max(extent, cursor, onset + dur)
                     pitch = item.find('pitch')
                     if pitch is not None:
-                        step = pitch.findtext('step')
-                        alter = F(pitch.findtext('alter', '0'))
-                        octave = int(pitch.findtext('octave'))
+                        step = (pitch.findtext('step') or '').strip()
+                        alter_raw = pitch.findtext('alter', '0')
+                        oct_raw = pitch.findtext('octave')
+                        if step not in STEPS or oct_raw is None or not oct_raw.strip():
+                            raise ValueError(f"invalid pitch element step={step!r} octave={oct_raw!r}")
+                        alter = F((alter_raw or '0').strip())
+                        octave = int(oct_raw.strip())
                         written_midi = F(12 * (octave + 1) + STEPS[step]) + alter
                         staff = item.findtext('staff', '1')
                         transposition = transpositions.get(staff, transpositions['all'])
@@ -173,11 +198,19 @@ def parse_text(xml):
                     offset_element = item.find('offset')
                     direction_offset = F(0)
                     if offset_element is not None and (item.tag == 'sound' or offset_element.get('sound', 'no') == 'yes'):
-                        direction_offset = F(offset_element.text) / div
+                        if offset_element.text is None or not offset_element.text.strip():
+                            raise ValueError("empty direction offset element")
+                        direction_offset = F(offset_element.text.strip()) / div
                     at = cursor + direction_offset
                     sounds = [item] if item.tag == 'sound' else item.findall('sound')
                     for sound in sounds:
-                        sound_at = cursor + F(sound.findtext('offset')) / div if sound.find('offset') is not None else at
+                        if sound.find('offset') is not None:
+                            sound_off_raw = sound.findtext('offset')
+                            if sound_off_raw is None or not sound_off_raw.strip():
+                                raise ValueError("empty sound offset element")
+                            sound_at = cursor + F(sound_off_raw.strip()) / div
+                        else:
+                            sound_at = at
                         if sound.get('tempo') is not None:
                             out['tempos'].append(dict(**loc, offset=sound_at, qpm=F(sound.get('tempo')), source='sound'))
                         if any(k in sound.attrib for k in ['dacapo', 'dalsegno', 'tocoda', 'fine', 'forward-repeat']):
@@ -314,18 +347,33 @@ def audit_text(xml):
     return audit_score(parse_text(xml))
 
 
+def _same_file_path(a: Path, b: Path) -> bool:
+    import os
+    try:
+        if a.resolve() == b.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('score', type=Path)
     parser.add_argument('--json', type=Path, help='Write full diagnostic JSON without editing the score')
     args = parser.parse_args()
-    if args.json and args.json.resolve() == args.score.resolve():
+    if args.json and _same_file_path(args.json, args.score):
         parser.error('--json must not overwrite the source score')
     try:
         report = audit_text(read_xml(args.score))
         report['source'] = str(args.score.resolve())
         report['sha256'] = hashlib.sha256(args.score.read_bytes()).hexdigest()
-    except (ET.ParseError, ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
+    except (ET.ParseError, ValueError, KeyError, OSError, zipfile.BadZipFile, ZeroDivisionError, TypeError, AttributeError) as exc:
         report = dict(ok=False, error_counts={'parse_error': 1}, errors=[dict(code='parse_error', message=str(exc))])
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)

@@ -50,7 +50,11 @@ export function encodeStereoPcm16(left: Float32Array, right: Float32Array, sampl
 
 /** Render the same track routing and synths as live playback without changing
  * its transport or global Tone context. A bounded range plays once. */
-export async function renderAuditionWav(score: ScoreWire, options: AuditionWavOptions): Promise<Blob> {
+export async function renderAuditionWav(
+  score: ScoreWire,
+  options: AuditionWavOptions,
+  onProgress?: (ratio: number) => void,
+): Promise<Blob> {
   const totalQ = fractionToNumber(parseFraction(score.total_q));
   const fromQ = options.fromQ ?? 0;
   const toQ = options.toQ ?? totalQ;
@@ -78,7 +82,21 @@ export async function renderAuditionWav(score: ScoreWire, options: AuditionWavOp
       const channel = channels.get(resolveAuditionTrackId(mix, note));
       channel?.voice.trigger(note.midi, note.durationSec, note.offsetSec, note.velocity);
     }
-    const rendered = await context.render();
+    // Tone's offline clock advances one 128-sample block per tick; report progress from
+    // that clock so a long render (a 3-minute piece can take minutes) is visibly alive.
+    const progressTimer = onProgress
+      ? window.setInterval(() => {
+          const ratio = Math.max(0, Math.min(1, context.currentTime / duration));
+          onProgress(ratio);
+        }, 250)
+      : null;
+    let rendered: Awaited<ReturnType<typeof context.render>>;
+    try {
+      rendered = await context.render();
+    } finally {
+      if (progressTimer !== null) window.clearInterval(progressTimer);
+    }
+    onProgress?.(1);
     try {
       return encodeStereoPcm16(rendered.getChannelData(0), rendered.getChannelData(1), rendered.sampleRate);
     } finally {

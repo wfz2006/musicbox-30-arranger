@@ -169,7 +169,7 @@ class TestMidiImport(TempDirMixin, unittest.TestCase):
             load_midi(smpte_path)
         self.assertTrue(any("smpte" in i.get("code", "") for i in ctx_smpte.exception.issues))
 
-    def test_rejects_same_track_channel_overlap_and_unclosed_note(self) -> None:
+    def test_resolves_same_track_channel_overlap_and_unclosed_note(self) -> None:
         case_dir = self.make_case_dir("overlap_unclosed")
 
         mid_ov = mido.MidiFile(type=1, ticks_per_beat=480)
@@ -185,13 +185,15 @@ class TestMidiImport(TempDirMixin, unittest.TestCase):
             mido.MetaMessage("end_of_track", time=0),
         ])
         mid_ov.tracks.extend([tr0, tr1])
-        with self.assertRaises(UnsupportedScoreError) as ctx_ov:
-            load_midi(_write_midi(case_dir / "overlap.mid", mid_ov))
-        ov_issue = next((i for i in ctx_ov.exception.issues if i.get("code") == "overlapping_midi_note"), None)
-        self.assertIsNotNone(ov_issue)
-        self.assertEqual(ov_issue["track_index"], 1)
-        self.assertEqual(ov_issue["channel"], 0)
-        self.assertEqual(ov_issue["tick"], 240)
+        score_ov = load_midi(_write_midi(case_dir / "overlap.mid", mid_ov))
+        ov_warning = next((i for i in score_ov.warnings if i.get("code") == "overlapping_notes_truncated"), None)
+        self.assertIsNotNone(ov_warning)
+        self.assertEqual(ov_warning["count"], 1)
+        self.assertEqual(ov_warning["samples"][0]["track_index"], 1)
+        self.assertEqual(ov_warning["samples"][0]["channel"], 0)
+        self.assertEqual(ov_warning["samples"][0]["retrigger_tick"], 240)
+        note_72 = sorted((e for e in score_ov.events if e.midi == 72), key=lambda e: e.onset_q)
+        self.assertEqual([str(e.duration_q) for e in note_72], ["1/2", "1/2"])
 
         mid_unc = mido.MidiFile(type=1, ticks_per_beat=480)
         tr_unc = mido.MidiTrack([
@@ -199,15 +201,17 @@ class TestMidiImport(TempDirMixin, unittest.TestCase):
             mido.MetaMessage("end_of_track", time=360),
         ])
         mid_unc.tracks.extend([tr0, tr_unc])
-        with self.assertRaises(UnsupportedScoreError) as ctx_unc:
-            load_midi(_write_midi(case_dir / "unclosed.mid", mid_unc))
-        unc_issue = next((i for i in ctx_unc.exception.issues if i.get("code") == "unclosed_midi_note"), None)
-        self.assertIsNotNone(unc_issue)
-        self.assertEqual(unc_issue["track_index"], 1)
-        self.assertEqual(unc_issue["channel"], 0)
-        self.assertEqual(unc_issue["tick"], 120)
+        score_unc = load_midi(_write_midi(case_dir / "unclosed.mid", mid_unc))
+        unc_warning = next((i for i in score_unc.warnings if i.get("code") == "unclosed_notes_closed_at_end"), None)
+        self.assertIsNotNone(unc_warning)
+        self.assertEqual(unc_warning["count"], 1)
+        self.assertEqual(unc_warning["samples"][0]["track_index"], 1)
+        self.assertEqual(unc_warning["samples"][0]["channel"], 0)
+        self.assertEqual(str(unc_warning["samples"][0]["tick"]), "120")
+        note_74 = next(e for e in score_unc.events if e.midi == 74)
+        self.assertEqual(str(note_74.duration_q), "3/4")
 
-    def test_rejects_conflicting_tempo_and_timesig_at_same_onset(self) -> None:
+    def test_resolves_conflicting_tempo_but_still_rejects_timesig_conflict(self) -> None:
         case_dir = self.make_case_dir("conflicts")
         mid = mido.MidiFile(type=1, ticks_per_beat=480)
         t0 = mido.MidiTrack([
@@ -216,18 +220,35 @@ class TestMidiImport(TempDirMixin, unittest.TestCase):
             mido.MetaMessage("end_of_track", time=0),
         ])
         t1 = mido.MidiTrack([
-            mido.MetaMessage("time_signature", numerator=3, denominator=4, time=0),
+            mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0),
             mido.MetaMessage("set_tempo", tempo=400_000, time=0),
             mido.Message("note_on", channel=0, note=72, velocity=80, time=0),
             mido.Message("note_off", channel=0, note=72, velocity=0, time=480),
             mido.MetaMessage("end_of_track", time=0),
         ])
         mid.tracks.extend([t0, t1])
+        score = load_midi(_write_midi(case_dir / "tempo_conflicts.mid", mid))
+        tempo_warning = next((i for i in score.warnings if i.get("code") == "tempo_conflict_resolved"), None)
+        self.assertIsNotNone(tempo_warning)
+        self.assertEqual(tempo_warning["count"], 1)
+        self.assertEqual(str(score.tempos[0].quarter_bpm), "120")
 
+        mid_sig = mido.MidiFile(type=1, ticks_per_beat=480)
+        s0 = mido.MidiTrack([
+            mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0),
+            mido.MetaMessage("set_tempo", tempo=500_000, time=0),
+            mido.MetaMessage("end_of_track", time=0),
+        ])
+        s1 = mido.MidiTrack([
+            mido.MetaMessage("time_signature", numerator=3, denominator=4, time=0),
+            mido.Message("note_on", channel=0, note=72, velocity=80, time=0),
+            mido.Message("note_off", channel=0, note=72, velocity=0, time=480),
+            mido.MetaMessage("end_of_track", time=0),
+        ])
+        mid_sig.tracks.extend([s0, s1])
         with self.assertRaises(UnsupportedScoreError) as ctx:
-            load_midi(_write_midi(case_dir / "conflicts.mid", mid))
+            load_midi(_write_midi(case_dir / "timesig_conflicts.mid", mid_sig))
         codes = {i["code"] for i in ctx.exception.issues}
-        self.assertIn("tempo_conflict", codes)
         self.assertIn("time_signature_conflict", codes)
 
     def test_drums_excluded_from_arrangement_and_pedal_does_not_extend_notes(self) -> None:

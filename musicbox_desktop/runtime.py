@@ -206,9 +206,12 @@ def probe_port_available(host: str = DESKTOP_HOST, port: int = DESKTOP_PORT) -> 
         sock.close()
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _default_http_get(url: str, timeout: float = 1.5) -> tuple[int, dict[str, str], str]:
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
         headers = {k.lower(): v for k, v in resp.headers.items()}
         body = resp.read().decode("utf-8", errors="replace")
         return int(resp.status), headers, body
@@ -273,7 +276,7 @@ def sanitize_save_filename(raw_name: str, kind: str) -> str:
         cleaned = (cleaned.strip(" .") or "musicbox_project")
         return f"{cleaned}.musicbox.json"
 
-    if kind == "midi":
+    if kind in ("midi", "arrangement_midi"):
         for suffix in (".midi", ".mid"):
             if lower.endswith(suffix):
                 cleaned = cleaned[: -len(suffix)]

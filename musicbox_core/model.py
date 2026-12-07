@@ -34,9 +34,18 @@ class UnsupportedScoreError(ValueError):
         }
 
 
-def parse_fraction(value: F | int | str) -> F:
+import math
+
+
+def parse_fraction(value: F | int | float | str) -> F:
     if isinstance(value, F):
         return value
+    if isinstance(value, bool):
+        raise ValueError(f"Boolean value cannot be parsed as Fraction: {value!r}")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float cannot be parsed as Fraction: {value!r}")
+        return F(str(value))
     return F(value)
 
 

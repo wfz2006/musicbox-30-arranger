@@ -700,13 +700,16 @@ export function newScore(title = "未命名八音盒作品"): ScoreWire {
   };
 }
 
+const MAX_SCORE_MEASURES = 5000;
+
 export function addMeasureToScore(score: ScoreWire): ScoreWire {
   const last = score.measures[score.measures.length - 1];
   const beats = last?.beats ?? 4;
   const beatType = last?.beat_type ?? 4;
-  const nominalQ = last
+  const rawNominalQ = last
     ? parseFraction(last.nominal_q)
     : normalizeFraction(BigInt(beats * 4), BigInt(beatType));
+  const nominalQ = cmpFraction(rawNominalQ, { n: 0n, d: 1n }) > 0 ? rawNominalQ : { n: 4n, d: 1n };
   const startQ = last ? parseFraction(last.end_q) : { n: 0n, d: 1n };
   const endQ = addFraction(startQ, nominalQ);
   const nextIndex = score.measures.length;
@@ -736,25 +739,67 @@ export function addMeasureToScore(score: ScoreWire): ScoreWire {
 }
 
 export function ensureScoreCoversEnd(score: ScoreWire, endQ: FractionVal): ScoreWire {
-  let curr = score;
-  if (curr.measures.length === 0) {
-    curr = addMeasureToScore({ ...curr, measures: [] });
+  let baseMeasures = score.measures;
+  if (baseMeasures.length === 0) {
+    baseMeasures = addMeasureToScore({ ...score, measures: [] }).measures;
   }
-  while (
-    curr.measures.length === 0 ||
-    cmpFraction(parseFraction(curr.measures[curr.measures.length - 1].end_q), endQ) < 0
-  ) {
-    curr = addMeasureToScore(curr);
+  const last = baseMeasures[baseMeasures.length - 1];
+  const lastEnd = parseFraction(last.end_q);
+  if (cmpFraction(lastEnd, endQ) >= 0) {
+    if (score.total_q !== last.end_q || score.measure_count !== baseMeasures.length || baseMeasures !== score.measures) {
+      return {
+        ...score,
+        measures: baseMeasures,
+        total_q: last.end_q,
+        measure_count: baseMeasures.length,
+      };
+    }
+    return score;
   }
-  const finalEndQ = curr.measures[curr.measures.length - 1].end_q;
-  if (curr.total_q !== finalEndQ) {
-    return {
-      ...curr,
-      total_q: finalEndQ,
-      measure_count: curr.measures.length,
-    };
+
+  const beats = last.beats ?? 4;
+  const beatType = last.beat_type ?? 4;
+  const rawNominalQ = parseFraction(last.nominal_q);
+  const nominalQ = cmpFraction(rawNominalQ, { n: 0n, d: 1n }) > 0 ? rawNominalQ : { n: 4n, d: 1n };
+  const gap = subFraction(endQ, lastEnd);
+  // ceil(gap / nominalQ) using exact BigInt arithmetic
+  const num = gap.n * nominalQ.d;
+  const den = gap.d * nominalQ.n;
+  const neededBig = (num + den - 1n) / den;
+  const maxAdd = BigInt(Math.max(0, MAX_SCORE_MEASURES - baseMeasures.length));
+  if (neededBig > maxAdd) {
+    throw new Error(`谱面总小节数不能超过 ${MAX_SCORE_MEASURES} 小节，请检查输入的拍位或时值。`);
   }
-  return curr;
+  const needed = Number(neededBig);
+  const nominalStr = formatFraction(nominalQ);
+  const parsedLastLabel = Number.parseInt(last.measure, 10);
+  const useNumericLabel = Number.isFinite(parsedLastLabel) && parsedLastLabel >= 1;
+
+  const measures = baseMeasures.slice();
+  let cursor = lastEnd;
+  for (let i = 0; i < needed; i += 1) {
+    const nextEnd = addFraction(cursor, nominalQ);
+    const idx = measures.length;
+    measures.push({
+      measure_index: idx,
+      measure: useNumericLabel ? String(parsedLastLabel + i + 1) : String(idx + 1),
+      start_q: formatFraction(cursor),
+      end_q: formatFraction(nextEnd),
+      length_q: nominalStr,
+      nominal_q: nominalStr,
+      beats,
+      beat_type: beatType,
+      implicit: false,
+    });
+    cursor = nextEnd;
+  }
+  const finalEndQ = measures[measures.length - 1].end_q;
+  return {
+    ...score,
+    measures,
+    measure_count: measures.length,
+    total_q: finalEndQ,
+  };
 }
 
 export function isSingleTempoScore(score: ScoreWire): boolean {

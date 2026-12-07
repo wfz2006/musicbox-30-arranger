@@ -123,32 +123,55 @@
   gap: 2px;
   padding: 2px;
   background: var(--surface-subtle);
-  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-panel);
 }
 
 .stage-tools-bar[hidden], .workspace-mixer-host[hidden] { display: none; }
 
 .workspace-view-tabs button {
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-control);
   padding: 3px 7px;
   background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: 12px;
   white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
-.workspace-view-tabs [aria-selected="true"] { background: var(--surface); color: var(--text); font-weight: 650; }
+.workspace-view-tabs [aria-selected="true"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 650;
+  box-shadow: var(--shadow-card);
+}
 .workspace-view-tabs :focus-visible { outline: 2px solid var(--accent-strong); outline-offset: -1px; }
 .workspace-roll-view { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
 .workspace-roll-view[hidden] { display: none; }
 .workspace-mixer-host { overflow: auto; min-height: 0; flex: 1; background: var(--surface); }
-.workspace-rules-details { border-top: 1px solid var(--hairline); }
-.workspace-rules-details > summary, .agent-activity-summary-toggle { padding: 7px 2px; color: var(--muted); cursor: pointer; font-size: 12px; }
+.workspace-rules-details {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+.workspace-rules-details > summary, .agent-activity-summary-toggle {
+  padding: 9px 12px;
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+  font-size: 12px;
+  list-style-position: inside;
+}
+.workspace-rules-details[open] > summary {
+  border-bottom: 1px solid var(--hairline);
+}
 .agent-activity-history { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 11px; }
-.workspace-rules-details .panel-card { border: 0; padding-inline: 2px; }
-.workspace-rules-details .panel-card:first-of-type { padding-top: 3px; }
+.workspace-rules-details .panel-card { border: 0; border-radius: 0; box-shadow: none; padding: 10px 12px; }
+.workspace-rules-details .panel-card:first-of-type { padding-top: 10px; }
 .workspace-inspector-close { margin-left: auto; }
 .roll-agent-marker--previous, .roll-agent-marker--undo { border-color: var(--accent-strong); background: var(--accent-soft); }
 .roll-agent-marker--previous .roll-agent-delete-badge, .roll-agent-marker--undo .roll-agent-delete-badge {

@@ -22,6 +22,9 @@ export interface LibraryProjectEntry {
   openedAt: number;
   archived: boolean;
   position?: ProjectEditorPosition;
+  noteCount?: number;
+  totalQ?: string;
+  measureCount?: number;
 }
 
 interface StoredEntry extends LibraryProjectEntry {
@@ -123,6 +126,9 @@ async function writeProject(project: ProjectV1, onlyIfMissing = false): Promise<
       openedAt: active?.id === id ? active.openedAt : previous?.openedAt ?? (Date.parse(project.updated_at) || 0),
       archived: previous?.archived ?? false,
       position: project.editor_position,
+      noteCount: project.active_revision.score.events.length,
+      totalQ: project.active_revision.score.total_q,
+      measureCount: project.active_revision.score.measures.length,
       file,
     };
     await requestValue(store.put(entry, itemKey(id)));

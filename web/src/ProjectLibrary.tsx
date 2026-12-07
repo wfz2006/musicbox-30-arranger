@@ -118,7 +118,7 @@ export function ProjectLibrary(props: ProjectLibraryProps) {
               {entry.id === props.activeId && <span>当前编辑</span>}
               {entry.id !== props.activeId && entry.id === recentId && <span>最近工程</span>}
               <small><time dateTime={entry.updatedAt}>{visibleDate(entry.updatedAt)}</time>
-                {entry.position && ` · ${Math.round(entry.position.playheadQ * 100) / 100} 拍`}</small>
+                {entry.totalQ && ` · ${entry.totalQ}q`}{typeof entry.noteCount === "number" && ` · ${entry.noteCount} 音`}{typeof entry.measureCount === "number" && ` · ${entry.measureCount} 小节`}</small>
             </div>
             {renaming === entry.id ? (
               <form className="project-library-commands" onSubmit={e => {

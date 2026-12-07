@@ -16,12 +16,20 @@
 .phrase-fields select {
   width: 100%;
   min-width: 0;
-  padding: 0.28rem 0.4rem;
+  padding: 5px 8px;
   border: 1px solid var(--border);
-  border-radius: 0.32rem;
+  border-radius: 6px;
   background: var(--surface);
   color: var(--text);
   font: inherit;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.phrase-fields input:not([type="checkbox"]):focus,
+.phrase-fields select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .phrase-fields .phrase-check,

@@ -168,8 +168,12 @@ def _parse_musicxml(xml_source: str | bytes | Path, input_id: str) -> dict[str, 
                             blockers.append({"code": "unresolved_midmeasure_transposition", **loc, "measure_offset_q": cursor})
                         if tr.find("double") is not None:
                             blockers.append({"code": "unresolved_transposition_doubling", **loc})
-                        chromatic = F(tr.findtext("chromatic", "0").strip())
-                        oct_change = F(tr.findtext("octave-change", "0").strip())
+                        try:
+                            chromatic = F((tr.findtext("chromatic") or "0").strip())
+                            oct_change = F((tr.findtext("octave-change") or "0").strip())
+                        except (ValueError, ZeroDivisionError):
+                            blockers.append({"code": "invalid_transposition", **loc})
+                            continue
                         amount = chromatic + 12 * oct_change
                         if tr.get("number") is None:
                             transpositions = {"all": amount}
@@ -188,7 +192,14 @@ def _parse_musicxml(xml_source: str | bytes | Path, input_id: str) -> dict[str, 
                     if not has_divisions or div <= 0:
                         blockers.append({"code": "missing_or_invalid_divisions_for_cursor", **loc})
                         continue
-                    amount = F((item.findtext("duration") or "0").strip()) / div
+                    try:
+                        amount = F((item.findtext("duration") or "0").strip()) / div
+                    except (ValueError, ZeroDivisionError):
+                        blockers.append({"code": "invalid_cursor_duration", **loc})
+                        continue
+                    if amount <= 0:
+                        blockers.append({"code": "invalid_cursor_duration", **loc})
+                        continue
                     cursor += amount if item.tag == "forward" else -amount
                     if cursor < 0:
                         blockers.append({"code": "negative_cursor", **loc})
@@ -197,7 +208,10 @@ def _parse_musicxml(xml_source: str | bytes | Path, input_id: str) -> dict[str, 
 
                 elif item.tag == "note":
                     note_idx_in_measure += 1
-                    if any(F(item.get(k, "0")) != 0 for k in ("attack", "release")):
+                    try:
+                        if any(F(item.get(k, "0")) != 0 for k in ("attack", "release")):
+                            blockers.append({"code": "unresolved_performance_timing", **loc, "measure_offset_q": cursor})
+                    except (ValueError, ZeroDivisionError):
                         blockers.append({"code": "unresolved_performance_timing", **loc, "measure_offset_q": cursor})
                     for orn_tag in ("tremolo", "trill-mark", "mordent", "inverted-mordent", "turn", "inverted-turn"):
                         if item.find(f".//{orn_tag}") is not None:
@@ -211,11 +225,20 @@ def _parse_musicxml(xml_source: str | bytes | Path, input_id: str) -> dict[str, 
 
                     dur_text = item.findtext("duration")
                     actual_q: F | None = None
-                    if not grace and has_divisions and div > 0 and dur_text is not None:
-                        try:
-                            actual_q = F(dur_text.strip()) / div
-                        except ValueError:
-                            actual_q = None
+                    if not grace:
+                        if not has_divisions or div <= 0:
+                            blockers.append({"code": "missing_divisions", **loc})
+                        elif dur_text is None or not dur_text.strip():
+                            blockers.append({"code": "invalid_note_duration", **loc})
+                        else:
+                            try:
+                                parsed_dur = F(dur_text.strip()) / div
+                                if parsed_dur <= 0:
+                                    blockers.append({"code": "invalid_note_duration", **loc})
+                                else:
+                                    actual_q = parsed_dur
+                            except (ValueError, ZeroDivisionError):
+                                blockers.append({"code": "invalid_note_duration", **loc})
 
                     if grace:
                         blockers.append({"code": "unresolved_grace", **loc, "measure_offset_q": cursor})
@@ -236,13 +259,21 @@ def _parse_musicxml(xml_source: str | bytes | Path, input_id: str) -> dict[str, 
                     midi_val: F | None = None
                     if pitch_elem is not None:
                         step = (pitch_elem.findtext("step") or "").strip()
-                        alter = F((pitch_elem.findtext("alter") or "0").strip())
-                        octave = int((pitch_elem.findtext("octave") or "0").strip())
-                        written_midi_val = F(12 * (octave + 1) + STEPS[step]) + alter
-                        staff = (item.findtext("staff") or "1").strip()
-                        transposition = transpositions.get(staff, transpositions["all"])
-                        midi_val = written_midi_val + transposition
-                        pitch_str = pitch_name(midi_val)
+                        oct_raw = pitch_elem.findtext("octave")
+                        alter_raw = pitch_elem.findtext("alter")
+                        if step not in STEPS or oct_raw is None or not oct_raw.strip():
+                            blockers.append({"code": "invalid_pitch", **loc})
+                        else:
+                            try:
+                                alter = F((alter_raw or "0").strip())
+                                octave = int(oct_raw.strip())
+                                written_midi_val = F(12 * (octave + 1) + STEPS[step]) + alter
+                                staff = (item.findtext("staff") or "1").strip()
+                                transposition = transpositions.get(staff, transpositions["all"])
+                                midi_val = written_midi_val + transposition
+                                pitch_str = pitch_name(midi_val)
+                            except (ValueError, ZeroDivisionError):
+                                blockers.append({"code": "invalid_pitch", **loc})
                     else:
                         staff = (item.findtext("staff") or "1").strip()
 
@@ -500,7 +531,18 @@ def extract_xml_strikes(xml_source: str | bytes | Path, input_id: str = "inline"
     continuations: list[dict[str, Any]] = []
 
     for ev in events:
-        if ev["grace"] or ev["actual_q"] is None:
+        if ev["grace"]:
+            continue
+        if ev["actual_q"] is None or ev["actual_q"] <= 0:
+            tie_anomalies.append(
+                {
+                    "code": "invalid_note_duration",
+                    "part": ev["part"],
+                    "measure": ev["measure"],
+                    "abs_q": str(ev["abs_q"]),
+                    "pitch": ev["pitch"],
+                }
+            )
             continue
         if ev["tieds"] - {"start", "stop"}:
             tie_anomalies.append(

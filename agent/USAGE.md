@@ -100,9 +100,12 @@ pip install --no-deps -e D:\path\to\musicbox-web-dev
 
 1. 让 Agent 先读工作台上下文。首次连接或原授权终止后，在工作台左侧「AI 协作」面板点击 **开启 AI 配对**（生成 3 分钟内有效的一次性配对码，形如 `XXXXX-XXXXX`）。
 2. 在你的 MCP 客户端用自然语言下发指令（例如：`配对码 ABCDE-FGHIJ，保留第 1–4 小节和全部主旋律，给第 5–8 小节伴奏减密度`）。
-3. 适配器固定只将 6 个工具暴露给模型：`musicbox_connect`、`musicbox_get_context`、`musicbox_inspect_score`、`musicbox_apply_batch`、`musicbox_validate`、`musicbox_request_status`。
+3. 适配器向模型暴露 **8 个固定工具**、**2 个内置只读资源**与 **3 个常用编曲提示词模板**：
+   - **工具**：`musicbox_connect`、`musicbox_get_context`、`musicbox_get_overview`（全曲逐小节结构/和声/密度与冲突热力图）、`musicbox_inspect_score`（最多 16 小节 / 256 音，附 `beat_in_measure` 与可选 `include_occupancy=true` 1q 冷却占用窗）、`musicbox_apply_batch`（单批最多 128 条操作，含 `clear_range` / `copy_range` / `transpose_range` / `set_velocity_curve` / `set_tempo` / `create_track`、`add_note` 相对拍位、`dry_run=true` 预演以及 `propose_phrase(mode="custom")` 自由音符候选）、`musicbox_validate`（权威机芯校验 + 默认附带非阻断软性音乐性体检）、`musicbox_arrange_preview`（查看当前方案分析、原谱声部角色建议或参数化预览新编曲）、`musicbox_request_status`。
+   - **资源（MCP Resources）**：`musicbox://guide/30-note-arranging`（《30 音八音盒 AI 编曲法则》）、`musicbox://profile/30-note`（精确 30 音表与物理约束 JSON）。
+   - **提示词（MCP Prompts）**：`arrange_from_piano`、`reharmonize_section`、`polish_and_fix`。
 4. 工作台支持随时介入：
-   - **暂停 / 恢复 AI**：暂停后后端拒收未获写入许可的指令，窗口提交前同步再验授权，恢复后模型须先重新调用 `musicbox_get_context` 获取新 `revision`；
+   - **暂停 / 恢复 AI**：暂停后后端拒收未获写入许可的指令，窗口提交前同步再验授权，恢复后模型须先重新调用 `musicbox_get_context` 获取新 `revision`；试听播放期间仍允许只读预演（`dry_run=true`）与待采用候选提案（`propose_phrase`），不打断用户试听；
    - **一键撤销（Ctrl+Z 或工具栏撤销）**：每批 `apply_batch` 仅记一条撤销历史，撤销同时递增授权代次并自动暂停 AI；已过期或会话已失效的迟到命令不得落谱或改历史；
    - **断开 / 切版 / 切换工程**：立即吊销会话并中止待处理轮询与写入授权。
 
@@ -111,4 +114,33 @@ pip install --no-deps -e D:\path\to\musicbox-web-dev
 - 适配器所有诊断日志仅输出到 `stderr`，`stdout` 严格保留给 MCP JSON-RPC。会话凭据默认保留在适配器内存中；启用 `--remember-session` 后，Windows 凭据管理器在同一登录会话内按客户端配置名和工作台地址保留凭据。工作台重启、主动断开、切换工程或切换授权版本后，原授权失效。凭据不进入配置、日志或模型返回值。
 - 适配器强制仅接受 `127.0.0.1` / `localhost` / `[::1]` 的 `http://` 本地回环地址；本地桥接强制校验 `Host` 与 `Origin` 同源回环，忽略系统代理变量（`trust_env=False`），且**不会**读取未勾选「允许读取关联原谱」时的原谱数据。
 - 若你使用的是连接云端大模型的 MCP 客户端，模型读取到的小节工作草稿音符数据取决于客户端自身的传输策略；若需全链路离线运行，请配合本地大模型 MCP 客户端使用。
+
+---
+
+### 5. Headless 无头模式（批处理 / 自动化评测 / 脱离窗口运行）
+
+如果希望 AI Agent 无需打开浏览器或桌面窗口即可独立导入原谱、自动编曲、精修、校验并导出 MIDI / MusicXML / `.musicbox.json` 工程，可使用 `--headless --workspace <目录>` 启动：
+
+```json
+{
+  "mcpServers": {
+    "musicbox-headless": {
+      "command": "D:\\path\\to\\musicbox-web-dev\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-B",
+        "-m",
+        "musicbox_agent_mcp",
+        "--headless",
+        "--workspace",
+        "D:\\path\\to\\arranging-workspace"
+      ]
+    }
+  }
+}
+```
+
+- 独立便携包同样支持：`MusicBoxAgent.exe --headless --workspace D:\path\to\arranging-workspace`。
+- Headless 模式下会额外注册 **`musicbox_workspace`** 工具（Live 模式**绝不**注册），支持 `new_score` / `import_file` / `open_project` / `save_project` / `export_file`（含 30 音规则与独立回读校验） / `render_wav`（纯 Python 离线合成八音盒 WAV 试听片段） / `undo` / `redo` / `list_variants` / `switch_variant` / `adopt_phrase`。
+- 所有读写路径均严格限制在 `--workspace` 沙箱目录内（拦截 `..` 路径穿越、符号链接逃逸与覆写已导入的原谱源文件）。无头模式保存的 `.musicbox.json` 可直接拖入桌面/网页工作台打开试听与精修。
+
 
